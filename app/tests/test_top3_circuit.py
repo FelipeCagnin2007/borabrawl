@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from brawl_ball_catalog import load_catalog
@@ -21,7 +22,7 @@ from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, HEIST, KNOCKOUT, 
 from circuit_simulator import simulate_match
 from circuit_api import CircuitApi
 from circuit_venue import CircuitVenue
-from circuit_vision import _find_blue_safe_by_lock, _read_hud
+from circuit_vision import CircuitVision, _find_blue_safe_by_lock, _read_hud
 from borabrawl_web.circuit_training import CircuitTraining
 from gameplay_review import MatchReview, MatchSlot, read_records, result_matches
 from tools.train_circuit import extra_cycle, run_cycle
@@ -97,6 +98,19 @@ class CircuitTests(unittest.TestCase):
         self.assertIsNotNone(_find_blue_safe_by_lock(hsv, bounds))
         hsv[178:184, 461:496] = 0
         self.assertIsNone(_find_blue_safe_by_lock(hsv, bounds))
+
+    def test_gem_vision_distinguishes_a_ground_pickup_from_a_carried_badge(self):
+        game = np.zeros((540, 960, 3), dtype=np.uint8)
+        purple = (196, 54, 240)
+        cv2.ellipse(game, (430, 201), (8, 10), 0, 0, 360, purple, -1)
+        cv2.ellipse(game, (490, 310), (11, 13), 0, 0, 360, purple, -1)
+        frame = SimpleNamespace(timestamp=1.0, game=game, raw=game)
+        vision = CircuitVision()
+        vision._ocr_at = frame.timestamp
+        current = vision.observe(GEMS, frame, (410, 330), ((430, 283),), ())
+        self.assertEqual(len(current.pickups), 1)
+        self.assertAlmostEqual(current.pickups[0][0], 490, delta=1)
+        self.assertAlmostEqual(current.pickups[0][1], 310, delta=1)
 
     def test_individual_evidence_and_both_modes_that_only_require_winning(self):
         by_mode = dict((mode, MatchSlot(spec.brawlers[0], mode)) for mode, spec in EVENTS.items())

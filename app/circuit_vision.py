@@ -9,7 +9,7 @@ import cv2
 
 from circuit_objectives import Objective
 from circuit_rules import BOUNTY, GEMS, HEIST, ZONE
-from phone_trophies import _read_number
+from phone_trophies import _read_number, _recognize_mask
 
 
 _OCR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="circuit-hud")
@@ -46,6 +46,9 @@ def _read_hud(frame, mode, position):
             left = _percent(frame[round(height * .026):round(height * .078), round(width * .051):round(width * .092)], maximum)
         if right is None:
             right = _percent(frame[round(height * .026):round(height * .078), round(width * .908):round(width * .948)], maximum)
+    elif mode == GEMS:
+        left = _percent(frame[round(height * .026):round(height * .089), round(width * .018):round(width * .050)], maximum)
+        right = _percent(frame[round(height * .022):round(height * .093), round(width * .948):round(width * .979)], maximum)
     else:
         left = _percent(frame[5:y, x - 164:x - 50], maximum)
         right = _percent(frame[5:y, x + 50:x + 164], maximum)
@@ -56,14 +59,16 @@ def _read_hud(frame, mode, position):
     gems = None
     if mode == GEMS:
         px, py = map(round, position)
-        crop = frame[max(0, py - 91):max(0, py - 40), max(0, px - 29):px + 29]
+        crop = frame[max(0, py - 120):max(0, py - 60), max(0, px - 23):px + 23]
         if crop.size:
             purple = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), (134, 120, 137), (165, 255, 255))
             for _, (bx, by, bw, bh, area) in _objects(purple, (0, 0, crop.shape[1], crop.shape[0])):
-                if 6 <= bw <= 19 and 8 <= bh <= 24 and 36 <= area <= 240:
-                    digits = crop[max(0, by - 3):by + bh + 3, bx + bw:min(crop.shape[1], bx + bw + 21)]
-                    if digits.size and (amount := _percent(digits, 29)) is not None:
-                        gems = amount
+                if 8 <= bw <= 24 and 10 <= bh <= 27 and 45 <= area <= 375:
+                    badge = crop[by:by + bh, bx:bx + bw]
+                    gray = cv2.cvtColor(badge, cv2.COLOR_RGB2GRAY)
+                    digits = _recognize_mask(cv2.inRange(gray, 190, 255), "0123456789", horizontal_scale=4)
+                    if digits.isdecimal() and 1 <= int(digits) <= 29:
+                        gems = int(digits)
                         break
     return score, seconds, gems
 
@@ -129,8 +134,10 @@ class CircuitVision:
             mask = cv2.inRange(hsv, (134, 130, 159), (167, 255, 255))
             occupied = (position, *allies, *enemies)
             pickups = tuple(point for point, (_, _, w, h, area) in _objects(mask, bounds)
-                            if 6 <= w <= 16 and 7 <= h <= 21 and 0.43 * w * h <= area <= 0.90 * w * h
-                            and all(math.dist(point, other) > 21 for other in occupied))
+                            if 7 <= w <= 27 and 8 <= h <= 31 and 0.43 * w * h <= area <= 0.90 * w * h
+                            and all(math.dist(point, other) > 21 and
+                                    not (abs(point[0] - other[0]) <= 23 and 45 <= other[1] - point[1] <= 120)
+                                    for other in occupied))
             if allies and ((self._gems > 0 and any(math.dist(position, ally) < 138 for ally in allies))
                            or any(math.dist(position, item) < 52 and
                                   any(math.dist(position, ally) < 145 for ally in allies) for item in pickups)):
