@@ -102,7 +102,6 @@ class CircuitTests(unittest.TestCase):
     def test_gem_vision_distinguishes_a_ground_pickup_from_a_carried_badge(self):
         game = np.zeros((540, 960, 3), dtype=np.uint8)
         purple = (196, 54, 240)
-        cv2.ellipse(game, (453, 71), (8, 7), 0, 0, 360, purple, -1)
         cv2.ellipse(game, (430, 201), (8, 10), 0, 0, 360, purple, -1)
         cv2.ellipse(game, (490, 310), (11, 13), 0, 0, 360, purple, -1)
         frame = SimpleNamespace(timestamp=1.0, game=game, raw=game)
