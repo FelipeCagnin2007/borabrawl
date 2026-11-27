@@ -4,12 +4,28 @@ Abra com `bora-brawl`. No Mac, execute `ssh -NT borabrawl-web` e acesse `http://
 
 ## Operação
 
-- **Gameplay** aceita um modo ou rodízio. Cada combinação entre brawler e modo tem sua meta e seu saldo. O modo único usa as metas daquele evento. O rodízio percorre blocos de até duas partidas e volta aos eventos quando reaparecem.
+- **Gameplay** tem os seletores dentro de **Fila personalizada**. Escolha **Modo único** ou **Rodízio**, selecione o modo e adicione um brawler com meta de vitórias seguidas ou saldo de troféus. No modo único, valem as metas do evento selecionado. No rodízio, escolha o modo a cada meta e o bot percorre a fila em blocos de até duas partidas. Durante uma sessão, a próxima fila fica como rascunho no navegador. Use **Parar no lobby** para salvar ou iniciar a nova fila. O Circuito Top 3 tem um botão próprio.
 - **Treinamento** mostra ciclos, fila experimental, ensaio no Samsung e versão ativa. O processo é independente do vídeo e do controle USB. O jogo segue com o Samsung mudo e o display físico apagado. A reserva de bateria entra abaixo de 10% e retoma a fila a partir de 80%.
 - **Desempenho** consulta resultados e cenas salvas da rodada atual e das rodadas arquivadas. As métricas indicam o tamanho da amostra.
 - **Live** usa a chave configurada por `bora-brawl live configurar`. O YouTube Studio permite ativar início e encerramento automáticos no evento. Encerrar a live pelo painel deixa a partida e o treino rodando.
 
 O estado fica em `~/.local/state/borabrawl/circuit-top3` por padrão. Rodadas anteriores ficam no diretório irmão `archives`. O arquivo `data/circuit/round.json` identifica a rodada. O treinador salva políticas e relatórios por versão em `data/circuit`. A promoção no Samsung exige ao menos 20 resultados por versão em condições comparáveis. O ensaio inicial de seis pares pode reprovar uma candidata com regressão acentuada.
+
+## Checkpoints no GitHub
+
+A aba **Treinamento** liga ao [índice dos checkpoints](../training_checkpoints/manifest.json). Cada rodada inclui políticas da arena e do Samsung, versões, ciclos principais e experimentais, propostas e resultados de validação, episódios numéricos e evidência das partidas. Os episódios usam identificadores gerados pelo BoraBrawl. A publicação usa os arquivos selecionados pelo exportador. Vídeos, credenciais e configurações da conta ficam no armazenamento local.
+
+O treino atualiza os dados locais durante a execução. Para gerar uma nova revisão do checkpoint sob demanda, execute no diretório `app` com o Python do ambiente do BoraBrawl.
+
+```sh
+python -B -m tools.export_circuit_checkpoint export \
+  --state-dir "${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl/circuit-top3" \
+  --output training_checkpoints
+```
+
+O índice aponta para os arquivos da rodada e registra o SHA-256 de cada pacote. O exportador conserva amostras já publicadas mesmo quando saem da janela de retenção local. Publique a atualização de `app/training_checkpoints` na `main` de `FelipeCagnin2007/borabrawl`.
+
+Para recuperar os dados em um diretório vazio, escolha o pacote no índice e use `python -B -m tools.export_circuit_checkpoint restore --bundle CAMINHO_DO_PACOTE --output DIRETÓRIO_VAZIO`. Isso extrai a rodada para inspeção ou para o exportador Minari. A política usada no Samsung continua passando pela validação de campo.
 
 ## Verificação de desempenho
 

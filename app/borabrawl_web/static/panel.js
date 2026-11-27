@@ -15,6 +15,10 @@ const defaultModes = {
   'brawl-ball': 'Fute-Brawl', 'showdown-trio': 'Combate Triplo', 'gem-grab': 'Pique-Gema',
   'knockout': 'Nocaute', 'hot-zone': 'Zona Estratégica', 'bounty': 'Caça-Estrelas', 'heist': 'Roubo',
 };
+const modeMarks = {
+  'brawl-ball': ['⚽︎', 'lavender'], 'showdown-trio': ['✚', 'green'], 'gem-grab': ['◆', 'mauve'],
+  'knockout': ['✕', 'red'], 'hot-zone': ['◎', 'peach'], 'bounty': ['★', 'yellow'], 'heist': ['▣', 'blue'],
+};
 const resultNames = {
   victory: 'Vitória', defeat: 'Derrota', draw: 'Empate',
   '1st': '1º lugar', '2nd': '2º lugar', '3rd': '3º lugar', '4th': '4º lugar',
@@ -32,16 +36,19 @@ let dirty = false;
 let busy = false;
 let online = false;
 let activeTab = 'gameplay';
-let videoMode = localStorage.getItem('borabrawl-video') || 'closed';
+let videoMode = localStorage.getItem('borabrawl-video') || 'open';
 let socket;
 let frame;
 let pointer;
 let drawing = false;
 let retryVideo;
 let nextSetup = 0;
+let setupRevision = 0;
 let performanceRequest = 0;
+let stopRequested = false;
 
 const tabs = [...document.querySelectorAll('[role=tab]')];
+const queueDraftKey = 'borabrawl-queue-draft-v1';
 const number = new Intl.NumberFormat('pt-BR');
 const datetime = new Intl.DateTimeFormat('pt-BR', {dateStyle: 'short', timeStyle: 'short'});
 const value = (n, unit = '') => n == null ? '—' : number.format(n) + unit;
@@ -118,7 +125,6 @@ function setTab(name, focus = false) {
     ui[id].hidden = !active;
     if (active && focus) tab.focus();
   }
-  localStorage.setItem('borabrawl-tab', activeTab);
   syncVideo();
   if (activeTab === 'performance') refreshPerformance();
 }
@@ -140,23 +146,91 @@ function canEdit() {
   return online && !busy && status.phase === 'stopped';
 }
 
+function canChangeQueue() {
+  return !!setup.modes && !busy;
+}
+
+function usesMode(row) {
+  return draft.strategy === 'rotation' || row.mode === draft.mode;
+}
+
 function activeQueue() {
-  return draft.queue.filter(row => draft.strategy === 'rotation' || row.mode === draft.mode);
+  return draft.queue.filter(usesMode);
+}
+
+function planPayload(plan) {
+  const {strategy, mode, queue} = plan;
+  return {strategy, mode, queue: queue.map(({brawler, mode, goal_kind, push_until}) => ({brawler, mode, goal_kind, push_until}))};
+}
+
+function draftFromStorage(data) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(queueDraftKey));
+    if (!saved || !['single', 'rotation'].includes(saved.strategy) || !Object.hasOwn(data.modes, saved.mode)
+        || !Array.isArray(saved.queue) || saved.queue.length > 200) return null;
+    if (saved.queue.some(row => !row || typeof row.brawler !== 'string' || !Object.hasOwn(data.modes, row.mode)
+        || !Object.hasOwn(data.goal_kinds, row.goal_kind) || !Number.isSafeInteger(row.push_until)
+        || row.push_until < 1 || row.push_until > 100000)) return null;
+    return planPayload(saved);
+  } catch {
+    return null;
+  }
+}
+
+function syncDraft() {
+  const payload = JSON.stringify(planPayload(draft));
+  dirty = !!setup.modes && payload !== JSON.stringify(planPayload(setup));
+  try {
+    if (dirty) localStorage.setItem(queueDraftKey, payload);
+    else localStorage.removeItem(queueDraftKey);
+  } catch {
+    // The in-page draft also works when browser storage is unavailable.
+  }
+}
+
+function showModeChoices(modes) {
+  ui['mode-choices'].replaceChildren(...Object.entries(modes).map(([key, label]) => {
+    const choice = node('label', '', 'mode-choice');
+    const input = node('input');
+    input.type = 'radio';
+    input.name = 'event';
+    input.value = key;
+    input.checked = key === draft.mode;
+    const [symbol, color] = modeMarks[key] || ['◇', 'lavender'];
+    choice.dataset.color = color;
+    const mark = node('span', symbol, 'mode-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    choice.append(input, mark, node('span', label, 'mode-name'));
+    return choice;
+  }));
 }
 
 function renderInputs() {
-  const editing = canEdit();
-  for (const control of [ui.schedule, ui.mode, ...ui['add-goal'].elements]) control.disabled = !editing;
-  ui['save-queue'].disabled = !editing || !dirty;
-  ui['start-queue'].disabled = !editing || !activeQueue().length || status.phone !== 'ready' || !!status.battery_wait;
-  ui['start-circuit'].disabled = !editing || !!status.battery_wait;
-  ui['pause-bot'].disabled = !online || busy || !['running', 'paused'].includes(status.phase);
-  ui['pause-bot'].textContent = status.phase === 'paused' ? 'Retomar' : 'Pausar';
-  ui['stop-bot'].disabled = !online || busy || !['running', 'paused', 'starting'].includes(status.phase);
-  ui['stop-bot'].textContent = status.phase === 'paused' ? 'Encerrar pausa' : 'Parar no lobby';
-  for (const item of ui['queue-rows'].querySelectorAll('button, input, select')) {
-    item.disabled = !editing || item.dataset.boundary === 'true';
+  const editing = canChangeQueue();
+  const stopped = canEdit();
+  const inSession = online && !!status.phase && status.phase !== 'stopped';
+  if (!inSession) stopRequested = false;
+  const profile = status.profile === 'circuit' ? 'Circuito Top 3' : 'Fila personalizada';
+  ui['session-label'].textContent = !online ? 'Aguardando o painel…' : inSession
+    ? profile + (stopRequested ? ' · parando no lobby' : ' · ' + (phases[status.phase] || status.phase).toLowerCase())
+    : status.battery_wait ? 'Aguardando recarga do Samsung' : 'Nenhuma fila em execução';
+  ui['queue-edit-note'].hidden = !inSession;
+  ui['queue-edit-note'].textContent = 'Monte a próxima fila aqui. Para salvar e iniciar, pare a sessão no lobby.';
+  ui['save-state'].textContent = !setup.modes ? 'Carregando fila…' : dirty ? 'Rascunho' : 'Fila salva';
+  ui['save-state'].classList.toggle('unsaved', dirty);
+  for (const control of ui['queue-card'].querySelectorAll('input, select, .add-button, .queue-controls button')) {
+    control.disabled = !editing || control.dataset.boundary === 'true';
   }
+  ui['save-queue'].disabled = !stopped || !editing || !dirty;
+  ui['pause-bot'].hidden = !inSession;
+  ui['stop-bot'].hidden = !inSession;
+  const pending = activeQueue().some(row => row.unchecked || (row.progress ?? 0) < row.push_until);
+  ui['start-queue'].disabled = !stopped || !editing || !pending || status.phone !== 'ready' || !!status.battery_wait;
+  ui['start-circuit'].disabled = !stopped || !!status.battery_wait;
+  ui['pause-bot'].disabled = !online || busy || stopRequested || !['running', 'paused'].includes(status.phase);
+  ui['pause-bot'].textContent = status.phase === 'paused' ? 'Retomar' : 'Pausar';
+  ui['stop-bot'].disabled = !online || busy || stopRequested || !['running', 'paused', 'starting'].includes(status.phase);
+  ui['stop-bot'].textContent = stopRequested ? 'Parando no lobby…' : status.phase === 'paused' ? 'Encerrar pausa' : 'Parar no lobby';
 }
 
 function queueAction(label, symbol, action, boundary = false) {
@@ -170,25 +244,34 @@ function queueAction(label, symbol, action, boundary = false) {
 }
 
 function changeQueue() {
-  dirty = true;
+  syncDraft();
   renderQueue();
 }
 
-function moveRow(index, offset) {
+function moveRow(index, destination) {
   const [row] = draft.queue.splice(index, 1);
-  draft.queue.splice(index + offset, 0, row);
+  draft.queue.splice(destination, 0, row);
   changeQueue();
 }
 
 function renderQueue() {
-  ui['mode-label'].textContent = draft.strategy === 'rotation' ? 'Modo para adicionar' : 'Modo';
-  ui['queue-wrap'].hidden = !draft.queue.length;
-  ui['queue-empty'].hidden = !!draft.queue.length;
-  const names = setup.goal_kinds || {};
-  const rows = draft.queue.map((item, index) => {
-    const active = draft.strategy === 'rotation' || item.mode === draft.mode;
+  const rotation = draft.strategy === 'rotation';
+  ui['mode-help'].textContent = rotation ? 'Escolha o modo da próxima meta. O bot alterna a fila em blocos de até duas partidas.'
+    : 'Só entram na fila as metas do modo escolhido.';
+  ui['goal-mode'].textContent = modeName(draft.mode);
+  for (const choice of ui['format-choices'].querySelectorAll('input')) choice.checked = choice.value === draft.strategy;
+  for (const choice of ui['mode-choices'].querySelectorAll('input')) choice.checked = choice.value === draft.mode;
+  const indexes = draft.queue.map((_, index) => index);
+  const active = indexes.filter(index => usesMode(draft.queue[index]));
+  const inactive = indexes.filter(index => !usesMode(draft.queue[index]));
+  const names = {...setup.goal_kinds, 'win-streak': 'Vitórias seguidas'};
+  const rows = group => group.map((index, position) => {
+    const item = draft.queue[index];
+    const brawlerLabel = brawlerName(item.brawler);
+    const modeLabel = modeName(item.mode);
+    const goalLabel = brawlerLabel + ' em ' + modeLabel;
     const kind = node('select');
-    kind.setAttribute('aria-label', 'Meta de ' + brawlerName(item.brawler) + ' em ' + modeName(item.mode));
+    kind.setAttribute('aria-label', 'Meta de ' + goalLabel);
     options(kind, Object.entries(names).filter(([key]) =>
       ['win-streak', 'trophies-earned', item.goal_kind].includes(key)), item.goal_kind);
     kind.addEventListener('change', () => {
@@ -203,7 +286,7 @@ function renderQueue() {
     target.max = '100000';
     target.value = item.push_until;
     target.required = true;
-    target.setAttribute('aria-label', 'Quantidade para ' + brawlerName(item.brawler) + ' em ' + modeName(item.mode));
+    target.setAttribute('aria-label', 'Quantidade para ' + goalLabel);
     target.addEventListener('change', () => {
       if (!target.reportValidity()) {
         target.value = item.push_until;
@@ -212,55 +295,86 @@ function renderQueue() {
       item.push_until = target.valueAsNumber;
       changeQueue();
     });
-    const goal = node('div');
+    const goal = node('div', '', 'queue-goal-editor');
     goal.append(kind, target);
     const completed = !item.unchecked && item.progress >= item.push_until;
-    const note = !active ? 'Fora do modo atual' : item.unchecked ? 'Saldo a confirmar' : completed ? 'Concluída' : '';
-    const progress = withDetail(value(item.progress) + ' / ' + value(item.push_until), note);
-    if (completed && active) progress.classList.add('good');
+    const note = item.unchecked ? 'Saldo a confirmar' : completed ? 'Meta concluída' : '';
+    const progress = node('div', '', 'queue-progress');
+    const caption = node('div', '', 'progress-caption');
+    caption.append(node('span', names[item.goal_kind] || 'Progresso'), node('strong', value(item.progress) + ' / ' + value(item.push_until)));
+    const meter = node('progress');
+    meter.max = item.push_until;
+    meter.value = Math.max(0, item.progress || 0);
+    meter.setAttribute('aria-label', 'Progresso de ' + goalLabel);
+    progress.append(caption, meter);
+    if (note) progress.append(node('small', note, completed ? 'good' : ''));
     const actions = node('div', '', 'queue-controls');
-    actions.append(queueAction('Subir ' + brawlerName(item.brawler), '↑', () => moveRow(index, -1), index === 0),
-      queueAction('Descer ' + brawlerName(item.brawler), '↓', () => moveRow(index, 1), index === draft.queue.length - 1),
-      queueAction('Remover ' + brawlerName(item.brawler), '×', () => {
+    actions.append(queueAction('Subir ' + goalLabel, '↑', () => moveRow(index, group[position - 1]), position === 0),
+      queueAction('Descer ' + goalLabel, '↓', () => moveRow(index, group[position + 1]), position === group.length - 1),
+      queueAction('Remover ' + goalLabel, '×', () => {
         draft.queue.splice(index, 1);
         changeQueue();
       }));
-    const row = tableRow(withDetail(brawlerName(item.brawler), modeName(item.mode)), goal, progress, actions);
-    if (!active) row.className = 'inactive';
+    const row = node('li', '', 'queue-item');
+    row.classList.toggle('goal-complete', completed);
+    const head = node('div', '', 'queue-item-head');
+    const brawler = node('div', '', 'queue-item-name');
+    brawler.append(node('strong', brawlerLabel), node('small', modeLabel));
+    head.append(brawler, actions);
+    row.append(head, goal, progress);
     return row;
   });
-  ui['queue-rows'].replaceChildren(...rows);
+  ui['queue-count'].textContent = active.length + (active.length === 1 ? ' meta' : ' metas');
+  ui['queue-rows'].hidden = !active.length;
+  ui['queue-rows'].replaceChildren(...rows(active));
+  ui['queue-empty'].hidden = !!active.length;
+  ui['queue-empty'].textContent = rotation ? 'Adicione a primeira combinação de modo e brawler.'
+    : 'Adicione um brawler para jogar ' + modeName(draft.mode) + '.';
+  ui['other-goals'].hidden = !inactive.length;
+  ui['other-count'].textContent = '(' + inactive.length + ')';
+  ui['other-rows'].replaceChildren(...rows(inactive));
   renderInputs();
 }
 
 function applySetup(data) {
   const current = JSON.stringify(draft);
   const names = JSON.stringify(setup.brawlers);
-  const first = !setup.modes;
+  const modesChanged = JSON.stringify(setup.modes) !== JSON.stringify(data.modes);
+  const newDraft = !setup.modes ? draftFromStorage(data) : dirty ? draft : null;
   setup = data;
-  if (!dirty && !ui['queue-rows'].contains(document.activeElement)) {
-    draft = {strategy: data.strategy, mode: data.mode, queue: data.queue.map(row => ({...row}))};
+  const editingRow = [ui['queue-rows'], ui['other-rows']].some(rows => rows.contains(document.activeElement));
+  if (!editingRow) {
+    const serverRows = new Map(data.queue.map(row => [row.brawler + '/' + row.mode, row]));
+    draft = planPayload(newDraft || data);
+    for (const row of draft.queue) {
+      const match = serverRows.get(row.brawler + '/' + row.mode);
+      row.progress = match?.goal_kind === row.goal_kind ? match.progress : 0;
+      row.unchecked = match?.goal_kind === row.goal_kind ? match.unchecked : 0;
+    }
+    syncDraft();
   }
-  if (first || names !== JSON.stringify(setup.brawlers)) {
-    options(ui.brawler, (data.brawlers || []).map(name => [brawlerKey(name), name]));
+  if (names !== JSON.stringify(setup.brawlers)) {
+    options(ui.brawler, [['', 'Escolher…'], ...(data.brawlers || []).map(name => [brawlerKey(name), name])]);
   }
-  if (first || current !== JSON.stringify(draft)) {
-    options(ui.mode, Object.entries(data.modes), draft.mode);
-    ui.schedule.value = draft.strategy;
-    renderQueue();
-  }
+  if (modesChanged) showModeChoices(data.modes);
+  if (modesChanged || current !== JSON.stringify(draft)) renderQueue();
   ui['roster-note'].hidden = !!data.roster_verified;
 }
 
-for (const [input, key] of [[ui.schedule, 'strategy'], [ui.mode, 'mode']]) {
-  input.addEventListener('change', () => {
-    draft[key] = input.value;
+for (const [id, key] of [['format-choices', 'strategy'], ['mode-choices', 'mode']]) {
+  ui[id].addEventListener('change', event => {
+    draft[key] = event.target.value;
     changeQueue();
   });
 }
+ui['new-kind'].addEventListener('change', () => {
+  const trophies = ui['new-kind'].value === 'trophies-earned';
+  ui['target-label'].textContent = trophies ? 'Troféus' : 'Vitórias';
+  ui['goal-help'].textContent = trophies ? 'As derrotas podem diminuir o saldo.' : 'Uma derrota zera a sequência.';
+});
 ui['add-goal'].addEventListener('submit', event => {
   event.preventDefault();
-  if (!canEdit() || !ui['add-goal'].reportValidity()) return;
+  if (!canChangeQueue() || !ui['add-goal'].reportValidity()) return;
   if (draft.queue.some(row => row.brawler === ui.brawler.value && row.mode === draft.mode)) {
     feedback('Esse brawler já tem uma meta neste modo.', true);
     return;
@@ -287,7 +401,8 @@ async function act(handler) {
 }
 
 async function saveQueue() {
-  const data = await api('/api/setup', 'PUT', draft);
+  setupRevision += 1;
+  const data = await api('/api/setup', 'PUT', planPayload(draft));
   dirty = false;
   applySetup(data);
   feedback('Fila salva.');
@@ -297,7 +412,11 @@ async function bot(action) {
   await act(async () => {
     if (action === 'start' && dirty) await saveQueue();
     status = await api('/api/bot/' + action, 'POST');
-    if (action === 'stop-at-lobby') feedback('A automação vai encerrar no lobby.');
+    if (action === 'start') feedback('Fila iniciada no Samsung.');
+    if (action === 'stop-at-lobby') {
+      stopRequested = true;
+      feedback('A automação vai encerrar no lobby.');
+    }
   });
 }
 
@@ -390,20 +509,31 @@ function renderStatus() {
   const battery = status.battery?.percent;
   indicator(ui['usb-status'], ready ? 'USB conectado' : online ? 'Aguardando' : 'Sem conexão', ready ? 'good' : 'warn');
   indicator(ui['battery-status'], value(battery, '%'), battery < 10 ? 'bad' : status.battery_wait ? 'warn' : '');
-  indicator(ui['bot-status'], online ? phases[status.phase] || 'Parado' : '—');
-  indicator(ui['live-status'], online ? liveStates[liveState] || liveState : '—', liveState === 'failed' ? 'bad' : '');
+  indicator(ui['bot-status'], online ? phases[status.phase] || 'Parado' : '—',
+    online && status.phase === 'running' ? 'good' : online && status.phase === 'paused' ? 'warn' : '');
+  indicator(ui['live-status'], online ? liveStates[liveState] || liveState : '—',
+    liveState === 'active' ? 'good' : liveState === 'failed' ? 'bad' : '');
   ui['device-note'].textContent = ready ? [
     status.silenced ? 'Aparelho mudo' : '', status.display === 'off' ? 'Tela física apagada' : '',
     status.capture_fps ? value(Math.round(status.capture_fps), ' FPS') : '',
   ].filter(Boolean).join(' · ') : status.detail || 'Aguardando o Samsung.';
+  ui['video-viewport'].classList.toggle('accepts-touch', online && !!status.control);
   ui['open-game'].hidden = !online || status.phone !== 'standby' || (status.battery_wait && !status.battery_wait.ready);
-  ui['match-status'].textContent = status.error || (status.battery_wait
+  const title = game.brawler ? brawlerName(game.brawler) + ' · ' + modeName(game.mode) : '';
+  const note = status.error || (status.battery_wait
     ? 'Aguardando o Samsung carregar até ' + status.battery_wait.target + '%.'
-    : [game.brawler ? brawlerName(game.brawler) + ' · ' + modeName(game.mode) : '', game.notice,
+    : [game.notice,
       game.last_result ? 'Último resultado · ' + (resultNames[game.last_result] || game.last_result) : ''].filter(Boolean).join(' · '));
+  if (ui['match-title'].textContent !== title) ui['match-title'].textContent = title;
+  if (ui['match-note'].textContent !== note) ui['match-note'].textContent = note;
+  ui['match-status'].hidden = !title && !note;
   ui['live-note'].textContent = live.profile ? [
     live.profile, value(live.fps, ' FPS'), value(live.encoded_mbps, ' Mb/s'), 'Confira a publicação no Studio.',
   ].join(' · ') : liveStates[liveState] || liveState;
+  ui['live-note'].hidden = !live.profile && liveState === 'inactive';
+  const liveStarted = ['active', 'activating', 'deactivating'].includes(liveState);
+  ui['start-live'].hidden = liveStarted;
+  ui['stop-live'].hidden = !liveStarted;
   ui['start-live'].disabled = !ready || busy || !!status.battery_wait || !['inactive', 'failed'].includes(liveState);
   ui['stop-live'].disabled = !online || busy || !['active', 'activating'].includes(liveState);
   renderInputs();
@@ -415,9 +545,11 @@ async function watch() {
     status = await api('/api/status');
     online = true;
     const now = Date.now();
-    if (now >= nextSetup) {
+    if (now >= nextSetup && !busy) {
       nextSetup = now + 6000;
-      applySetup(await api('/api/setup'));
+      const revision = setupRevision;
+      const data = await api('/api/setup');
+      if (!busy && revision === setupRevision) applySetup(data);
       if (activeTab === 'performance') await refreshPerformance();
     }
   } catch {
@@ -503,16 +635,21 @@ function stopVideo() {
   const previous = socket;
   socket = undefined;
   previous?.close();
+  if (frame) {
+    const canvas = ui['video-canvas'];
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+  }
   frame = undefined;
   ui['video-message'].hidden = false;
 }
 
 function syncVideo() {
   const viewport = ui['video-viewport'];
+  ui['gameplay-grid'].dataset.video = videoMode;
   viewport.hidden = videoMode === 'closed';
   viewport.classList.toggle('preview', videoMode === 'preview');
   ui['show-video'].hidden = videoMode === 'open';
-  ui['show-video'].textContent = videoMode === 'preview' ? 'Expandir' : 'Abrir vídeo';
+  ui['show-video'].textContent = videoMode === 'preview' ? 'Expandir vídeo' : 'Mostrar vídeo';
   ui['minimize-video'].hidden = videoMode !== 'open';
   ui['close-video'].hidden = videoMode === 'closed';
   const wanted = activeTab === 'gameplay' && videoMode !== 'closed' && !document.hidden ? videoMode : undefined;
@@ -533,8 +670,11 @@ async function paint(buffer, connection) {
     try {
       if (socket !== connection) return;
       const canvas = ui['video-canvas'];
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        ui['video-viewport'].style.setProperty('--video-aspect', width + ' / ' + height);
+      }
       canvas.getContext('2d').drawImage(bitmap, 0, 0);
       if (pointer && pointer.geometry !== geometry) endPointer();
       frame = {geometry, width, height};
@@ -586,7 +726,7 @@ function endPointer(event) {
 }
 
 ui['video-viewport'].addEventListener('pointerdown', event => {
-  if (videoMode !== 'open' || !frame || !status.control || pointer || event.button !== 0) return;
+  if (videoMode !== 'open' || !frame || !online || !status.control || pointer || event.button !== 0) return;
   const position = point(event, false);
   if (!position) return;
   event.preventDefault();
@@ -610,10 +750,21 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 window.addEventListener('blur', () => endPointer());
 document.addEventListener('visibilitychange', syncVideo);
-ui['show-video'].addEventListener('click', () => setVideo('open'));
-ui['minimize-video'].addEventListener('click', () => setVideo('preview'));
-ui['close-video'].addEventListener('click', () => setVideo('closed'));
+ui['show-video'].addEventListener('click', () => {
+  setVideo('open');
+  ui['close-video'].focus();
+});
+ui['minimize-video'].addEventListener('click', () => {
+  setVideo('preview');
+  ui['show-video'].focus();
+});
+ui['close-video'].addEventListener('click', () => {
+  setVideo('closed');
+  ui['show-video'].focus();
+});
 
-if (!['closed', 'preview', 'open'].includes(videoMode)) videoMode = 'closed';
-setTab(localStorage.getItem('borabrawl-tab') || 'gameplay');
+if (!['closed', 'preview', 'open'].includes(videoMode)) videoMode = 'open';
+showModeChoices(defaultModes);
+renderQueue();
+setTab('gameplay');
 watch();
