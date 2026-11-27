@@ -63,6 +63,7 @@ class Panel:
         app.router.add_post("/api/game/open", self.open_game)
         app.router.add_post(r"/api/bot/{action:start|start-circuit|pause|resume|stop|stop-at-lobby|review-continue}", self.command)
         app.router.add_post(r"/api/live/{action:start|stop}", self.live_command)
+        app.router.add_put("/api/training/plan", self.save_training_plan)
         app.router.add_post(r"/api/training/{action:start|pause|resume|stop|rollback/[a-f0-9]+}", self.training_command)
         app.router.add_get("/api/performance", self.performance)
         app.router.add_get("/api/replay/{round}/{match}/{scene}", self.replay)
@@ -99,6 +100,13 @@ class Panel:
 
     async def training_command(self, request):
         return await self.mutate(self.session.command_training, request.match_info["action"])
+
+    async def save_training_plan(self, request):
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({"error": "O plano de treino é inválido."}, status=400)
+        return await self.mutate(self.session.save_training_plan, payload)
 
     async def performance(self, request):
         from .performance import performance

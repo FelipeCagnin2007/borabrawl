@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from borabrawl_web.battery import BatterySample
 from borabrawl_web.performance import performance, replay_scene
 from borabrawl_web.session import Conflict, Session
+from circuit_policy import save_json
 from dashboard_queue import GameplaySchedule, active_plan, legacy_plan, validate_plan
 from gameplay_review import MatchReview, MatchSlot, queue_progress
 
@@ -58,6 +59,27 @@ class DashboardTest(unittest.TestCase):
         loss = result(row, "defeat", trophy_delta=-5, trophies_observed=True)
         unknown = result(row, None, confirmed=False, started=False)
         self.assertEqual(queue_progress(row, [win, loss, unknown], BALL), (4, 0))
+
+    def test_training_plan_belongs_to_verified_roster_and_can_be_saved_during_play(self):
+        options = {"circuit_matchmaking": True, "dashboard": True}
+        with TemporaryDirectory() as folder, patch.dict("os.environ", {"BORABRAWL_STATE_DIR": folder}):
+            owned = ["8bit", "carl", "colt", "elprimo", "jessie"]
+            save_json(Path(folder) / "data/validation_roster.json", {"brawlers": owned})
+            session = Session(Mock(display_state="off"), **options)
+            self.assertEqual(set(session.setup()["training_brawlers"]), set(owned))
+            session.run = Mock(phase="running")
+            chosen = {"kind": "custom", "events": [
+                {"mode": BALL, "brawlers": owned},
+                {"mode": HEIST, "brawlers": ["colt"]},
+            ]}
+            saved = session.save_training_plan(chosen)
+            self.assertEqual(saved["plan"], chosen)
+            for invalid in (["dynamike"], ["8bit", "8-Bit"], [*owned, "dynamike"]):
+                with self.assertRaises(ValueError):
+                    session.save_training_plan({"kind": "custom", "events": [{"mode": BALL, "brawlers": invalid}]})
+            again = Session(Mock(display_state="off"), **options)
+            self.assertEqual(again.circuit_training.status()["plan"], chosen)
+            self.assertEqual(again.save_training_plan({**chosen, "kind": "top3"})["plan"]["events"], chosen["events"])
 
     def test_live_requires_usb_and_fresh_battery(self):
         with TemporaryDirectory() as folder, patch.dict("os.environ", {"BORABRAWL_STATE_DIR": folder}):

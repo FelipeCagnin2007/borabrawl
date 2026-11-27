@@ -21,7 +21,8 @@ from circuit_field import active_policy
 from circuit_policy import SEED_POLICY, STEPS, Tuning, effective, kit, load_policy, read_json, revision, save_json
 from circuit_review import review_device, review_replays
 from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, KNOCKOUT, SELECTED, TRIO, qualifying_failure
-from gameplay_review import read_records, won
+from circuit_training_plan import load_plan
+from gameplay_review import MatchSlot, read_records, won
 from utils import normalize_brawler_name
 
 
@@ -194,6 +195,22 @@ def _field_offer(state, accepted, focus, evaluate, batches):
     return version
 
 
+def _review_focus(state, history, focus, round_id, index):
+    reserved = _reserved_sessions(history, focus)
+    review = review_device(history, reserved_sessions=reserved)
+    delay = min(190, max(85, round(review["latency_ms"] * .65))) if review["latency_samples"] >= 8 else 125
+    replay = review_replays(state / "episodes", mode=focus.mode, brawler=focus.brawler,
+                           training_round=round_id, reserved_sessions=reserved)
+    reasons = dict(review["by_pair"].get(f"{focus.mode}/{focus.brawler}", {}))
+    if replay["blocked"] >= 6:
+        reasons["linha_bloqueada"] = max(1, reasons.get("linha_bloqueada", 0))
+    if replay["confirmed_actions"] >= 8 and replay["latency_p95_ms"] > 300:
+        reasons["latencia_alta"] = max(1, reasons.get("latencia_alta", 0))
+    recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=reasons.get, reverse=True)
+    scenario = recurring[index % min(len(recurring), 3)] if recurring else None
+    return review, replay, delay, scenario
+
+
 def _run(state, *, samples, history, pool=None):
     started_at = time.monotonic()
     trials = 0
@@ -207,12 +224,10 @@ def _run(state, *, samples, history, pool=None):
     index = int(previous.get("cycle", 0)) + 1
     requested = read_json(state / "focus.json", {})
     focus = next((slot for slot in SLOTS if asdict(slot) == requested), SLOTS[(index - 1) % len(SLOTS)])
-    reserved_sessions = _reserved_sessions(history, focus)
-    review = review_device(history, reserved_sessions=reserved_sessions)
-    frame_delay = min(190, max(85, round(review["latency_ms"] * .65))) if review["latency_samples"] >= 8 else 125
+    round_info = read_json(state / "round.json", {})
+    review, replay, frame_delay, scenario = _review_focus(state, history, focus, round_info.get("id"), index)
     search_start = 1703 + index * 101 if index <= 21 else (1 << 40) + index * 256
     holdout_start = 19237 + index * 127 if index <= 21 else (2 << 40) + index * 256
-    round_info = read_json(state / "round.json", {})
     seed_offset = int(revision(round_info["id"])[:8], 16) << 16 if round_info.get("id") else 0
     search_start += seed_offset
     holdout_start += seed_offset
@@ -221,15 +236,6 @@ def _run(state, *, samples, history, pool=None):
     confirmation_start = (3 << 40) + index * 256 + seed_offset
     confirmation_batches = _confirmation_batches(confirmation_start, samples, frame_delay)
     focus_key = f"{focus.mode}/{focus.brawler}"
-    replay = review_replays(state / "episodes", mode=focus.mode, brawler=focus.brawler,
-                           training_round=round_info.get("id"), reserved_sessions=reserved_sessions)
-    reasons = dict(review["by_pair"].get(focus_key, {}))
-    if replay["blocked"] >= 6:
-        reasons["linha_bloqueada"] = max(1, reasons.get("linha_bloqueada", 0))
-    if replay["confirmed_actions"] >= 8 and replay["latency_p95_ms"] > 300:
-        reasons["latencia_alta"] = max(1, reasons.get("latencia_alta", 0))
-    recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=reasons.get, reverse=True)
-    scenario = recurring[index % min(len(recurring), 3)] if recurring else None
     calibrations = {} if arena_changed else previous.get("calibrations", {})
     rival_policy = active_policy(state) if calibrations.get(focus_key, {}).get("ready") else None
 
@@ -380,58 +386,122 @@ def _run_extra_cycle(state, extra, *, samples, pool=None):
     heldout = tuple(range(823133 + index * 137, 823133 + index * 137 + samples * 2))
     confirmation_start = (4 << 40) + index * 256
     confirmation_batches = _confirmation_batches(confirmation_start, samples, 125)
+    comparison = _search_pair(mode, name, tuning, seeds, heldout, confirmation_batches, pool=pool)
+    if comparison["promoted"] is not None:
+        overrides[key] = comparison["promoted"]
+        save_json(extra / "overrides.json", overrides)
+    report = {"source": "simulation-extra", "arena": ARENA_VERSION, "cycle": index,
+              "focus": {"mode": mode, "brawler": name, "kit": kit(name)}, "base_policy": revision(policy), **comparison}
+    return _save_pair_cycle(extra, report, now)
+
+
+def _search_pair(mode, name, tuning, seeds, heldout, confirmation_batches, *, frame_delay=125, scenario=None,
+                 optimizer_seed=None, pool=None):
     simulations = 0
 
-    def evaluate(settings, batch, delay=125):
+    @lru_cache(maxsize=None)
+    def evaluate(settings, batch, delay=frame_delay):
         nonlocal simulations
         simulations += len(batch)
-        return _metrics(simulate_batch(mode, name, settings, batch,
-                                      {"frame_delay_ms": delay, "heldout": batch != seeds}, pool=pool), mode)
+        options = {"frame_delay_ms": delay, "heldout": batch != seeds}
+        return _metrics(simulate_batch(mode, name, settings, batch, options, pool=pool,
+                                      scenario=scenario if batch == seeds else None), mode)
 
     baseline = evaluate(tuning, seeds)
     base_holdout = evaluate(tuning, heldout)
     approved = None
     update = base_holdout
     base_confirmation = approved_confirmation = None
-    for parameter, (low, high, step) in _steps(mode).items():
-        for value in (getattr(tuning, parameter) - step, getattr(tuning, parameter) + step):
-            if not low <= value <= high:
-                continue
-            candidate = replace(tuning, **{parameter: value})
-            compare = evaluate(candidate, seeds)
-            if compare["score"] <= baseline["score"] or _regression(baseline, compare):
-                continue
-            potential = evaluate(candidate, heldout)
-            if potential["score"] <= update["score"] or _regression(base_holdout, potential):
-                continue
-            if base_confirmation is None:
-                base_confirmation = [evaluate(tuning, batch, delay) for batch, delay in confirmation_batches]
-            confirmed = [evaluate(candidate, batch, delay) for batch, delay in confirmation_batches]
-            comparisons = tuple(zip(base_confirmation, confirmed))
-            if (any(_regression(base, new) for base, new in comparisons)
-                    or sum(new["score"] - base["score"] for base, new in comparisons) <= 0):
-                continue
-            approved, update, approved_confirmation = candidate, potential, confirmed
-    if approved is not None:
-        overrides[key] = asdict(approved)
-        save_json(extra / "overrides.json", overrides)
-    elapsed = max(.01, time.monotonic() - now)
-    report = {"source": "simulation-extra", "arena": ARENA_VERSION, "cycle": index,
-              "focus": {"mode": mode, "brawler": name, "kit": kit(name)},
-              "base_policy": revision(policy), "baseline": base_holdout, "candidate": update,
-              "promoted": asdict(approved) if approved else None, "search_seeds": seeds, "holdout_seeds": heldout,
-              "confirmation_seeds": tuple(seed for seeds, _ in confirmation_batches for seed in seeds),
-              "confirmation_delays_ms": tuple(delay for _, delay in confirmation_batches),
-              "confirmation_baseline": base_confirmation,
-              "confirmation_candidate": approved_confirmation,
-              "simulations": simulations, "simulations_per_hour": round(simulations * 3600 / elapsed),
-              "simulations_per_wall_hour": _rolling_rate(extra / "cycles", simulations, elapsed)}
-    save_json(extra / "cycles" / f"{index:06d}.json", report)
-    save_json(extra / "training.json", report)
-    old = extra / "cycles" / f"{index - 96:06d}.json"
+    steps = _steps(mode)
+    candidates = []
+    for parameter, (low, high, step) in steps.items():
+        current = getattr(tuning, parameter)
+        candidates.extend(replace(tuning, **{parameter: value}) for value in (current - step, current + step)
+                          if low <= value <= high)
+    combinations, used_optuna = ([], False) if optimizer_seed is None else _combination_candidates(
+        tuning, lambda settings: evaluate(settings, seeds), baseline, seed=optimizer_seed, steps=steps)
+    candidates.extend(replace(tuning, **changes) for _, changes in combinations)
+    for candidate in candidates:
+        compare = evaluate(candidate, seeds)
+        if compare["score"] <= baseline["score"] or _regression(baseline, compare):
+            continue
+        potential = evaluate(candidate, heldout)
+        if potential["score"] <= update["score"] or _regression(base_holdout, potential):
+            continue
+        if base_confirmation is None:
+            base_confirmation = [evaluate(tuning, batch, delay) for batch, delay in confirmation_batches]
+        confirmed = [evaluate(candidate, batch, delay) for batch, delay in confirmation_batches]
+        comparisons = tuple(zip(base_confirmation, confirmed))
+        if (any(_regression(base, new) for base, new in comparisons)
+                or sum(new["score"] - base["score"] for base, new in comparisons) <= 0):
+            continue
+        approved, update, approved_confirmation = candidate, potential, confirmed
+    return {"baseline": base_holdout, "candidate": update, "promoted": asdict(approved) if approved else None,
+            "search_seeds": seeds, "holdout_seeds": heldout,
+            "confirmation_seeds": tuple(seed for seeds, _ in confirmation_batches for seed in seeds),
+            "confirmation_delays_ms": tuple(delay for _, delay in confirmation_batches),
+            "confirmation_baseline": base_confirmation, "confirmation_candidate": approved_confirmation,
+            "simulations": simulations, "optimizer": "bounded+tpe" if used_optuna else "bounded"}
+
+
+def custom_cycle(state, plan, *, samples, history=None, pool=None):
+    state = Path(state)
+    custom = state / "custom"
+    custom.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (custom / "training.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _run_custom_cycle(state, custom, plan, samples=samples, history=history, pool=pool)
+
+
+def _run_custom_cycle(state, custom, plan, *, samples, history, pool):
+    started = time.monotonic()
+    previous = read_json(custom / "training.json", {})
+    index = previous.get("cycle", 0) + 1
+    queue = [MatchSlot(name, event["mode"]) for event in plan["events"] for name in event["brawlers"]]
+    last = previous.get("focus") or {}
+    last_slot = MatchSlot(last.get("brawler"), last.get("mode"))
+    focus = queue[(queue.index(last_slot) + 1) % len(queue)] if last_slot in queue else queue[0]
+    key = f"{focus.mode}/{focus.brawler}"
+    results = previous.get("results", {}) if previous.get("arena") == ARENA_VERSION else {}
+    progress = results.get(key, {})
+    policy = active_policy(state)
+    reference = Tuning(**progress["tuning"]) if progress else effective(policy, focus.mode, focus.brawler)
+    round_id = read_json(state / "round.json", {}).get("id")
+    offset = (int(revision(round_id)[:8], 16) << 16 if round_id else 0) + index * 256
+    observed, replay, delay, scenario = _review_focus(state, history, focus, round_id, index)
+    search, holdout = (5 << 40) + offset, (6 << 40) + offset
+    seeds = tuple(range(search, search + samples))
+    heldout = tuple(range(holdout, holdout + samples * 2))
+    batches = _confirmation_batches((7 << 40) + offset, samples, delay)
+    stagnation = progress.get("stagnation", 0)
+    comparison = _search_pair(focus.mode, focus.brawler, reference, seeds, heldout, batches,
+                              frame_delay=delay, scenario=scenario, optimizer_seed=index if stagnation >= 3 else None,
+                              pool=pool)
+    promoted = comparison["promoted"]
+    results[key] = {**comparison["candidate"], "cycles": progress.get("cycles", 0) + 1,
+                    "adjustments": progress.get("adjustments", 0) + bool(promoted),
+                    "stagnation": 0 if promoted else stagnation + 1, "tuning": promoted or asdict(reference)}
+    report = {"source": "simulation-custom", "arena": ARENA_VERSION, "cycle": index, "focus": asdict(focus),
+              "training_round": round_id, "base_policy": revision(policy), "reference_tuning": asdict(reference),
+              "observed": observed, "replay_observations": replay, "search_case": scenario, **comparison}
+    return _save_pair_cycle(custom, report, started, results=results)
+
+
+def _save_pair_cycle(folder, report, started, *, results=None):
+    elapsed = max(.01, time.monotonic() - started)
+    index, simulations = report["cycle"], report["simulations"]
+    cycles = folder / "cycles"
+    audit = cycles / f"{index:06d}.json"
+    audit.unlink(missing_ok=True)
+    report.update(duration_seconds=round(elapsed, 2), simulations_per_hour=round(simulations * 3600 / elapsed),
+                  simulations_per_wall_hour=_rolling_rate(cycles, simulations, elapsed))
+    save_json(audit, report)
+    saved = report if results is None else {**report, "results": results}
+    save_json(folder / "training.json", saved)
+    old = cycles / f"{index - 96:06d}.json"
     if index > 96 and not read_json(old, {}).get("promoted"):
         old.unlink(missing_ok=True)
-    return report
+    return saved
 
 
 def _rolling_rate(cycles, simulations, elapsed):
@@ -476,7 +546,10 @@ def main():
     try:
         while not args.cycles or remaining > 0:
             try:
-                if args.queue == "extras" or (args.queue == "mixed" and cycle >= (extra + 1) * 3):
+                plan = load_plan(args.state_dir) if args.queue == "mixed" else None
+                if plan and plan["kind"] == "custom":
+                    report = custom_cycle(args.state_dir, plan, samples=args.samples, history=args.history, pool=pool)
+                elif args.queue == "extras" or (args.queue == "mixed" and cycle >= (extra + 1) * 3):
                     report = extra_cycle(args.state_dir, samples=args.samples, pool=pool)
                     extra = report["cycle"]
                 else:
@@ -484,7 +557,8 @@ def main():
                     cycle = report["cycle"]
             except BlockingIOError:
                 parser.error("Já há um treino usando esse diretório de estado.")
-            print(f"Ciclo {report['cycle']} · {report['focus']['mode']}/{report['focus']['brawler']} · "
+            queue_name = " personalizado" if report["source"] == "simulation-custom" else ""
+            print(f"Ciclo{queue_name} {report['cycle']} · {report['focus']['mode']}/{report['focus']['brawler']} · "
                   f"{'ajuste aprovado na arena' if report.get('accepted') or report.get('promoted') else 'referência mantida'}",
                   flush=True)
             if args.export:

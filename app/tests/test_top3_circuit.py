@@ -25,7 +25,7 @@ from circuit_venue import CircuitVenue
 from circuit_vision import CircuitVision, _find_blue_safe_by_lock, _read_hud
 from borabrawl_web.circuit_training import CircuitTraining
 from gameplay_review import MatchReview, MatchSlot, read_records, result_matches
-from tools.train_circuit import extra_cycle, run_cycle
+from tools.train_circuit import custom_cycle, extra_cycle, run_cycle
 from showdown_trio import _supported_finish
 from usb_events import _is_mode, _new_trophy_card
 from usb_rotation import UsbRotation
@@ -313,6 +313,29 @@ class CircuitTests(unittest.TestCase):
         self.assertIsNone(report["promoted"])
         self.assertEqual(len(report["confirmation_seeds"]), 128)
         self.assertEqual([batch["trials"] for batch in report["confirmation_baseline"]], [64, 64])
+
+    def test_custom_training_rotates_selected_pairs_and_keeps_learned_settings(self):
+        plan = {"kind": "custom", "events": [
+            {"mode": BALL, "brawlers": ["brock"]},
+            {"mode": HEIST, "brawlers": ["brock"]},
+        ]}
+
+        def simulate(mode, brawler, tuning, seed, **options):
+            return simulated_score(12 if tuning.lead_ms == 7 else 10)
+
+        with TemporaryDirectory() as folder, patch("tools.train_circuit.STEPS", {"lead_ms": (0, 7, 7)}), \
+                patch("tools.train_circuit.simulate_match", side_effect=simulate):
+            state = Path(folder)
+            save_json(state / "training.json", {"cycle": 21})
+            first, second, third = (custom_cycle(state, plan, samples=4) for _ in range(3))
+            self.assertEqual([row["focus"]["mode"] for row in (first, second, third)], [BALL, HEIST, BALL])
+            self.assertEqual(third["reference_tuning"]["lead_ms"], 7)
+            self.assertEqual(third["results"][f"{BALL}/brock"]["cycles"], 2)
+            self.assertEqual(third["results"][f"{BALL}/brock"]["adjustments"], 1)
+            self.assertNotEqual(first["search_seeds"], third["search_seeds"])
+            self.assertEqual((state / "training.json").read_text(), '{"cycle":21}\n')
+            self.assertFalse((state / "device_policy.json").exists())
+            self.assertFalse((state / "field_offers").exists())
 
     def test_official_receipts_must_match_map_mode_brawler_and_time(self):
         with TemporaryDirectory() as folder:

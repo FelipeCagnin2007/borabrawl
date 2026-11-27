@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#eff1f5">
   <title>BoraBrawl</title>
-  <link rel="stylesheet" href="/static/panel.css?v=gameplay-3">
-  <script type="module" src="/static/panel.js?v=gameplay-3"></script>
+  <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png">
+  <link rel="stylesheet" href="/static/panel.css?v=latte-5">
+  <script type="module" src="/static/panel.js?v=latte-5"></script>
 </head>
 <body>
   <header class="masthead">
@@ -65,7 +67,10 @@
                 <span id="goal-mode" class="mode-tag"></span>
               </div>
               <div class="goal-form">
-                <div class="form-field"><label for="brawler">Brawler</label><select id="brawler" required></select></div>
+                <div class="form-field">
+                  <label for="brawler">Brawler</label>
+                  <div class="brawler-field"><span id="brawler-preview" aria-hidden="true"></span><select id="brawler" required></select></div>
+                </div>
                 <div class="form-field"><label for="new-kind">Meta</label><select id="new-kind" aria-describedby="goal-help"><option value="win-streak">Vitórias seguidas</option><option value="trophies-earned">Saldo de troféus</option></select></div>
                 <div class="form-field"><label for="new-target" id="target-label">Vitórias</label><input id="new-target" type="number" required min="1" max="100000" value="2" inputmode="numeric"></div>
               </div>
@@ -107,7 +112,7 @@
               <button id="open-game" type="button" hidden>Abrir jogo</button>
             </div>
             <div id="match-status" class="monitor-controls" aria-live="polite" hidden>
-              <p id="match-title" class="match-title"></p>
+              <div id="match-title" class="match-title"></div>
               <p id="match-note" class="muted"></p>
             </div>
           </section>
@@ -147,6 +152,34 @@
           <button id="rollback-training">Restaurar versão</button>
         </div>
       </section>
+      <section id="training-plan-section" class="surface" aria-labelledby="training-plan-title" hidden>
+        <header class="section-head">
+          <h2 id="training-plan-title">Plano de treino</h2>
+          <span id="training-plan-count" class="muted"></span>
+        </header>
+        <form id="training-plan" class="queue-compose">
+          <fieldset>
+            <legend>Tipo de treino</legend>
+            <div class="segmented" id="training-kind">
+              <label><input type="radio" name="training-kind" value="top3" checked><span>Circuito Top 3</span></label>
+              <label><input type="radio" name="training-kind" value="custom"><span>Personalizado</span></label>
+            </div>
+          </fieldset>
+          <div id="training-builder" class="training-builder" hidden>
+            <p class="muted">Escolha até cinco brawlers da conta por evento. A arena repete essa fila no Ubuntu.</p>
+            <div class="training-picker">
+              <label class="form-field">Evento<select id="training-event"></select></label>
+              <label class="form-field">Brawler<select id="training-brawler"></select></label>
+              <button id="training-add" type="button">Adicionar</button>
+            </div>
+            <div id="training-pairs" class="training-pairs"></div>
+          </div>
+          <div class="actions">
+            <button id="save-training-plan" type="submit" disabled>Salvar plano</button>
+            <p id="training-plan-state" class="muted" role="status"></p>
+          </div>
+        </form>
+      </section>
       <section class="surface learning-archive" aria-labelledby="archive-title">
         <div>
           <h2 id="archive-title">Aprendizado no GitHub</h2>
@@ -173,9 +206,10 @@
             <p id="impact-note" class="muted"></p>
           </section>
           <details class="surface">
-            <summary>Resultados da arena</summary>
+            <summary id="simulation-title">Resultados da arena</summary>
             <div class="table-wrap">
-              <table><thead><tr><th>Evento / brawler</th><th>Vitórias</th><th>Amostra</th></tr></thead>
+              <table><thead><tr><th>Evento / brawler</th><th>Vitórias</th><th>Amostra</th>
+                <th id="simulation-cycles" hidden>Ciclos</th><th id="simulation-adjustments" hidden>Ajustes</th></tr></thead>
                 <tbody id="simulation-rows"></tbody></table>
             </div>
           </details>

@@ -9,6 +9,10 @@ Abra com `bora-brawl`. No Mac, execute `ssh -NT borabrawl-web` e acesse `http://
 - **Desempenho** consulta resultados e cenas salvas da rodada atual e das rodadas arquivadas. As métricas indicam o tamanho da amostra.
 - **Live** usa a chave configurada por `bora-brawl live configurar`. O YouTube Studio permite ativar início e encerramento automáticos no evento. Encerrar a live pelo painel deixa a partida e o treino rodando.
 
+Em **Treinamento → Plano de treino**, escolha **Personalizado**, adicione até cinco brawlers verificados da conta por evento e clique em **Salvar plano**. A arena percorre os pares em rodízio. Salvar durante o treino troca a seleção no próximo ciclo. Se o treino estiver parado, **Iniciar treino** retoma o plano salvo. A conclusão das séries do Samsung e o ciclo do Ubuntu são independentes. Os resultados do plano personalizado ficam na arena e entram na exportação do checkpoint.
+
+O painel serve uma cópia local dos ícones retornados pela BrawlAPI. Para atualizar as imagens, execute `python -B -m tools.refresh_panel_icons` em `app` com o Python do BoraBrawl. [Catálogo da BrawlAPI](https://brawlapi.com/icons).
+
 O estado fica em `~/.local/state/borabrawl/circuit-top3` por padrão. Rodadas anteriores ficam no diretório irmão `archives`. O arquivo `data/circuit/round.json` identifica a rodada. O treinador salva políticas e relatórios por versão em `data/circuit`. A promoção no Samsung exige ao menos 20 resultados por versão em condições comparáveis. O ensaio inicial de seis pares pode reprovar uma candidata com regressão acentuada.
 
 ## Checkpoints no GitHub

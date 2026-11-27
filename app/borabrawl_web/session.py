@@ -756,6 +756,7 @@ class Session:
                                    key=str.casefold)
             return {**plan, "modes": {key: spec.title for key, spec in EVENTS.items()}, "brawlers": display_names,
                     "roster_verified": bool(verified), "rotation": roster.get("rotation", []),
+                    "training_brawlers": self._training_roster(verified),
                     "profile": self._profile, "circuit": self.circuit, "goal_kinds": DASHBOARD_GOALS}
         if not self.validation and any(row.get("goal_id") for row in queue):
             records = read_records(resolve_project_path("logs/gameplay_matches.jsonl"))
@@ -803,6 +804,11 @@ class Session:
         saved = read_json(resolve_project_path("data/validation_roster.json"), {})
         names = saved.get("brawlers", [])
         return {normalize_brawler_name(name) for name in names if isinstance(name, str)}
+
+    @staticmethod
+    def _training_roster(verified):
+        catalog = load_catalog()
+        return {name: profile.name for name in verified if (profile := catalog.get(name)) is not None}
 
     def _require_stopped(self):
         if self.closing.is_set() or (self.run and self.run.phase != "stopped"):
@@ -980,6 +986,23 @@ class Session:
                 self._encoder_status = "deactivating"
             self._live_checked_at = time.monotonic()
             return {"state": self._encoder_status}
+
+    def save_training_plan(self, payload):
+        from circuit_training_plan import load_plan, validate_plan
+
+        with self._lock:
+            if not self.dashboard or self.closing.is_set():
+                raise Conflict("O treinador independente precisa do painel em execução.")
+            plan = validate_plan(payload)
+            state = self.circuit_training.path
+            if plan["events"] and (plan["kind"] == "custom" or plan["events"] != load_plan(state)["events"]):
+                roster = self._training_roster(self._known_roster(read_json(state / "official_api.json", {})))
+                if not roster:
+                    raise Conflict("Aguarde o BoraBrawl confirmar o elenco da conta no Samsung.")
+                if any(name not in roster for event in plan["events"] for name in event["brawlers"]):
+                    raise ValueError("Use apenas brawlers confirmados na sua conta e disponíveis na arena.")
+            save_json(state / "custom/plan.json", plan)
+            return self.circuit_training.status()
 
     def command_training(self, action):
         if not self.dashboard:

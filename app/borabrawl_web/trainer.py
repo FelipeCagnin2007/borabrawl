@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from circuit_field import active_policy
 from circuit_policy import read_json, revision, save_json
+from circuit_training_plan import load_plan
 
 from .circuit_training import CircuitTraining
 
@@ -75,6 +76,19 @@ class TrainingClient:
         status = self._monitor.status()
         status.update(saved if fresh else {"phase": "paused" if paused else "stopped", "workers": 0})
         status.update(round=self.round, device_policy=revision(active_policy(self.path)))
+        plan = load_plan(self.path)
+        custom = read_json(self.path / "custom/training.json", {})
+        results = custom.get("results", {})
+        status["plan"] = plan
+        status["custom"] = {
+            "cycle": custom.get("cycle", 0), "focus": custom.get("focus"),
+            "simulations_per_hour": custom.get("simulations_per_wall_hour"),
+            "replay_observations": custom.get("replay_observations"),
+            "optimizer": custom.get("optimizer"),
+            "results": [{"mode": event["mode"], "brawler": brawler,
+                         **results.get(f"{event['mode']}/{brawler}", {})}
+                        for event in plan["events"] for brawler in event["brawlers"]],
+        }
         status["device_versions"] = sorted(path.stem for path in (self.path / "device_versions").glob("*.json")
                                            if path.stem != status["device_policy"])
         version = status.get("field_offer")

@@ -25,6 +25,11 @@ class CircuitCheckpointTests(unittest.TestCase):
         save_json(self.state / "training.json", {"cycle": 4})
         save_json(self.state / "cycles/000004.json", {"cycle": 4})
         save_json(self.state / "cycles/000005.json", {"cycle": 5})
+        plan = {"kind": "custom", "events": [{"mode": "heist", "brawlers": ["brock"]}]}
+        save_json(self.state / "custom/plan.json", plan)
+        save_json(self.state / "custom/training.json", {"cycle": 1})
+        save_json(self.state / "custom/cycles/000001.json", {"cycle": 1})
+        save_json(self.state / "custom/cycles/000002.json", {"cycle": 2})
         log = self.root / "logs/gameplay_matches.jsonl"
         log.parent.mkdir()
         log.write_text(encode({"source": "device", "attempt_id": "1", "started": True, "confirmed": True,
@@ -46,6 +51,9 @@ class CircuitCheckpointTests(unittest.TestCase):
         self.assertEqual(read_json(restored / "data/circuit" / self.episode)["actions"], [1])
         self.assertTrue((restored / "data/circuit/device_policy.json").is_file())
         self.assertFalse((restored / "data/circuit/cycles/000005.json").exists())
+        self.assertEqual(read_json(restored / "data/circuit/custom/plan.json"), plan)
+        self.assertTrue((restored / "data/circuit/custom/cycles/000001.json").exists())
+        self.assertFalse((restored / "data/circuit/custom/cycles/000002.json").exists())
         with self.assertRaisesRegex(ValueError, "diretório vazio"):
             restore_checkpoint(archive, restored)
 

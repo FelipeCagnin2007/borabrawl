@@ -32,6 +32,8 @@ const lobbyNames = {
 let status = {};
 let setup = {};
 let draft = {strategy: 'single', mode: 'brawl-ball', queue: []};
+let trainingDraft = {kind: 'top3', events: []};
+let trainingDirty = false;
 let dirty = false;
 let busy = false;
 let online = false;
@@ -46,9 +48,11 @@ let nextSetup = 0;
 let setupRevision = 0;
 let performanceRequest = 0;
 let stopRequested = false;
+let iconCatalog;
 
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const queueDraftKey = 'borabrawl-queue-draft-v1';
+const maxTrainingBrawlers = 5;
 const number = new Intl.NumberFormat('pt-BR');
 const datetime = new Intl.DateTimeFormat('pt-BR', {dateStyle: 'short', timeStyle: 'short'});
 const value = (n, unit = '') => n == null ? '—' : number.format(n) + unit;
@@ -65,6 +69,65 @@ function node(tag, contents = '', className) {
   return element;
 }
 
+function applyGameIcon(element) {
+  const group = iconCatalog?.[element.dataset.iconGroup];
+  const key = element.dataset.iconKey;
+  const cell = group && Object.hasOwn(group, key) ? group[key] : null;
+  if (!Array.isArray(cell) || cell.length !== 2) return;
+  const [column, row] = cell;
+  const x = 100 * column / Math.max(1, iconCatalog.columns - 1);
+  const y = 100 * row / Math.max(1, iconCatalog.rows - 1);
+  element.style.setProperty('--game-icon-position', x + '% ' + y + '%');
+  element.classList.add('has-art');
+}
+
+function gameIcon(group, key, small = false) {
+  const symbol = group === 'modes' ? modeMarks[key]?.[0] || '◇' : key ? brawlerName(key).slice(0, 1).toUpperCase() : '○';
+  const element = node('span', symbol, small ? 'game-icon small-icon' : 'game-icon');
+  element.setAttribute('aria-hidden', 'true');
+  element.dataset.iconGroup = group;
+  element.dataset.iconKey = key || '';
+  applyGameIcon(element);
+  return element;
+}
+
+async function loadGameIcons() {
+  try {
+    const catalog = await api('/static/game-icons/catalog.json');
+    if (!/^[a-f0-9]{16}\.webp$/.test(catalog.sheet) || !Number.isInteger(catalog.columns) || catalog.columns < 1
+        || !Number.isInteger(catalog.rows) || catalog.rows < 1) return;
+    const image = new Image();
+    image.src = '/static/game-icons/' + catalog.sheet;
+    await image.decode();
+    iconCatalog = catalog;
+    document.documentElement.style.setProperty('--game-icon-sheet', `url("${image.src}")`);
+    document.documentElement.style.setProperty('--game-icon-scale', `${catalog.columns * 100}% ${catalog.rows * 100}%`);
+    for (const element of document.querySelectorAll('.game-icon')) applyGameIcon(element);
+  } catch {
+    // Keep the text labels and symbols usable if the icon catalog is unavailable.
+  }
+}
+
+function eventLabel(mode, name = modeName(mode)) {
+  const label = node('span', '', 'event-label');
+  label.append(gameIcon('modes', mode, true), document.createTextNode(name));
+  return label;
+}
+
+function characterLabel(key, mode, name = brawlerName(key), event = modeName(mode), detail = '') {
+  const label = node('div', '', 'character-label');
+  const copy = node('div');
+  copy.append(node('strong', name));
+  if (mode) {
+    const note = node('small');
+    note.append(eventLabel(mode, event));
+    if (detail) note.append(node('span', detail));
+    copy.append(note);
+  }
+  label.append(gameIcon('brawlers', key), copy);
+  return label;
+}
+
 function options(select, choices, active = select.value) {
   select.replaceChildren(...choices.map(([key, label]) => new Option(label, key)));
   if (choices.some(([key]) => key === active)) select.value = active;
@@ -79,12 +142,6 @@ function tableRow(...cells) {
     row.append(td);
   }
   return row;
-}
-
-function withDetail(title, detail) {
-  const wrapper = node('div', title);
-  if (detail) wrapper.append(node('small', detail));
-  return wrapper;
 }
 
 function displayMetrics(container, rows) {
@@ -127,6 +184,7 @@ function setTab(name, focus = false) {
   }
   syncVideo();
   if (activeTab === 'performance') refreshPerformance();
+  if (activeTab === 'training') renderTraining();
 }
 
 for (const [index, tab] of tabs.entries()) {
@@ -196,11 +254,8 @@ function showModeChoices(modes) {
     input.name = 'event';
     input.value = key;
     input.checked = key === draft.mode;
-    const [symbol, color] = modeMarks[key] || ['◇', 'lavender'];
-    choice.dataset.color = color;
-    const mark = node('span', symbol, 'mode-mark');
-    mark.setAttribute('aria-hidden', 'true');
-    choice.append(input, mark, node('span', label, 'mode-name'));
+    choice.dataset.color = modeMarks[key]?.[1] || 'lavender';
+    choice.append(input, gameIcon('modes', key), node('span', label, 'mode-name'));
     return choice;
   }));
 }
@@ -258,7 +313,7 @@ function renderQueue() {
   const rotation = draft.strategy === 'rotation';
   ui['mode-help'].textContent = rotation ? 'Escolha o modo da próxima meta. O bot alterna a fila em blocos de até duas partidas.'
     : 'Só entram na fila as metas do modo escolhido.';
-  ui['goal-mode'].textContent = modeName(draft.mode);
+  ui['goal-mode'].replaceChildren(eventLabel(draft.mode));
   for (const choice of ui['format-choices'].querySelectorAll('input')) choice.checked = choice.value === draft.strategy;
   for (const choice of ui['mode-choices'].querySelectorAll('input')) choice.checked = choice.value === draft.mode;
   const indexes = draft.queue.map((_, index) => index);
@@ -318,9 +373,7 @@ function renderQueue() {
     const row = node('li', '', 'queue-item');
     row.classList.toggle('goal-complete', completed);
     const head = node('div', '', 'queue-item-head');
-    const brawler = node('div', '', 'queue-item-name');
-    brawler.append(node('strong', brawlerLabel), node('small', modeLabel));
-    head.append(brawler, actions);
+    head.append(characterLabel(item.brawler, item.mode, brawlerLabel), actions);
     row.append(head, goal, progress);
     return row;
   });
@@ -355,11 +408,18 @@ function applySetup(data) {
   }
   if (names !== JSON.stringify(setup.brawlers)) {
     options(ui.brawler, [['', 'Escolher…'], ...(data.brawlers || []).map(name => [brawlerKey(name), name])]);
+    updateBrawlerPreview();
   }
   if (modesChanged) showModeChoices(data.modes);
   if (modesChanged || current !== JSON.stringify(draft)) renderQueue();
   ui['roster-note'].hidden = !!data.roster_verified;
 }
+
+function updateBrawlerPreview() {
+  ui['brawler-preview'].replaceChildren(gameIcon('brawlers', ui.brawler.value));
+}
+
+ui.brawler.addEventListener('change', updateBrawlerPreview);
 
 for (const [id, key] of [['format-choices', 'strategy'], ['mode-choices', 'mode']]) {
   ui[id].addEventListener('change', event => {
@@ -390,6 +450,7 @@ async function act(handler) {
   busy = true;
   feedback();
   renderInputs();
+  if (activeTab === 'training') renderTraining();
   try {
     await handler();
   } catch (error) {
@@ -444,27 +505,147 @@ ui['rollback-training'].addEventListener('click', () => act(async () => {
   feedback('Versão restaurada.');
 }));
 
+function trainingPlanKey(plan) {
+  return JSON.stringify([plan.kind, plan.events.map(event => [event.mode, event.brawlers])]);
+}
+
+function changeTrainingPlan() {
+  trainingDirty = trainingPlanKey(trainingDraft) !== trainingPlanKey(status.circuit.training.plan);
+  renderTraining();
+}
+
+ui['training-kind'].addEventListener('change', event => {
+  trainingDraft.kind = event.target.value;
+  changeTrainingPlan();
+});
+ui['training-event'].addEventListener('change', renderTraining);
+ui['training-brawler'].addEventListener('change', renderTraining);
+ui['training-add'].addEventListener('click', () => {
+  const mode = ui['training-event'].value;
+  const name = ui['training-brawler'].value;
+  let event = trainingDraft.events.find(row => row.mode === mode);
+  if (event?.brawlers.includes(name) || event?.brawlers.length >= maxTrainingBrawlers) return;
+  if (!event) {
+    event = {mode, brawlers: []};
+    trainingDraft.events.push(event);
+  }
+  event.brawlers.push(name);
+  ui['training-brawler'].value = '';
+  changeTrainingPlan();
+});
+ui['training-pairs'].addEventListener('click', click => {
+  const button = click.target.closest('[data-training-name]');
+  if (!button) return;
+  const event = trainingDraft.events.find(row => row.mode === button.dataset.trainingMode);
+  event.brawlers = event.brawlers.filter(name => name !== button.dataset.trainingName);
+  trainingDraft.events = trainingDraft.events.filter(row => row.brawlers.length);
+  changeTrainingPlan();
+  ui['training-brawler'].focus();
+});
+ui['training-plan'].addEventListener('submit', event => {
+  event.preventDefault();
+  if (ui['save-training-plan'].disabled) return;
+  act(async () => {
+    const training = await api('/api/training/plan', 'PUT', trainingDraft);
+    status.circuit = {...status.circuit, training};
+    trainingDirty = false;
+    feedback('Plano de treino salvo.');
+  });
+});
+
+function updateTrainingOptions(select, choices) {
+  const key = JSON.stringify(choices);
+  if (select.dataset.choices === key) return;
+  options(select, choices);
+  select.dataset.choices = key;
+}
+
+function renderTrainingPlan(training, running) {
+  const saved = training.plan;
+  ui['training-plan-section'].hidden = !saved;
+  if (!saved) return;
+  if (!trainingDirty) trainingDraft = structuredClone(saved);
+  const locked = !online || busy;
+  const custom = trainingDraft.kind === 'custom';
+  for (const radio of ui['training-kind'].querySelectorAll('input')) {
+    radio.disabled = locked;
+    radio.checked = trainingDraft.kind === radio.value;
+  }
+  ui['training-builder'].hidden = !custom;
+  const eventSelect = ui['training-event'];
+  const brawlerSelect = ui['training-brawler'];
+  updateTrainingOptions(eventSelect, Object.entries(setup.modes || defaultModes));
+  const event = trainingDraft.events.find(row => row.mode === eventSelect.value);
+  const names = Object.entries(setup.training_brawlers || {});
+  const atLimit = (event?.brawlers.length || 0) >= maxTrainingBrawlers;
+  const choices = names.filter(([key]) => !event?.brawlers.includes(key)).sort(([, a], [, b]) => a.localeCompare(b, 'pt-BR'));
+  const placeholder = atLimit ? 'Limite atingido' : choices.length ? 'Escolher…' : 'Sem opções';
+  updateTrainingOptions(brawlerSelect, [['', placeholder], ...(atLimit ? [] : choices)]);
+  eventSelect.disabled = locked;
+  brawlerSelect.disabled = locked || atLimit || !choices.length;
+  ui['training-add'].disabled = brawlerSelect.disabled || !brawlerSelect.value;
+
+  const pairs = ui['training-pairs'];
+  const key = JSON.stringify([trainingDraft.events, names]);
+  if (pairs.dataset.selection !== key) {
+    pairs.dataset.selection = key;
+    pairs.replaceChildren(...trainingDraft.events.map(({mode, brawlers}) => {
+      const row = node('div', '', 'training-pair');
+      const title = node('div', '', 'training-pair-title');
+      title.append(eventLabel(mode), node('span', brawlers.length + ' / ' + maxTrainingBrawlers, 'muted'));
+      const picks = node('div', '', 'training-picks');
+      for (const name of brawlers) {
+        const label = setup.training_brawlers?.[name] || brawlerName(name);
+        const button = node('button', '', 'training-pick');
+        button.type = 'button';
+        button.dataset.trainingMode = mode;
+        button.dataset.trainingName = name;
+        button.setAttribute('aria-label', 'Remover ' + label + ' de ' + modeName(mode));
+        const remove = node('span', '×', 'muted');
+        remove.setAttribute('aria-hidden', 'true');
+        button.append(gameIcon('brawlers', name, true), document.createTextNode(label), remove);
+        picks.append(button);
+      }
+      row.append(title, picks);
+      return row;
+    }));
+  }
+  for (const button of pairs.querySelectorAll('button')) button.disabled = locked;
+  const size = trainingDraft.events.reduce((total, row) => total + row.brawlers.length, 0);
+  ui['training-plan-count'].textContent = custom && size ? value(size) + (size === 1 ? ' combinação' : ' combinações') : '';
+  ui['save-training-plan'].disabled = locked || !trainingDirty || (custom && (!size || !names.length));
+  const note = custom && !names.length ? 'Aguardando confirmação do elenco no Samsung.' :
+    trainingDirty && custom && !size ? 'Adicione um brawler para salvar.' :
+    trainingDirty ? (running ? 'O plano salvo vale a partir do próximo ciclo.' : 'Salve o plano antes de iniciar.') :
+    custom ? 'Ajustes do plano personalizado ficam na arena.' : '';
+  if (ui['training-plan-state'].textContent !== note) ui['training-plan-state'].textContent = note;
+}
+
 function renderTraining() {
   const training = status.circuit?.training || {};
   const validation = status.gameplay?.validation || {};
   const running = ['training', 'waiting', 'throttled', 'storage', 'paused'].includes(training.phase);
-  ui['start-training'].disabled = !online || busy || running;
+  const custom = training.plan?.kind === 'custom';
+  const arena = custom ? training.custom || {} : training;
+  renderTrainingPlan(training, running);
+  ui['start-training'].disabled = !online || busy || running || trainingDirty;
   ui['pause-training'].disabled = !online || busy || !running;
   ui['pause-training'].textContent = training.phase === 'paused' ? 'Retomar treino' : 'Pausar treino';
   ui['stop-training'].disabled = !online || busy || !running;
   displayMetrics(ui['training-metrics'], [
-    ['Estado', trainingPhases[training.phase] || 'Aguardando'], ['Ciclo', value(training.cycle)],
-    ['Simulações/h', value(training.simulations_per_hour)], ['Processos', value(training.workers || 0)],
+    ['Estado', trainingPhases[training.phase] || 'Aguardando'], ['Ciclo', value(arena.cycle)],
+    ['Simulações/h', value(arena.simulations_per_hour)], ['Processos', value(training.workers || 0)],
     ['Versão no Samsung', short(training.device_policy)], ['Rodada', training.round?.id?.split('T')[0] || '—'],
   ]);
-  const focus = training.focus;
-  ui['training-note'].textContent = focus ? 'Treinando ' + brawlerName(focus.brawler) + ' · ' + modeName(focus.mode)
-    + (training.optimizer ? ' · ' + training.optimizer : '')
-    + (training.replay_observations?.episodes ? ' · ' + value(training.replay_observations.episodes)
+  const focus = arena.focus;
+  ui['training-note'].textContent = focus ? (custom ? 'Último ciclo personalizado · ' : 'Treinando ')
+    + brawlerName(focus.brawler) + ' · ' + modeName(focus.mode)
+    + (arena.optimizer ? ' · ' + arena.optimizer : '')
+    + (arena.replay_observations?.episodes ? ' · ' + value(arena.replay_observations.episodes)
       + ' episódios reais analisados' : '') : 'Aguardando o primeiro lote.';
   if (training.phase === 'throttled') ui['training-note'].textContent = 'Simulação em pausa por pressão de captura, latência ou USB.';
   if (training.phase === 'storage') ui['training-note'].textContent = 'Simulação em pausa pelo limite de armazenamento.';
-  ui['training-extra'].hidden = !training.extras?.focus;
+  ui['training-extra'].hidden = custom || !training.extras?.focus;
   if (!ui['training-extra'].hidden) ui['training-extra'].textContent =
     'Fila experimental · ' + brawlerName(training.extras.focus.brawler) + ' · ' + modeName(training.extras.focus.mode);
   ui['versions-wrap'].hidden = !training.device_versions?.length;
@@ -473,12 +654,16 @@ function renderTraining() {
   ui['rollback-training'].disabled = !canEdit();
   ui['circuit-count'].textContent = validation.total ? validation.done + ' / ' + validation.total + ' certificados' : '—';
   ui['circuit-rows'].replaceChildren(...(validation.pairs || []).map(item => tableRow(
-    withDetail(item.name || brawlerName(item.brawler), item.event || modeName(item.mode)),
+    characterLabel(item.brawler, item.mode, item.name || brawlerName(item.brawler), item.event || modeName(item.mode)),
     value(item.current) + ' / ' + value(validation.goal), value(item.matches),
     item.failure || (item.unavailable ? 'Evento fora da rotação' : '—'),
   )));
-  ui['simulation-rows'].replaceChildren(...(training.results || []).map(item =>
-    tableRow(withDetail(brawlerName(item.brawler), modeName(item.mode)), value(item.wins), value(item.trials))));
+  ui['simulation-title'].textContent = custom ? 'Resultados do treino personalizado' : 'Resultados da arena';
+  ui['simulation-cycles'].hidden = !custom;
+  ui['simulation-adjustments'].hidden = !custom;
+  ui['simulation-rows'].replaceChildren(...(arena.results || []).map(item =>
+    tableRow(characterLabel(item.brawler, item.mode), value(item.wins), value(item.trials),
+      ...(custom ? [value(item.cycles || 0), value(item.adjustments || 0)] : []))));
   const offer = training.offer_detail;
   const field = status.gameplay?.field_check || training.last_field_check;
   const trial = validation.controlled_trial;
@@ -519,12 +704,15 @@ function renderStatus() {
   ].filter(Boolean).join(' · ') : status.detail || 'Aguardando o Samsung.';
   ui['video-viewport'].classList.toggle('accepts-touch', online && !!status.control);
   ui['open-game'].hidden = !online || status.phone !== 'standby' || (status.battery_wait && !status.battery_wait.ready);
-  const title = game.brawler ? brawlerName(game.brawler) + ' · ' + modeName(game.mode) : '';
+  const title = game.brawler ? [game.brawler, brawlerName(game.brawler), game.mode].join('/') : '';
   const note = status.error || (status.battery_wait
     ? 'Aguardando o Samsung carregar até ' + status.battery_wait.target + '%.'
     : [game.notice,
       game.last_result ? 'Último resultado · ' + (resultNames[game.last_result] || game.last_result) : ''].filter(Boolean).join(' · '));
-  if (ui['match-title'].textContent !== title) ui['match-title'].textContent = title;
+  if (ui['match-title'].dataset.title !== title) {
+    ui['match-title'].replaceChildren(...(title ? [characterLabel(game.brawler, game.mode)] : []));
+    ui['match-title'].dataset.title = title;
+  }
   if (ui['match-note'].textContent !== note) ui['match-note'].textContent = note;
   ui['match-status'].hidden = !title && !note;
   ui['live-note'].textContent = live.profile ? [
@@ -600,8 +788,8 @@ async function refreshPerformance() {
           replay.append(link);
         }
       }
-      const match = withDetail(brawlerName(item.brawler),
-        [modeName(item.mode), item.map, datetime.format(new Date(item.at * 1000))].filter(Boolean).join(' · '));
+      const detail = [item.map, datetime.format(new Date(item.at * 1000))].filter(Boolean).join(' · ');
+      const match = characterLabel(item.brawler, item.mode, brawlerName(item.brawler), modeName(item.mode), detail);
       return tableRow(match, item.confirmed ? resultNames[item.result] || item.result : 'Inconclusivo',
         signed(item.trophy_delta), item.scenes.length ? replay : '—');
     }));
@@ -765,6 +953,8 @@ ui['close-video'].addEventListener('click', () => {
 
 if (!['closed', 'preview', 'open'].includes(videoMode)) videoMode = 'open';
 showModeChoices(defaultModes);
+loadGameIcons();
+updateBrawlerPreview();
 renderQueue();
 setTab('gameplay');
 watch();

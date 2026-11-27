@@ -15,10 +15,11 @@ from gameplay_review import read_records
 
 STATE_FILES = frozenset({
     "round.json", "policy.json", "device_policy.json", "training.json", "certification.json", "lobby_timings.json",
-    "extras/training.json", "extras/overrides.json",
+    "extras/training.json", "extras/overrides.json", "custom/plan.json", "custom/training.json",
 })
 HISTORY_FILES = {
     "cycles": r"\d+\.json", "extras/cycles": r"\d+\.json", "extras/archives": r"cycle-\d+\.json",
+    "custom/cycles": r"\d+\.json",
     "versions": r"[a-f0-9]{20}\.json", "device_versions": r"[a-f0-9]{20}\.json",
     "field_offers": r"[a-f0-9]{20}\.json", "field_checks": r"[a-f0-9]{20}\.json",
     "episodes": r"[a-f0-9]{32}\.json",
@@ -80,7 +81,8 @@ def _files(state, previous, *, current):
         path = state / key
         if not path.is_symlink() and (data := read_json(path)) is not None:
             files[key] = data
-    last_cycle = {"cycles": report.get("cycle"), "extras/cycles": files.get("extras/training.json", {}).get("cycle")}
+    last_cycle = {"cycles": report.get("cycle"), "extras/cycles": files.get("extras/training.json", {}).get("cycle"),
+                  "custom/cycles": files.get("custom/training.json", {}).get("cycle")}
     for directory in HISTORY_FILES:
         folder = state / directory
         if folder.is_symlink():
