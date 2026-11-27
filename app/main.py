@@ -70,24 +70,19 @@ bootstrap_windows_dpi()
 
 from adbutils import AdbError
 from discord_control import DiscordControlServer
-from gui.qml_hub import QmlHub
-from gui.login import login
-from gui.main import App
-from gui.select_brawler import SelectBrawler
 from lobby_automation import LobbyAutomation
 from play import Play
 from runtime_control import (
     PAUSED,
     RUNNING,
     RuntimeControlWindow,
-    is_stop_requested,
     read_state,
     request_stop,
     write_state,
 )
 from runtime_metrics import metrics_path_for_pid, write_metrics
 from stage_manager import StageManager
-from state_finder import get_state, is_in_brawl_pass, is_in_star_road
+from state_finder import PHONE_CONNECTION_STATES, get_state, is_in_brawl_pass, is_in_star_road
 from telegram_control import TelegramControlServer
 from time_management import TimeManagement
 from core.integration import (
@@ -136,6 +131,8 @@ def configure_terminal_output():
 
 
 def HubMenu(*args, **kwargs):
+    from gui.qml_hub import QmlHub
+
     return QmlHub(*args, **kwargs)
 
 
@@ -162,8 +159,8 @@ def apply_play_order(queue_data):
     return ordered
 
 
-OUT_OF_MATCH_REWARD_STATES = {"prestige_reward", "trophy_reward"}
-TROPHY_REWARD_FOLLOWUP_STATES = {"reward_unlock"}
+OUT_OF_MATCH_REWARD_STATES = {"prestige_reward", "trophy_reward", "trophy_milestone"}
+TROPHY_REWARD_FOLLOWUP_STATES = {"reward_unlock", "resource_reward"}
 STAR_DROP_STATES = {
     "star_drop",
     "daily_star_drop",
@@ -225,12 +222,15 @@ def normalize_detected_state(
         return previous_state or "match"
     if detected_state in TROPHY_REWARD_FOLLOWUP_STATES:
         if (
-            previous_state in {"trophy_reward", "reward_unlock"}
+            detected_state == "resource_reward"
+            or previous_state in OUT_OF_MATCH_REWARD_STATES | TROPHY_REWARD_FOLLOWUP_STATES | STAR_DROP_STATES
             or (previous_state != "lobby" and match_result_seen)
         ):
             return detected_state
         return previous_state or "match"
     if detected_state in OUT_OF_MATCH_REWARD_STATES:
+        if detected_state == "trophy_milestone":
+            return detected_state
         if detected_state == "prestige_reward" and not prestige_reward_allowed:
             return previous_state or "match"
         allowed_context = (
@@ -250,6 +250,12 @@ def normalize_detected_state(
 
 def should_accept_lobby_after_match(pending_for, confirm_seconds):
     return pending_for >= confirm_seconds
+
+
+def protect_usb_match_from_reward(state, *, match_pending):
+    if match_pending and state in (OUT_OF_MATCH_REWARD_STATES | TROPHY_REWARD_FOLLOWUP_STATES | STAR_DROP_STATES):
+        return "match"
+    return state
 
 
 def apply_in_match_overlay_guard(
@@ -362,15 +368,17 @@ def run_stuck_recovery(worker, state):
     return False
 
 
-def pyla_main(data):
+def pyla_main(data, *, managed=None):
     import runtime_log
     from gui.instance_config import get_active_instance_id, instance_context_for_notifications
 
-    configure_terminal_output()
+    if managed is None:
+        configure_terminal_output()
 
     class Main:
         def __init__(self):
-            self.instance_id = get_active_instance_id()
+            self.instance_id = get_active_instance_id() if managed is None else None
+            self.stopped = False
             general_config = load_toml_as_dict("cfg/general_config.toml")
             webhook_settings = get_webhook_settings()
             self.max_ips = parse_max_ips(general_config.get("max_ips", 0))
@@ -381,9 +389,10 @@ def pyla_main(data):
                 general_config.get("duplicate_frame_replay_max_ips", 25)
             ) or 15
 
-            self.window_controller = window_controller.WindowController()
+            self.window_controller = window_controller.WindowController() if managed is None else managed.controller
             queue = normalize_queue(data)
-            queue = apply_play_order(queue)
+            if managed is None:
+                queue = apply_play_order(queue)
             if self.instance_id:
                 from gui.session_state import apply_session_resume_to_queue
 
@@ -399,7 +408,8 @@ def pyla_main(data):
             from inference_health import audit_inference_setup, ensure_gpu_inference_runtime, log_startup_health
             from perf_profiler import configure_profiler
 
-            ensure_gpu_inference_runtime(general_config)
+            if managed is None:
+                ensure_gpu_inference_runtime(general_config)
             self.Play = Play(*self.load_models(), self.window_controller, pyla_code)
             self.perf_profiler = configure_profiler()
             self.perf_profiler.bind_runtime(play=self.Play, window_controller=self.window_controller)
@@ -414,12 +424,16 @@ def pyla_main(data):
                 }
             )
             self.Time_management = TimeManagement()
-            self.lobby_automator = LobbyAutomation(self.window_controller)
+            self.lobby_automator = LobbyAutomation(self.window_controller, runtime_control=managed)
 
             self.metrics_path = metrics_path_for_pid(os.getpid())
-            self.control_window = RuntimeControlWindow(metrics_path=self.metrics_path)
-            self.control_window.start()
-            self.runtime_control = build_runtime_control(self.control_window.state_path)
+            self.control_window = None
+            if managed is None:
+                self.control_window = RuntimeControlWindow(metrics_path=self.metrics_path)
+                self.control_window.start()
+                self.runtime_control = build_runtime_control(self.control_window.state_path)
+            else:
+                self.runtime_control = managed
             self.stop_event = threading.Event()
 
             self.Stage_manager = StageManager(
@@ -430,6 +444,11 @@ def pyla_main(data):
                 self.get_latest_state,
                 runtime_control=self.runtime_control,
             )
+            self.rotation = None
+            if managed is not None:
+                from usb_rotation import UsbRotation
+
+                self.rotation = UsbRotation(self, managed, queue)
             self.states_requiring_data = ["lobby"]
             self.no_detections_action_threshold = 60 * 8
             self.state = None
@@ -513,7 +532,7 @@ def pyla_main(data):
                 )
 
         def _wire_remote_control(self):
-            if self.instance_id:
+            if self.instance_id or managed is not None:
                 self.discord_control = None
                 self.telegram_control = None
                 return
@@ -554,16 +573,14 @@ def pyla_main(data):
             self.Stage_manager.Trophy_observer.current_wins = int(wins) if wins not in ("", None) else 0
 
         def should_stop(self):
-            return (
-                is_stop_requested(self.control_window.state_path)
-                or self.stop_event.is_set()
-                or self.runtime_control.should_stop()
-            )
+            return self.stop_event.is_set() or self.runtime_control.should_stop()
 
         def should_pause(self):
             return self.runtime_control.should_pause()
 
         def runtime_control_label(self):
+            if managed is not None:
+                return managed.phase
             from gui.remote_formatting import runtime_label_from_state
 
             return runtime_label_from_state(read_state(self.control_window.state_path))
@@ -609,10 +626,17 @@ def pyla_main(data):
         def set_latest_state(self, state):
             with self.state_lock:
                 self.state = state
+                if managed is not None:
+                    managed.game_state = state
 
         def get_latest_state(self):
             with self.state_lock:
                 return self.state
+
+        def protect_usb_match_state(self, state):
+            return protect_usb_match_from_reward(
+                state, match_pending=self.rotation is not None and self.rotation.in_flight is not None,
+            )
 
         def state_checker_loop(self):
             last_checked_frame_time = 0.0
@@ -623,19 +647,39 @@ def pyla_main(data):
                     continue
                 last_checked_frame_time = frame_time
                 try:
-                    self.set_latest_state(get_state(frame))
+                    self.set_latest_state(self.protect_usb_match_state(get_state(frame)))
                 except Exception as exc:
                     runtime_log.log_warn("recovery", f"State checker failed: {exc}")
                     self.state_checker_stop_event.wait(0.1)
 
         def handle_detected_state(self, state):
+            state = self.protect_usb_match_state(state)
             if state is None:
                 return
             self.set_latest_state(state)
             self.guarded_state = state
             runtime_log.log_info("state", format_state_label(state))
-            on_queue_file_changed(self.Stage_manager)
+            if self.rotation is None:
+                on_queue_file_changed(self.Stage_manager)
+            else:
+                pending_until = self.rotation.launch_at + 225 if self.rotation.in_flight else 0.0
+                if managed.recover_game_connection(state, pending_until=pending_until):
+                    self.window_controller.release_movement()
+                    if managed.finishing_for_battery and time.monotonic() >= pending_until:
+                        self.rotation.reserve_battery("O jogo perdeu a conexão antes de confirmar o último resultado.")
+                    return
+                if state.startswith("end_") and not self.rotation.may_record(state):
+                    self.Play.time_since_last_proceeding = time.time()
+                    return
+            adaptive = getattr(self.Play, "adaptive_ball", None)
+            trophy = self.Stage_manager.Trophy_observer
+            matches_before = trophy.match_counter if adaptive is not None else None
             self.Stage_manager.do_state(state, None)
+            if adaptive is not None and trophy.match_counter > matches_before:
+                if self.rotation is not None:
+                    self.rotation.result(trophy.last_match_record, adaptive)
+                else:
+                    adaptive.record_result(trophy.last_match_record, self.window_controller.brawler_power_level)
             if state != "match":
                 self.Play.time_since_last_proceeding = time.time()
 
@@ -730,7 +774,7 @@ def pyla_main(data):
                 self.lobby_seen_since_match = True
                 self.match_launch_pending = False
                 self.reward_chain_seen = False
-            elif state == "match_making":
+            elif state in {"match_making", "match_intro"}:
                 self.match_launch_pending = True
             elif (
                 state in OUT_OF_MATCH_REWARD_STATES
@@ -741,6 +785,12 @@ def pyla_main(data):
             return state
 
         def handle_stuck_recovery(self, state):
+            if managed is not None and managed.finishing_for_battery:
+                return False
+            if self.rotation is not None and state == "lobby":
+                # The verified rotation owns the Play button on Android.
+                self.stuck_since = None
+                return False
             return run_stuck_recovery(self, state)
 
         def wait_while_paused(self):
@@ -775,7 +825,7 @@ def pyla_main(data):
                 allow_panel_escape = (
                     is_in_brawl_pass(screenshot_bgr) or is_in_star_road(screenshot_bgr)
                 )
-                detected_state = get_state(frame)
+                detected_state = self.protect_usb_match_state(get_state(frame))
                 previous_state = self.guarded_state
                 state = self.apply_state_context_guard(
                     detected_state,
@@ -788,7 +838,7 @@ def pyla_main(data):
                 elif previous_state != "match" and state == "match":
                     if hasattr(self.Play, "reset_match_control_state"):
                         self.Play.reset_match_control_state()
-                    if previous_state in {"lobby", "match_making"}:
+                    if previous_state in {"lobby", "match_making", "match_intro"}:
                         self.Stage_manager.reset_prestige_reward_gate()
                         from utils import normalize_brawler_name
 
@@ -803,9 +853,10 @@ def pyla_main(data):
                 if state is not None:
                     self.handle_detected_state(state)
                 if state == "lobby":
-                    self.match_launch_pending = True
+                    self.match_launch_pending = self.rotation is None or self.rotation.in_flight is not None
                 self.handle_stuck_recovery(state)
-            if self.Time_management.no_detections_check():
+            if (self.Time_management.no_detections_check() and self.guarded_state not in PHONE_CONNECTION_STATES
+                    and (managed is None or not managed.finishing_for_battery)):
                 now = time.time()
                 for key, value in self.Play.time_since_detections.items():
                     if now - value > self.no_detections_action_threshold:
@@ -858,15 +909,22 @@ def pyla_main(data):
                     self.restart_brawl_stars()
 
         def stop_gracefully(self):
+            if self.stopped:
+                return
+            self.stopped = True
             runtime_log.log_info("startup", "Pyla-RL is shutting down.")
+            self.stop_event.set()
             self.stop_state_checker()
             self.window_controller.release_movement()
+            if self.rotation is not None:
+                self.rotation.finish_run()
             if self.discord_control is not None:
                 self.discord_control.close()
             if self.telegram_control is not None:
                 self.telegram_control.close()
-            self.control_window.close()
-            self.window_controller.close()
+            if self.control_window is not None:
+                self.control_window.close()
+                self.window_controller.close()
             if self.instance_id:
                 from gui.instance_registry import remove_manifest
                 from gui.session_state import clear_session_state
@@ -875,6 +933,8 @@ def pyla_main(data):
                 remove_manifest(self.instance_id)
 
         def pump_remote_commands(self):
+            if self.control_window is None:
+                return
             from runtime_control import drain_remote_commands
 
             drain_remote_commands(self.control_window.state_path, self.handle_remote_command)
@@ -977,7 +1037,7 @@ def pyla_main(data):
         def _maybe_pick_lobby_brawler(self):
             from utils import normalize_brawler_name
 
-            if self.get_latest_state() != "lobby":
+            if self.rotation is not None or self.get_latest_state() != "lobby":
                 return
 
             queue = self.Stage_manager.brawlers_pick_data or []
@@ -989,6 +1049,7 @@ def pyla_main(data):
             needs_pick = (
                 not self.picked_first_brawler
                 or getattr(self, "pending_lobby_brawler_pick", False)
+                or getattr(self.Stage_manager, "pending_brawler_reselection", False)
                 or (front and front != active)
             )
             if not needs_pick:
@@ -1007,9 +1068,16 @@ def pyla_main(data):
             self.lobby_automator.selecting_brawler = True
             try:
                 picked = self.lobby_automator.select_brawler(brawler_name)
+                if not picked and getattr(type(self.window_controller), "brawl_ball_vision", False):
+                    self.pending_lobby_brawler_pick = True
+                    self.Stage_manager.pending_brawler_reselection = True
+                    runtime_log.log_warn("queue", f"Aguardando a seleção de {brawler_name} na fila.")
+                    return
                 attempts = 0
                 max_attempts = len(self.Stage_manager.brawlers_pick_data)
                 while not picked and attempts < max_attempts:
+                    if self.should_stop() or (managed is not None and self.should_pause()):
+                        return
                     if self.ping_when_stuck:
                         notify_user(
                             "bot_failed_brawler_selection",
@@ -1094,6 +1162,10 @@ def pyla_main(data):
             current = self.Stage_manager.brawlers_pick_data[0] if self.Stage_manager.brawlers_pick_data else {}
             session = self.Stage_manager.Trophy_observer.session_stats()
             runtime_label = self.runtime_control_label()
+            adaptive = getattr(self.Play, "adaptive_ball", None)
+            intent = adaptive.reason if adaptive and adaptive.mode != "legacy" else ""
+            if intent and adaptive.mode == "shadow":
+                intent = f"Sombra · {intent}"
             return {
                 "uptime_s": time.time() - self.started_at,
                 "state": format_state_label(self.state),
@@ -1104,6 +1176,8 @@ def pyla_main(data):
                 "session_losses": session["session_losses"],
                 "session_draws": session["session_draws"],
                 "notice": runtime_label.title(),
+                "match_intent": intent,
+                "ball_strategy": adaptive.mode if adaptive else "",
                 "feed_fps": self.perf_feed_fps,
             }
 
@@ -1160,9 +1234,13 @@ def pyla_main(data):
             c = 0
             self.runtime_control.mark_running()
             while True:
-                if is_stop_requested(self.control_window.state_path) or self.stop_event.is_set():
+                if self.should_stop():
                     self.stop_gracefully()
                     break
+
+                if managed is not None and self.should_pause():
+                    self.handle_pause_request()
+                    continue
 
                 with profiler.time_stage("side_tasks"):
                     self.pump_remote_commands()
@@ -1185,7 +1263,7 @@ def pyla_main(data):
 
                 self.update_runtime_control_notice()
 
-                if self.get_latest_state() == "lobby":
+                if managed is not None or self.get_latest_state() == "lobby":
                     if self.should_pause():
                         self.handle_pause_request()
                         if self.should_stop():
@@ -1193,6 +1271,8 @@ def pyla_main(data):
                             break
 
                 self._maybe_pick_lobby_brawler()
+                if managed is not None and (self.should_pause() or self.should_stop()):
+                    continue
 
                 now = time.time()
                 frame_start = time.perf_counter() if self.max_ips else None
@@ -1241,15 +1321,21 @@ def pyla_main(data):
                     c = 0
 
                 self.check_and_handle_brawl_stars_crash()
+                adaptive = getattr(self.Play, "adaptive_ball", None)
+                phone_frame = None
                 try:
                     with profiler.time_stage("screenshot"):
-                        frame = self.window_controller.screenshot()
+                        if adaptive is not None:
+                            phone_frame = self.window_controller.capture_frame()
+                            frame, last_ft = phone_frame.game, phone_frame.timestamp
+                        else:
+                            frame = self.window_controller.screenshot()
+                            _, last_ft = self.window_controller.get_latest_frame()
                 except ConnectionError:
                     emit_recovery_event("stale_feed", "screenshot connection error")
                     self.window_controller.restart_scrcpy_client()
                     continue
 
-                _, last_ft = self.window_controller.get_latest_frame()
                 if last_ft > 0:
                     profiler.record_metric("frame_age_ms", max(0.0, (now - last_ft) * 1000.0))
                 if last_ft > 0 and (now - last_ft) > self.window_controller.FRAME_STALE_TIMEOUT:
@@ -1268,9 +1354,9 @@ def pyla_main(data):
 
                 self.record_feed_fps()
                 self._maybe_check_idle(frame)
-                frame_id = self.window_controller.get_latest_frame_id()
+                frame_id = phone_frame.number if phone_frame else self.window_controller.get_latest_frame_id()
                 if frame_id == self.last_processed_frame_id:
-                    if self.should_replay_duplicate_frame(last_ft):
+                    if (adaptive is None or adaptive.mode != "active") and self.should_replay_duplicate_frame(last_ft):
                         brawler = self._get_play_brawler_name()
                         self.Play.current_brawler = brawler
                         with profiler.time_stage("duplicate_replay"):
@@ -1287,7 +1373,9 @@ def pyla_main(data):
                 brawler = self._get_play_brawler_name()
                 self.Play.current_brawler = brawler
                 with profiler.time_stage("play_main"):
-                    self.Play.main(frame, brawler, self)
+                    self.Play.main(frame, brawler, self, phone_frame=phone_frame)
+                if self.rotation is not None and adaptive is not None and adaptive.latest is not None:
+                    self.rotation.observe_combat(adaptive, phone_frame)
                 c += 1
 
                 if self.max_ips and frame_start is not None:
@@ -1300,7 +1388,10 @@ def pyla_main(data):
                         profiler.record("max_ips_sleep", (time.perf_counter() - sleep_started) * 1000.0)
 
     worker = Main()
-    worker.main()
+    try:
+        worker.main()
+    finally:
+        worker.stop_gracefully()
 
 
 def run_instance_worker(instance_id: str):
@@ -1322,6 +1413,9 @@ def run_instance_worker(instance_id: str):
 def run_app():
     import runtime_log
     from gui.brand import FREE_NOTICE, OFFICIAL_GITHUB
+    from gui.login import login
+    from gui.main import App
+    from gui.select_brawler import SelectBrawler
     from tools.launcher_bat import remove_legacy_launchers
 
     log_path = configure_terminal_output()

@@ -67,6 +67,16 @@ class RuntimeLogTests(unittest.TestCase):
                 runtime_log.log_once("combat:super", 5.0, runtime_log.LEVEL_INFO, "combat", "Using super")
             self.assertEqual(buffer.getvalue().count("[Combat]"), 1)
 
+    def test_match_combat_counter_tracks_actions_even_when_the_log_line_is_rate_limited(self):
+        runtime_log.start_combat_count()
+        self.addCleanup(runtime_log.finish_combat_count)
+        key = "combat:super confirmado:edgar"
+        with redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                runtime_log.log_once(key, 5, runtime_log.LEVEL_INFO, "combat", "Super confirmado")
+        self.assertEqual(runtime_log.finish_combat_count()[key], 3)
+        self.assertFalse(runtime_log.finish_combat_count())
+
     def test_quiet_mode_keeps_match_and_queue_info(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write_config(tmp, terminal_verbosity="quiet")

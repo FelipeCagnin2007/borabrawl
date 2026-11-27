@@ -6,6 +6,20 @@ from gui.hub_validators import validate_config_value
 from utils import load_toml_as_dict, resolve_project_path, save_dict_as_toml
 
 
+BOT_MODES = {
+    "showdown-trio": (3, "showdown"),
+    "brawl-ball": (4, "brawlball"),
+    "other-3": (3, "other"),
+    "basketbrawl": (5, "basketbrawl"),
+}
+
+
+def apply_bot_mode(config, mode):
+    config["gamemode_type"], config["gamemode"] = BOT_MODES[mode]
+    if mode == "brawl-ball":
+        config["current_playstyle"] = "default.pyla"
+
+
 def _to_bool(value):
     if isinstance(value, bool):
         return value
@@ -805,18 +819,8 @@ class HubStateStore:
         changed_general = False
 
         mode = patch.get("mode")
-        mode_map = {
-            "showdown-trio": (3, "showdown"),
-            "brawl-ball": (4, "brawlball"),
-            "other-3": (3, "other"),
-            "basketbrawl": (5, "basketbrawl"),
-        }
-        if mode in mode_map:
-            gamemode_type, gamemode = mode_map[mode]
-            self.bot_config["gamemode_type"] = gamemode_type
-            self.bot_config["gamemode"] = gamemode
-            if mode == "brawl-ball":
-                self.bot_config["current_playstyle"] = "default.pyla"
+        if mode in BOT_MODES:
+            apply_bot_mode(self.bot_config, mode)
             changed_bot = True
 
         emulator = patch.get("emulator")

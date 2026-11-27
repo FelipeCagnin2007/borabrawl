@@ -1,0 +1,599 @@
+"""Start verified Android matches and settle their place in the queue."""
+
+import json
+import math
+import time
+from uuid import uuid4
+
+from circuit_rules import CIRCUIT, EVENTS
+from gameplay_review import BALL, CANDIDATE, MatchReview, MatchSlot, Rotation, queue_progress, result_matches, won
+import runtime_log
+from trophy_observer import TrophyObserver
+from usb_events import EventMenu, lobby_event
+from utils import load_pyla_script, normalize_brawler_name, resolve_project_path, write_state_json
+from validation_campaign import ValidationCampaign
+
+
+class UsbRotation:
+    circuit = False
+
+    def __init__(self, worker, runtime, queue):
+        self.worker, self.runtime = worker, runtime
+        self.controller = worker.window_controller
+        self.stage = worker.Stage_manager
+        self.validating = getattr(runtime, "validation", False) is True
+        self.circuit = bool(getattr(runtime, "circuit_venue", None))
+        modes = EVENTS if self.circuit else None
+        self.schedule = Rotation((normalize_brawler_name(row["brawler"]) for row in queue), runtime.preferred_mode,
+                                 fixed=not self.validating, modes=modes)
+        self.stage.queue_order = {name: index for index, name in enumerate(self.schedule.order)}
+        self.stage.post_match_action = "lobby"
+        self.stage.managed_result_exit = True
+        self.stage.states["lobby"] = self.launch_next
+        self.event_menu = EventMenu(self.controller, self.interrupted)
+        self.review = MatchReview(resolve_project_path("logs/gameplay_matches.jsonl"))
+        self.campaign = (ValidationCampaign(self.review, self.schedule.order, game_build=self.controller.game_build,
+                                            quality=True, resume_charge=runtime.resume_charge)
+                         if self.validating and not self.circuit else None)
+        if self.circuit:
+            from circuit_api import CircuitApi
+            from circuit_campaign import CircuitCampaign
+
+            self.circuit_api = CircuitApi(runtime.circuit_state / "official_api.json")
+            self.campaign = CircuitCampaign(self.review, game_build=self.controller.game_build,
+                                            venue=runtime.circuit_venue, policy_path=runtime.circuit_state / "policy.json")
+            self.campaign.set_roster(self.schedule.order)
+        self.queue_attempt_path = self.review.path.with_name("queue_attempt.json")
+        self.queue_attempt = None
+        if not self.campaign and self.queue_attempt_path.exists():
+            self.queue_attempt = json.loads(self.queue_attempt_path.read_text(encoding="utf-8"))
+            self._record_unconfirmed("A sessão foi interrompida antes do resultado da fila.")
+        self.scripts = {mode: load_pyla_script("team_showdown.pyla" if mode == "showdown-trio" else "default.pyla")
+                        for mode in self.schedule.modes}
+        self.policy = "candidate"
+        self.event = None
+        self.launch_at = 0
+        self.match_started_at = None
+        self.try_after = 0
+        self.mode_retry = {}
+        self.brawler_retry = {}
+        self.manual_epoch = 0
+        self.unmatched_result = None
+        self.result_frame = None
+        self.result_image = None
+        self.result_recognized_at = None
+        self.replayed = False
+        self.lobby_trophies = None
+        self.next_reaction_report = 0.0
+        if self.campaign:
+            self.publish(validation=self.campaign.progress())
+
+    @property
+    def in_flight(self):
+        return self.schedule.in_flight
+
+    def interrupted(self):
+        return self.runtime.should_pause() or self.runtime.should_stop() or self.runtime.finishing_for_battery
+
+    def publish(self, **fields):
+        self.runtime.gameplay = {**self.runtime.gameplay, **fields}
+
+    def observe_combat(self, adaptive, frame):
+        if self.in_flight is None or adaptive.last_phone_frame is not frame:
+            return
+        if self.circuit and frame.timestamp >= self.next_reaction_report:
+            ages = sorted(adaptive.input_ages[-50:])
+            self.next_reaction_report = frame.timestamp + 2
+            if len(ages) >= 8:
+                self.publish(reaction_live={"p95": ages[math.ceil(len(ages) * .95) - 1], "samples": len(ages)})
+        if self.match_started_at is None:
+            self.match_started_at = time.monotonic()
+            if self.circuit:
+                self.campaign.started()
+        if self.validating and adaptive.shot_at >= frame.timestamp:
+            adaptive._example("attack", frame)
+        if not adaptive.scene_geometry:
+            return
+        sight = adaptive.scene_geometry.get("sight", ())
+        ball = adaptive.last_ball
+
+        def clear(origin, target):
+            return not adaptive._projectile_blocked(self.worker.Play, origin, target, sight)
+
+        target = self.controller.try_secondary_attack(adaptive.latest, frame.timestamp, clear=clear,
+                                                      holding_ball=bool(ball and ball.holding),
+                                                      camera=adaptive.vision.field_offset)
+        if target is not None:
+            adaptive.counts["secondary_attacks"] += 1
+            adaptive._example("secondary_attack", frame, target=target, reason="Ataque secundário da Najia")
+            self.worker.Play._log_combat_action("ataque secundário")
+
+    def observe_play(self):
+        self.runtime.confirm_game_connection()
+        if self.in_flight is not None and not self.replayed and self.match_started_at is None:
+            self.match_started_at = time.monotonic()
+            if self.circuit:
+                self.campaign.started()
+
+    def _verify_brawler(self, row, slot):
+        self.lobby_trophies = None
+        name = slot.brawler
+        active = self.worker.active_lobby_brawler
+        new_selection = (active != name or self.stage.reward_brawler_check or self.stage.pending_brawler_reselection
+                         or self.manual_epoch != self.runtime.manual_epoch)
+        if new_selection:
+            lobby = self.worker.lobby_automator
+            lobby.selecting_brawler = True
+            selected = False
+            step = "Abrindo a lista de brawlers"
+
+            def report(detail):
+                nonlocal step
+                step = detail
+                self.publish(brawler=name, notice=f"{detail} · {row['brawler']} · tentativa {attempt}/2")
+
+            try:
+                lobby.selection_progress = report
+                for attempt in (1, 2):
+                    selected = lobby.select_brawler(row["brawler"])
+                    if selected or self.interrupted() or attempt == 2:
+                        break
+                    if not lobby.recover_brawler_selection():
+                        break
+            finally:
+                lobby.selecting_brawler = False
+                lobby.selection_progress = None
+            if not selected or self.interrupted():
+                if not self.interrupted():
+                    self.publish(notice=f"Seleção de {row['brawler']} pendente · {step.lower()}.")
+                    if self.validating:
+                        self.brawler_retry[name] = time.monotonic() + 90
+                    else:
+                        self.runtime.pause()
+                return False
+            verified_power = getattr(lobby, "last_verified_power", None)
+            if type(verified_power) is int:
+                self.controller.brawler_power_level = verified_power
+            elif active != name or self.manual_epoch != self.runtime.manual_epoch:
+                self.controller.brawler_power_level = None
+            self.worker.active_lobby_brawler = name
+            self.stage.reward_brawler_check = self.stage.pending_brawler_reselection = False
+            self.manual_epoch = self.runtime.manual_epoch
+
+        rows = self.stage.brawlers_pick_data
+        if rows[0] is not row:
+            rows.remove(row)
+            rows.insert(0, row)
+            self.worker.update_trophy_observer()
+        trophy = self.stage.Trophy_observer
+        observed = self.controller.read_lobby_trophies(self.controller.screenshot())
+        if observed is not None and (observed != trophy.current_trophies or row.get("goal_kind") == "trophies-earned"):
+            if self.controller.read_lobby_trophies(self.controller.screenshot()) != observed:
+                observed = None
+            elif not new_selection and abs(observed - trophy.current_trophies) >= 30:
+                self.stage.reward_brawler_check = True
+                self.publish(notice=f"Confirmando {row['brawler']} após mudança inesperada de troféus.")
+                return False
+        if observed is not None:
+            trophy.last_screen_trophies = (name, observed)
+            self.lobby_trophies = trophy.last_screen_trophies
+            row["trophies"] = trophy.current_trophies = observed
+            self.stage.save_brawler_queue()
+        if not self.controller.lobby_player:
+            from phone_trophies import read_lobby_player
+
+            self.controller.lobby_player = read_lobby_player(self.controller.screenshot())
+        return True
+
+    def _verified_event(self, preferred, eligible):
+        current = lobby_event(self.controller.screenshot())
+        for mode in (preferred, *(item for item in self.schedule.modes if item != preferred)):
+            if mode not in eligible:
+                continue
+            if current and current.mode == mode:
+                return current
+            if self.interrupted() or time.monotonic() < self.mode_retry.get(mode, 0):
+                continue
+            event = self.event_menu.select(mode, current)
+            if event:
+                self.mode_retry.pop(mode, None)
+                return event
+            self.mode_retry[mode] = time.monotonic() + 75
+            current = lobby_event(self.controller.screenshot())
+        return None
+
+    def _record_unconfirmed(self, reason, *, no_match=False):
+        if not (self.queue_attempt or self.campaign and self.campaign.pending):
+            return
+        try:
+            if self.campaign:
+                if self.circuit:
+                    self.campaign.unknown(reason, no_match=no_match)
+                else:
+                    self.campaign.unknown(reason)
+                self.publish(validation=self.campaign.progress())
+            else:
+                self._settle_queue({"confirmed": False, "result": None, "reason": reason})
+        except OSError as exc:
+            self.publish(notice="Não foi possível guardar o resultado.")
+            self.runtime.request_stop()
+            runtime_log.log_warn("match", f"Falha ao guardar o resultado não confirmado: {exc}")
+
+    def _settle_queue(self, entry):
+        entry = {**entry, **self.queue_attempt, "completed_at": time.time()}
+        if not any(row.get("attempt_id") == entry["attempt_id"] for row in self.review.rows):
+            self.review.append(entry)
+        self.queue_attempt_path.unlink(missing_ok=True)
+        self.queue_attempt = None
+        return entry
+
+    def finish_run(self):
+        self._record_unconfirmed("Sessão encerrada antes de confirmar o resultado.")
+        self.schedule.in_flight = None
+        runtime_log.finish_combat_count()
+
+    def _rescan_validation_roster(self):
+        self.runtime.queue = self.stage.brawlers_pick_data
+        rows = self.runtime.scan_validation_roster(self.worker.lobby_automator)
+        self.stage.brawlers_pick_data = rows
+        self.worker.update_trophy_observer()
+        self.campaign.set_roster(row["brawler"] for row in rows)
+        self.stage.validation_roster_changed = False
+        self.stage.pending_brawler_reselection = True
+
+    def _choose_validation_slot(self, now):
+        available = {mode for mode in self.schedule.modes if now >= self.mode_retry.get(mode, 0)}
+        delayed = {name for name, retry in self.brawler_retry.items() if now < retry}
+        if self.circuit:
+            self.campaign.unavailable = set(self.schedule.modes) - available
+        slot = self.campaign.choose(available, excluded_names=delayed)
+        if slot is None and self.campaign.choose(self.schedule.modes) is not None:
+            self.publish(notice="Aguardando disponibilidade do modo ou nova leitura do brawler.")
+        return slot
+
+    def _tap_play(self, slot, event, replay):
+        if replay and not self.stage.is_play_again_button_visually_available(self.controller.capture_frame().raw):
+            return False
+        if self.campaign:
+            loadout = {"power": self.controller.brawler_power_level, "game": self.controller.game_build}
+            if self.circuit:
+                self.campaign.begin(slot, event, self.worker.lobby_automator.last_verified_skin, loadout=loadout,
+                                    tuning=self.circuit_tuning)
+                self.campaign.sent()
+            else:
+                self.campaign.begin(slot, event, self.worker.lobby_automator.last_verified_skin, loadout=loadout)
+        else:
+            row = self.stage.brawlers_pick_data[0]
+            observed = self.stage.Trophy_observer.last_screen_trophies
+            self.queue_attempt = {"attempt_id": uuid4().hex, "started_at": time.time(), "brawler": slot.brawler,
+                                  "mode": slot.mode, "map": event.map_name, "goal_id": row.get("goal_id"),
+                                  "verified_start": observed[1] if observed and observed[0] == slot.brawler else None}
+            write_state_json(self.queue_attempt_path, self.queue_attempt)
+        return self.stage.click_play_again_button() if replay else self.controller.press("proceed")
+
+    def _queue_slot(self, rows):
+        mode = self.schedule.modes[0]
+        for name in self.schedule.order:
+            if (row := rows.get(name)) is None:
+                continue
+            value, unchecked = queue_progress(row, self.review.rows, mode)
+            if value < row["push_until"] or unchecked:
+                return MatchSlot(name, mode)
+        return None
+
+    def _review_held(self):
+        if not self.campaign or not self.campaign.review_due:
+            return False
+        if self.circuit:
+            slot = self.campaign.review_due
+            self.runtime.circuit_training.request(slot)
+            self.campaign.review_due = None
+            self.publish(review_required=None)
+            return False
+        if self.runtime.review_continue.is_set():
+            self.runtime.review_continue.clear()
+            self.campaign.review_due, self.campaign.block_slot, self.campaign.block_attempts = None, None, 0
+            self.publish(review_required=None)
+            return False
+        slot = self.campaign.review_due
+        self.publish(review_required={"brawler": slot.brawler, "mode": slot.mode},
+                     notice=f"Revisão das últimas partidas de {slot.brawler} no lobby.")
+        return True
+
+    def _refresh_circuit_evidence(self):
+        self.circuit_api.advance()
+        roster = self.circuit_api.snapshot.get("roster", {})
+        self.publish(official_api={"status": self.circuit_api.status, "rotation": self.circuit_api.rotation(),
+                                   "roster_count": len(roster)})
+        reconciled = {row.get("reconciles_attempt") for row in self.review.rows if row.get("reconciles_attempt")}
+        used = {row.get("official_match_time") for row in self.review.rows if row.get("official_match_time")}
+        for attempt in self.review.rows[-30:]:
+            if (attempt.get("circuit") != CIRCUIT or attempt.get("confirmed") is True
+                    or attempt.get("launch") != "match" or attempt.get("attempt_id") in reconciled):
+                continue
+            receipt = self.circuit_api.result_for(attempt)
+            if receipt is None or receipt["time"] in used:
+                continue
+            self.review.append({"mode": attempt["mode"], "brawler": attempt["brawler"], "circuit": CIRCUIT,
+                                "reconciles_attempt": attempt["attempt_id"], "official_match_time": receipt["time"],
+                                "confirmed": True, "result": receipt["result"], "evidence": ["official-result"]})
+            used.add(receipt["time"])
+            self.campaign._refresh()
+
+    def _reconcile_trophies(self, row, slot):
+        if row.get("goal_kind") != "trophies-earned":
+            return True
+        _, unchecked = queue_progress(row, self.review.rows, slot.mode)
+        if not unchecked:
+            return True
+        observed = self.lobby_trophies
+        last = next((item for item in reversed(self.review.rows) if item.get("goal_id") == row["goal_id"]
+                     and not item.get("trophy_adjusts")), None)
+        if (unchecked == 1 and last and last.get("verified_start") is not None
+                and observed and observed[0] == slot.brawler):
+            delta = observed[1] - last["verified_start"]
+            consistent = -30 <= delta <= 45 and not (won(slot.mode, last.get("result")) and delta < 0)
+            if delta == 0 or (last.get("confirmed") and consistent):
+                self.review.append({"mode": slot.mode, "brawler": slot.brawler, "goal_id": row["goal_id"],
+                                    "trophy_adjusts": last["attempt_id"], "trophy_delta": delta,
+                                    "attempt_id": uuid4().hex, "completed_at": time.time()})
+                return True
+        self.publish(notice="Aguardando confirmar o saldo da última partida no lobby.")
+        return False
+
+    def reserve_battery(self, reason):
+        if not self.runtime.battery_lobby:
+            self.runtime.battery_result_confirmed = self.in_flight is None
+            self._record_unconfirmed(reason)
+            self.schedule.in_flight = None
+            if self.campaign:
+                self.campaign.save_charge_progress()
+            self.runtime.battery_lobby = True
+
+    def launch_next(self):
+        now = time.monotonic()
+        if self.runtime.finishing_for_battery:
+            if self.in_flight is None or now - self.launch_at >= max(self.worker.lobby_start_retry_interval, 12):
+                self.reserve_battery("Reserva de bateria. O último resultado não foi confirmado.")
+            if self.campaign:
+                self.publish(notice="Validação em pausa para recarregar o Samsung.")
+            return False
+        if self.interrupted() or now < self.try_after:
+            return False
+        self.try_after = now + 1.5
+        self.worker.lobby_automator.refresh_phone_skins()
+        if self.circuit:
+            self._refresh_circuit_evidence()
+        if self.in_flight is not None:
+            if self.match_started_at is None and now - self.launch_at < self.worker.lobby_start_retry_interval:
+                return True
+            self._record_unconfirmed("O lobby voltou antes de confirmar o resultado.")
+            self.schedule.in_flight = None
+        if self.campaign and self.runtime.stopping_at_lobby:
+            self.publish(notice="Validação encerrada no lobby para atualização.")
+            self.runtime.request_stop()
+            return False
+        if self._review_held():
+            return False
+        if self.campaign and self.manual_epoch != self.runtime.manual_epoch:
+            self.campaign.break_streak()
+        if self.campaign and self.stage.validation_roster_changed:
+            self._rescan_validation_roster()
+        rows = {normalize_brawler_name(row["brawler"]): row for row in self.stage.brawlers_pick_data}
+        if self.campaign:
+            slot = self._choose_validation_slot(now)
+            self.publish(validation=self.campaign.progress())
+            if slot is None and self.campaign.choose(self.schedule.modes) is not None:
+                return False
+        else:
+            slot = self._queue_slot(rows)
+        if slot is None:
+            if self.circuit and self.campaign.trial:
+                self.publish(notice="Amostra do ensaio controlado concluída.")
+            else:
+                self.publish(notice="Sequências concluídas." if self.validating else "Metas da fila concluídas.")
+            self.runtime.request_stop()
+            return False
+        row = rows.get(slot.brawler)
+        if row is None:
+            self.publish(notice=f"Aguardando confirmar {slot.brawler} no elenco do Samsung.")
+            return False
+        if self.circuit:
+            event = self._verified_event(slot.mode, {slot.mode})
+            if event is None or self.interrupted():
+                self.publish(notice=f"Aguardando {EVENTS[slot.mode].title} na rotação.")
+                return False
+        if not self._verify_brawler(row, slot):
+            self.try_after = time.monotonic() + 8
+            return False
+        if not self.validating:
+            if not self._reconcile_trophies(row, slot):
+                self.try_after = time.monotonic() + 8
+                return False
+            if queue_progress(row, self.review.rows, slot.mode)[0] >= row["push_until"]:
+                return False
+        eligible_modes = {slot.mode} if self.campaign else set(self.schedule.modes)
+        event = self._verified_event(slot.mode, eligible_modes)
+        if event is None or self.interrupted():
+            self.publish(notice="Aguardando um evento compatível no lobby.")
+            return False
+        slot = MatchSlot(slot.brawler, event.mode)
+        return self._launch(slot, event, replay=False)
+
+    def _launch(self, slot, event, *, replay):
+        policy = "candidate"
+        info, script = self.scripts[slot.mode]
+        self.stage.playstyle_info = {**info, "gamemodes": [slot.mode]}
+        if self.circuit:
+            self.circuit_tuning = self.campaign.tuning(slot)
+            self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler,
+                                                 tuning=self.circuit_tuning)
+        else:
+            self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler)
+        self.controller.configure_match_attack(slot.mode, slot.brawler, policy)
+        self.controller.release_movement()
+        if not self.runtime.launch_if_allowed(lambda: self._tap_play(slot, event, replay)):
+            self._record_unconfirmed("O comando de início não foi confirmado.", no_match=True)
+            if self.campaign and not self.interrupted():
+                self.publish(notice="Aguardando a confirmação do comando Jogar.")
+            return False
+        self.schedule.launch(slot)
+        runtime_log.start_combat_count()
+        self.stage.active_match_brawler = self.worker.active_match_brawler = slot.brawler
+        self.event, self.policy = event, policy
+        self.launch_at, self.match_started_at = time.monotonic(), None
+        self.unmatched_result = None
+        self.result_frame = None
+        self.result_image = None
+        self.result_recognized_at = None
+        self.replayed = replay
+        self.worker.match_launch_pending = True
+        next_match = self.campaign.results[slot]["current"] if self.campaign else self.schedule.completed[slot]
+        self.publish(mode=slot.mode, brawler=slot.brawler, map=event.map_name, policy=policy, notice="", reaction_live=None,
+                     block=next_match + 1, review=self.review.summary(slot.mode))
+        runtime_log.log_info("queue", f"{slot.brawler} · {slot.mode} · {'Jogar de novo' if replay else 'Jogar'}")
+        return True
+
+    def may_record(self, state):
+        if self.in_flight and self.manual_epoch != self.runtime.manual_epoch:
+            self._record_unconfirmed("O controle manual interrompeu a partida automática.")
+            self.schedule.in_flight = None
+        if getattr(self, "replayed", False) and self.in_flight and self.match_started_at is None:
+            if time.monotonic() - self.launch_at >= self.worker.lobby_start_retry_interval:
+                self._record_unconfirmed("Jogar de novo ficou na tela do resultado anterior.", no_match=True)
+                self.schedule.in_flight = None
+                self.worker.match_launch_pending = False
+                self.replayed = False
+                runtime_log.finish_combat_count()
+                self.stage.dismiss_end_screen(use_play_again=False)
+            return False
+        raw = state.removeprefix("end_")
+        if self.in_flight and result_matches(self.in_flight.mode, TrophyObserver._display_result(raw)):
+            frame = self.controller.get_latest_frame_id()
+            previous, self.result_frame = self.result_frame, (state, frame)
+            if not frame or not previous or previous[0] != state or previous[1] == frame:
+                return False
+            self.result_image = self.controller.capture_frame().raw
+            self.result_recognized_at = time.monotonic()
+            return True
+        self.result_frame = None
+        if self.unmatched_result == state:
+            self.stage.dismiss_end_screen(use_play_again=False)
+            self._record_unconfirmed(f"Resultado inesperado para o modo · {state}")
+            self.schedule.in_flight = None
+        else:
+            self.unmatched_result = state
+        return False
+
+    def result(self, record, adaptive):
+        slot = self.schedule.accept(record)
+        if slot is None:
+            self._record_unconfirmed("O resultado não corresponde ao brawler e ao evento reservados.")
+            self.stage.dismiss_end_screen(use_play_again=False)
+            return
+        power = self.controller.brawler_power_level
+        counts = runtime_log.finish_combat_count()
+        review = adaptive.review()
+        goal_statistics = getattr(self.stage, "match_goal_statistics", None)
+        if slot.mode == BALL and isinstance(goal_statistics, tuple):
+            score, _ = goal_statistics
+            review.update(own_goals=score.goals, last_visible_score=score.score, goal_source="result_statistics")
+        if self.match_started_at is not None:
+            ended = self.result_recognized_at or time.monotonic()
+            review["seconds"] = round(ended - self.match_started_at, 1)
+        if attacks := counts[f"combat:attack:{slot.brawler}"]:
+            review["combat"]["attacks"] = max(attacks, review["combat"].get("attacks", 0))
+        if follows := counts[f"combat:ataque secundário:{slot.brawler}"]:
+            review["combat"]["secondary_attacks"] = follows
+        if super_gestures := counts[f"combat:super enviado:{slot.brawler}"]:
+            review["supers"]["gestures"] = max(super_gestures, review["supers"].get("gestures", 0))
+        consumed = review["supers"].get("consumed", 0)
+        if (confirmed_supers := counts[f"combat:super confirmado:{slot.brawler}"]) > consumed:
+            review["supers"]["consumed"] = confirmed_supers
+            review["useful_actions"] += confirmed_supers - consumed
+        entry = {**record, "mode": slot.mode, "map": self.event.map_name, "power": power,
+                 "map_id": self.event.map_id,
+                 "game_build": self.controller.game_build,
+                 "policy": self.policy, "combat_mode": adaptive.mode, "revision": CANDIDATE,
+                 "completed_at": time.time(), "confirmed": True,
+                 "statistics": self.stage.match_statistics,
+                 "statistics_confirmed": self.stage.match_statistics_confirmed, **review}
+        if self.circuit:
+            evidence = [label for label in adaptive.examples if label.startswith("goal-") or label == "gem-pickup"]
+            evidence.extend(label for label, present in (("result", self.result_image is not None),
+                            ("statistics", self.stage.match_statistics_frame is not None),
+                            ("goal-statistics", isinstance(goal_statistics, tuple))) if present)
+            entry["evidence"] = evidence
+            if self.campaign.pending:
+                power_set = {"gadget": review.get("equipped_gadget")}
+                self.campaign.pending["loadout"] = {**self.campaign.pending["loadout"], **power_set}
+        proof_times = ()
+        saved = False
+        try:
+            if self.campaign:
+                entry = self.campaign.settle(entry)
+                if entry is None:
+                    raise RuntimeError("O jogo terminou sem um registro da tentativa.")
+                self.publish(validation=self.campaign.progress())
+                summary = self.review.summary(slot.mode)
+                proof_times = [item["completed_at"] for report in self.campaign.results.values()
+                               for item in report["proof"] if item.get("completed_at") is not None]
+                if self.circuit:
+                    proof_times.extend(item["row"]["completed_at"] for report in self.campaign.results.values()
+                                       for item in report["streak"] if item["row"].get("completed_at") is not None)
+            else:
+                entry = self._settle_queue(entry)
+                summary = self.review.summary(slot.mode)
+                row = self.stage.brawlers_pick_data[0]
+                progress, unchecked = queue_progress(row, self.review.rows, slot.mode)
+                self.publish(goal={"brawler": slot.brawler, "progress": progress, "unchecked": unchecked,
+                                   "target": row["push_until"]})
+            saved = True
+            examples = {**adaptive.examples}
+            if self.result_image is not None:
+                examples["result"] = self.result_image, {"reason": "Resultado confirmado no Samsung"}
+            if self.stage.match_statistics_frame is not None:
+                examples["statistics"] = self.stage.match_statistics_frame, self.stage.match_statistics
+            if slot.mode == BALL and isinstance(goal_statistics, tuple):
+                examples["goal-statistics"] = goal_statistics[1], {
+                    "own_goals": score.goals, "score": score.score,
+                }
+            trophy = getattr(self.stage, "match_trophy_reading", None)
+            if trophy is not None and trophy.frame is not None:
+                examples["trophy-receipt"] = trophy.frame, {"total_read": trophy.total, "delta_read": trophy.delta}
+            self.review.save_replay(entry, examples, proof_times=proof_times)
+            if self.circuit and adaptive.circuit_episode is not None:
+                metadata = {key: entry[key] for key in ("mode", "brawler", "map_id", "strategy", "game_build")}
+                episode_file = self.runtime.circuit_state / "episodes" / f"{entry['attempt_id']}.json"
+                adaptive.circuit_episode.save(episode_file, {"source": "device", **metadata},
+                                              won=won(slot.mode, entry["result"]), confirmed=True)
+            self.publish(last_result=entry["result"], last_trophies=entry["trophy_delta"], review=summary)
+            runtime_log.log_info("match", f"{slot.brawler} · {slot.mode} · {entry['result']} · {entry['trophy_delta']:+d} troféus")
+        except OSError as exc:
+            self.publish(notice="Não foi possível guardar o resultado da partida.")
+            self.runtime.request_stop()
+            runtime_log.log_warn("match", f"Falha ao guardar a avaliação: {exc}")
+        adaptive.record_result(record, power)
+        adaptive.finish_match(self.worker.Play)
+        if not saved or self.runtime.should_stop() or self.runtime.should_pause():
+            return
+        if self.circuit and self.campaign.review_due is not None:
+            self.runtime.circuit_training.request(self.campaign.review_due)
+            self.campaign.review_due = None
+        if not self._play_again(slot, entry):
+            self.stage.dismiss_end_screen(use_play_again=False)
+
+    def _play_again(self, slot, entry):
+        if (not self.circuit and not won(slot.mode, entry["result"]) or self.interrupted() or self.runtime.stopping_at_lobby
+                or self.stage.validation_roster_changed or self.stage.last_match_crossed_1000
+                or self.stage.requires_brawler_reselection(slot.brawler)):
+            return False
+        if self.campaign:
+            if self.campaign.review_due or self._choose_validation_slot(time.monotonic()) != slot:
+                return False
+        else:
+            row = self.stage.brawlers_pick_data[0]
+            value, unchecked = queue_progress(row, self.review.rows, slot.mode)
+            if unchecked or value >= row["push_until"]:
+                return False
+        return self._launch(slot, self.event, replay=True)

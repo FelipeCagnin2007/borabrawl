@@ -257,7 +257,12 @@ class SuperUsageTests(unittest.TestCase):
         play.window_controller = FakeWindow()
         play.window_controller.keys_up = lambda keys: None
 
-        main = type("MainState", (), {"state": "match"})()
+        play.time_since_walls_checked = 0
+        play.walls_treshold = float("inf")
+        play.last_walls_data, play.last_map_object_data, play.last_bushes_data = [], {}, []
+        play.window_controller.release_movement = lambda: None
+        play.publish_debug_view = lambda *args, **kwargs: None
+        main = type("MainState", (), {"get_latest_state": lambda self: "match"})()
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
 
         play.main(frame, "shelly", main)

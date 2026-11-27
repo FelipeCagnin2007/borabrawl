@@ -1,4 +1,5 @@
-﻿import math
+﻿from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 import random
 import threading
@@ -8,6 +9,11 @@ import cv2
 import numpy as np
 
 from detect import Detect
+from brawl_ball import BrawlBallStrategy, ball_waypoint, locate_pitch_walls
+from brawl_ball_catalog import load_catalog
+from brawl_ball_combat import Decision
+from brawl_ball_control import BallControl
+from gameplay_review import BALL, TRIO
 try:
     from early_access.early_access import add_advanced_visuals
     early_access = True
@@ -31,6 +37,7 @@ hypercharge_crop_area = load_toml_as_dict("./cfg/lobby_config.toml")['pixel_coun
 POISON_LOW_HSV = np.array((30, 90, 221), dtype=np.uint8)
 POISON_HIGH_HSV = np.array((57, 114, 235), dtype=np.uint8)
 PLAYER_HIT_CIRCLE_RADIUS = 53
+_USB_WALL_INFERENCE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="borabrawl-walls")
 
 class Play:
 
@@ -65,7 +72,7 @@ class Play:
         self._hypercharge_ready_seen_at = 0.0
         self._gadget_ready_seen_at = 0.0
         self._super_ready_seen_at = 0.0
-        self.super_crop_area = list(super_crop_area)
+        self.super_crop_area = getattr(type(window_controller), "super_crop_area", super_crop_area)
         self.gadget_crop_area = list(gadget_crop_area)
         self.hypercharge_crop_area = list(hypercharge_crop_area)
         self.time_since_gadget_checked = time.time()
@@ -85,12 +92,17 @@ class Play:
         self.verbose_debug = config_bool(load_toml_as_dict("cfg/debug_settings.toml").get('verbose_debug'), False)
         if self.verbose_debug:
             os.makedirs(DEBUG_FRAMES_DIR, exist_ok=True)
-        self.Detect_main_info = Detect(main_info_model, classes=['enemy', 'teammate', 'player'], model_tag="main")
+        inference_device = getattr(window_controller, "inference_device", None)
+        self.Detect_main_info = Detect(
+            main_info_model, classes=['enemy', 'teammate', 'player'], model_tag="main",
+            preferred_device=inference_device,
+        )
         self.tile_detector_model_classes = bot_config["wall_model_classes"]
         self.Detect_tile_detector = Detect(
             tile_detector_model,
             classes=self.tile_detector_model_classes,
             model_tag="tile",
+            preferred_device=inference_device,
         )
         close_model_path = resolve_project_path(close_tile_detector_model)
         if self.close_tile_detector_enabled and not os.path.exists(close_model_path):
@@ -102,6 +114,7 @@ class Play:
                     close_model_path,
                     classes=self.tile_detector_model_classes,
                     model_tag="close_tile",
+                    preferred_device=inference_device,
                 )
                 self._log_tile_detection_mode(
                     f"Close tile wall detector enabled ({close_model_path}, {CLOSE_TILE_CROP_SIZE}x{CLOSE_TILE_CROP_SIZE} crop).",
@@ -119,6 +132,8 @@ class Play:
         self.time_since_player_last_found = time.time()
         self.current_brawler = None
         self.brawlers_info = load_brawlers_info()
+        if getattr(type(window_controller), "brawl_ball_vision", False):
+            self.brawlers_info.update(load_catalog().legacy_ranges(self.brawlers_info))
         self.brawler_ranges = None
         self.time_since_detections = {
             "player": time.time(),
@@ -172,6 +187,14 @@ class Play:
         self.match_intent_summary = ""
         gamemode = str(bot_config.get("gamemode", "showdown")).strip().lower()
         self.is_showdown = gamemode == "showdown"
+        self.brawl_ball = None
+        self.adaptive_ball = None
+        self.adaptive_phone_frame = None
+        if getattr(type(window_controller), "brawl_ball_vision", False):
+            self.adaptive_ball = BallControl()
+            self.adaptive_ball.game_mode = TRIO if self.is_showdown else BALL
+            if not self.is_showdown and config_bool(bot_config.get("brawl_ball_tactics"), True):
+                self.brawl_ball = BrawlBallStrategy()
         self.wall_stuck_enabled = config_bool(bot_config.get("wall_stuck_enabled"), True)
         self.wall_stuck_ignore_radius = float(bot_config.get("wall_stuck_ignore_radius", 150))
         self.wall_stuck_sample_interval = float(bot_config.get("wall_stuck_sample_interval", 0.2))
@@ -322,7 +345,9 @@ class Play:
                 self._last_attack_tap_at = now
         if full_tap:
             self._log_combat_action("attack")
-        self.window_controller.press("attack", touch_up=touch_up, touch_down=touch_down)
+        if hasattr(self.window_controller, "press"):
+            return self.window_controller.press("attack", touch_up=touch_up, touch_down=touch_down)
+        return self.window_controller.press_key("M", touch_up=touch_up, touch_down=touch_down)
 
     def aimed_attack(self, angle_degrees, touch_up=True, touch_down=True):
         full_tap = bool(touch_down and touch_up)
@@ -341,16 +366,16 @@ class Play:
             radius = float(getattr(self, "aim_swipe_radius", 250.0) or 250.0)
             duration = float(getattr(self, "aim_swipe_duration", 0.09) or 0.09)
             hold = float(getattr(self, "aim_swipe_hold", 0.02) or 0.02)
-            self.window_controller.aim_attack_angle(
+            sent = self.window_controller.aim_attack_angle(
                 float(angle_degrees),
                 radius=radius,
                 duration=duration,
                 hold=hold,
                 release=not starting_hold,
             )
-            if full_tap:
+            if sent and full_tap:
                 self._log_combat_action("attack")
-            return True
+            return sent
         return self.attack(touch_up=touch_up, touch_down=touch_down)
 
     @staticmethod
@@ -440,6 +465,9 @@ class Play:
             return False
 
         brawler = str(target.get("brawler") or self.current_brawler or "")
+        if getattr(self, "brawl_ball", None) is not None and brawler == "barley":
+            # His ground target depends on the drag length as well as the direction.
+            return False
         _, attack_range, _ = self.get_brawler_range(brawler) if brawler else (0, 0, 0)
         if attack_range and float(target.get("distance", 0) or 0) > attack_range * 1.1:
             return False
@@ -497,6 +525,13 @@ class Play:
         return True
 
     def use_super(self):
+        adaptive = getattr(self, "adaptive_ball", None)
+        if adaptive is not None and adaptive.last_phone_frame is not None:
+            frame = adaptive.last_phone_frame
+            if time.time() - frame.timestamp > 0.65:
+                return False
+            return adaptive.send_super(self, Decision("Usando Super pela estratégia de referência", action="super"),
+                                       frame.timestamp)
         if self.super_cooldown > 0:
             current_time = time.time()
             if current_time - self.last_super_time < self.super_cooldown:
@@ -1017,8 +1052,14 @@ class Play:
             if cv2.clipLine(rect, p1_t, p2_t)[0]:
                 radius_sq = radius * radius
                 start_distance_sq = Play.point_rect_distance_sq(p1, wall_rect)
-                end_distance_sq = Play.point_rect_distance_sq(p2, wall_rect)
-                if start_distance_sq <= radius_sq and end_distance_sq > start_distance_sq:
+                if 0 < start_distance_sq <= radius_sq:
+                    near_x = clamp(p1[0], x1, x2)
+                    near_y = clamp(p1[1], y1, y2)
+                    outward = (p1[0] - near_x) * (p2[0] - p1[0]) + (p1[1] - near_y) * (p2[1] - p1[1])
+                    # A path out of the margin must start away from the wall, even if its end is clear.
+                    if outward >= 0:
+                        continue
+                elif start_distance_sq == 0 and Play.point_rect_distance_sq(p2, wall_rect) > 0:
                     continue
                 return True
 
@@ -1092,14 +1133,18 @@ class Play:
             return primary_angle
         return self.angle_from_direction(dx, dy)
 
-    def find_best_angle_degrees(self, player_pos, desired_angle, walls, sweep_range=160, step=10):
+    def find_best_angle_degrees(self, player_pos, desired_angle, walls, sweep_range=160, step=10, *,
+                                collision_radius=None):
+        def blocked(angle):
+            return self.is_path_blocked_angle(player_pos, angle, walls, collision_radius=collision_radius)
+
         desired_angle = float(desired_angle) % 360
-        if not self.is_path_blocked_angle(player_pos, desired_angle, walls):
+        if not blocked(desired_angle):
             return desired_angle
         for offset in range(step, sweep_range + 1, step):
             for sign in (1, -1):
                 candidate = (desired_angle + sign * offset) % 360
-                if not self.is_path_blocked_angle(player_pos, candidate, walls):
+                if not blocked(candidate):
                     return candidate
         return desired_angle
 
@@ -1692,6 +1737,18 @@ class Play:
         except ImportError:
             return self.Detect_main_info.detect_objects(frame, conf_tresh=self.entity_detection_confidence)
 
+    def _detect_entities_and_walls(self, frame):
+        if getattr(type(self.window_controller), "brawl_ball_vision", False) and not self.close_tile_detector_enabled:
+            # Both full-frame models read the same frame and own their inference buffers.
+            walls = _USB_WALL_INFERENCE.submit(self.get_tile_data, frame)
+            try:
+                entities = self.get_main_data(frame)
+            finally:
+                tiles = walls.result()
+            return entities, tiles
+        entities = self.get_main_data(frame)
+        return entities, self.get_tile_data(frame, entities.get("player"))
+
     def is_path_blocked(self, player_box, move_direction, walls, distance=None):
         if distance is None:
             distance = self.TILE_SIZE*self.window_controller.scale_factor
@@ -1743,7 +1800,7 @@ class Play:
         )
         return self.vector_from_angle(best_angle)
 
-    def is_path_blocked_angle(self, player_arg, angle_degrees, walls, distance=None):
+    def is_path_blocked_angle(self, player_arg, angle_degrees, walls, distance=None, *, collision_radius=None):
         if (
             isinstance(player_arg, (list, tuple))
             and len(player_arg) >= 4
@@ -1760,8 +1817,9 @@ class Play:
         foot_x, foot_y = float(player_arg[0]), float(player_arg[1])
         foot_radius = 4.0
         foot_center = (foot_x, foot_y)
-        padding = float(load_toml_as_dict("cfg/bot_config.toml").get("wall_path_padding", 0) or 0)
-        radius = foot_radius + padding
+        if collision_radius is None:
+            padding = float(load_toml_as_dict("cfg/bot_config.toml").get("wall_path_padding", 0) or 0)
+            collision_radius = foot_radius + padding
         angle_rad = math.radians(angle_degrees)
         cos_a = math.cos(angle_rad)
         sin_a = math.sin(angle_rad)
@@ -1772,7 +1830,7 @@ class Play:
                 foot_center[0] + cos_a * probe_distance,
                 foot_center[1] + sin_a * probe_distance,
             )
-            if self.walls_block_swept_circle(foot_center, probe_pos, radius, walls):
+            if self.walls_block_swept_circle(foot_center, probe_pos, collision_radius, walls):
                 return True
         return False
 
@@ -2375,13 +2433,18 @@ class Play:
         return False
 
     def refresh_ready_abilities(self, frame, current_time):
-        if current_time - self.time_since_hypercharge_checked > self.hypercharge_treshold:
+        power = getattr(self.window_controller, "brawler_power_level", None)
+        if isinstance(power, int) and power < 11:
+            self.is_hypercharge_ready = False
+        elif current_time - self.time_since_hypercharge_checked > self.hypercharge_treshold:
             self.is_hypercharge_ready = self.check_if_hypercharge_ready(frame)
             self.time_since_hypercharge_checked = current_time
-        if current_time - self.time_since_gadget_checked > self.gadget_treshold:
+        if isinstance(power, int) and power < 7:
+            self.is_gadget_ready = False
+        elif current_time - self.time_since_gadget_checked > self.gadget_treshold:
             self.is_gadget_ready = self.check_if_gadget_ready(frame)
             self.time_since_gadget_checked = current_time
-        if current_time - self.time_since_super_checked > self.super_treshold:
+        if getattr(self, "adaptive_ball", None) is None and current_time - self.time_since_super_checked > self.super_treshold:
             detected = self.check_if_super_ready(frame)
             self.is_super_ready = self.remember_ability_ready("super", detected, current_time)
             self.time_since_super_checked = current_time
@@ -2480,7 +2543,146 @@ class Play:
         target_y = clamp(y, -JOYSTICK_RADIUS*self.window_controller.height_ratio, JOYSTICK_RADIUS*self.window_controller.height_ratio)
         return target_x, target_y
 
+    def _ball_plan(self, data, current_time):
+        if getattr(self, "brawl_ball", None) is None or self.frame is None:
+            return None
+        phone_frame = getattr(self, "adaptive_phone_frame", None)
+        # Keep fine tile and ball edges in the native image while movement uses the model coordinates.
+        ball_frame = phone_frame.raw if phone_frame is not None and phone_frame.game is self.frame else self.frame
+        pitch_walls = locate_pitch_walls(ball_frame, coordinate_shape=self.frame.shape[:2])
+        data["ball_walls"] = [*data["wall"], *pitch_walls]
+        walls = [*data.get("line_of_sight_wall", data["wall"]), *pitch_walls]
+        data["projectile_walls"] = walls
+        previous = getattr(self, "adaptive_ball", None)
+        now = getattr(phone_frame, "timestamp", current_time)
+        motion = previous.vision.recent_enemy_motion(now) if previous is not None else ()
+        recent_shot = (previous is not None
+                       and now - previous.shot_at < min(0.75, max(0.28, previous.shot_interval + 0.08)))
+        return self.brawl_ball.decide(
+            ball_frame,
+            self.get_player_pos(data["player"][0]),
+            [self.get_player_pos(box) for box in data["teammate"]],
+            [self.get_player_pos(box) for box in data["enemy"]],
+            lambda start, end: not self.walls_block_swept_circle(start, end, 12, walls),
+            current_time,
+            attacks_over_walls=self.can_attack_through_walls(self.current_brawler, "attack", self.brawlers_info),
+            coordinate_shape=self.frame.shape[:2],
+            enemy_motion=motion,
+            projectile_clear=lambda start, end: not BallControl._projectile_blocked(self, start, end, walls),
+            movement_clear=lambda start, end: not self.walls_block_swept_circle(start, end, 12, data["ball_walls"]),
+            can_super_kick=bool(previous and previous.can_plan_super_kick(self, phone_frame)),
+            recent_shot=recent_shot,
+        )
+
+    def _ball_movement(self, plan, data, movement, current_time):
+        player = self.get_player_pos(data["player"][0])
+        target = plan.target
+        walls = data["ball_walls"]
+        collision_radius = 14
+        if not plan.kick and math.dist(player, target) >= 32:
+            target = ball_waypoint(
+                player, target, walls,
+                lambda origin, dest, walls: self.walls_block_swept_circle(origin, dest, collision_radius, walls),
+                self.frame.shape, 23,
+            )
+        dx, dy = target[0] - player[0], target[1] - player[1]
+        angle = self.angle_from_direction(dx, dy)
+        label = plan.label
+        if plan.kick:
+            if self.aimed_attack(angle):
+                self.brawl_ball.record_kick(current_time)
+            else:
+                label = "Conduzindo a bola"
+        elif math.hypot(dx, dy) >= 16:
+            chosen = self.find_best_angle_degrees(
+                player, angle, walls, sweep_range=110, collision_radius=collision_radius,
+            )
+            if not self.is_path_blocked_angle(player, chosen, walls, collision_radius=collision_radius):
+                movement = self.vector_from_angle(chosen)
+        if target != plan.target:
+            label += " pelo lado da parede"
+        self.match_intent_summary = label
+        import runtime_log
+
+        runtime_log.log_once(f"ball:{label}", 2.0, runtime_log.LEVEL_INFO, "brawl_ball", label)
+        return movement
+
+    def adaptive_ball_movement(self, origin, target, data):
+        walls = data.get("ball_walls", data.get("wall", ()))
+        radius = 13
+        target = ball_waypoint(
+            origin, target, walls,
+            lambda start, end, blocks: self.walls_block_swept_circle(start, end, radius, blocks),
+            self.frame.shape, 23,
+        )
+        distance = math.dist(origin, target)
+        if distance < 12:
+            self.window_controller.stop_joystick()
+            return None
+        angle = self.angle_from_direction(target[0] - origin[0], target[1] - origin[1])
+        distance = min(distance, self.TILE_SIZE * self.window_controller.scale_factor)
+        fog = data.get("fog_mask")
+        distance_to_clear = None
+        if fog is not None:
+            mask, (x0, y0) = fog
+            px, py = int(origin[0] - x0), int(origin[1] - y0)
+            if 0 <= px < mask.shape[1] and 0 <= py < mask.shape[0] and mask[py, px]:
+                # Leaving the gas can take several movement steps.
+                distance_to_clear = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+                current_depth = distance_to_clear[py, px]
+        for offset in (0, 10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 70, -70, 80, -80):
+            chosen = angle + offset
+            dx, dy = self.vector_from_angle(chosen, distance)
+            endpoint = (origin[0] + dx, origin[1] + dy)
+            if fog is not None:
+                x, y = int(endpoint[0] - x0), int(endpoint[1] - y0)
+                if 0 <= x < mask.shape[1] and 0 <= y < mask.shape[0] and mask[y, x]:
+                    if distance_to_clear is None or distance_to_clear[y, x] >= current_depth - 1:
+                        continue
+            if not self.walls_block_swept_circle(origin, endpoint, radius, walls):
+                # Scale the entire vector so the joystick follows the angle checked against the wall.
+                return self.vector_from_angle(chosen, JOYSTICK_RADIUS * self.window_controller.scale_factor)
+        self.window_controller.stop_joystick()
+        return None
+
+    def enemy_pressure_movement_fallback(self, movement, data, brawler, *, current_time):
+        if self._movement_magnitude(movement) >= 1 or not data.get("player") or not data.get("enemy"):
+            return movement
+        box = data["player"][0]
+        position = self.get_player_pos(box)
+        enemy = min((self.get_enemy_pos(unit) for unit in data["enemy"]), key=lambda point: math.dist(position, point))
+        _, reach, _ = self.get_brawler_range(brawler)
+        walls = data.get("wall", ())
+        if (math.dist(position, enemy) > reach * getattr(self, "enemy_pressure_move_range_multiplier", 1.15)
+                or not self.is_enemy_hittable(position, enemy, walls, "attack")):
+            return movement
+        angle = self.angle_from_direction(enemy[0] - position[0], enemy[1] - position[1])
+        return self.find_best_angle(box, self.get_strafe_angle(angle, current_time), walls)
+
+    def configure_usb_match(self, mode, policy, pyla_code, *, brawler, tuning=None):
+        self.adaptive_ball.configure_match(mode, policy, brawler, tuning=tuning)
+        self.adaptive_ball.finish_match(self)
+        self.is_showdown = mode == TRIO
+        self.brawl_ball = BrawlBallStrategy() if mode == BALL else None
+        self.pyla_code = pyla_code
+        self.release_held_attack_for_super()
+
     def loop(self, brawler, data, current_time):
+        adaptive = getattr(self, "adaptive_ball", None)
+        if adaptive is not None and getattr(self, "adaptive_phone_frame", None) is not None:
+            # Off-screen ball and enemy indicators share the top edge with the score HUD.
+            minimum_y = self.window_controller.height * (0.087 if adaptive.game_mode == BALL else 0.055)
+            data["enemy"] = [enemy for enemy in data["enemy"] if self.get_player_pos(enemy)[1] >= minimum_y]
+        ball_plan = self._ball_plan(data, current_time)
+        if adaptive is not None and adaptive.mode != "legacy":
+            phone_frame = self.adaptive_phone_frame
+            decision = adaptive.evaluate(self, data, ball_plan, phone_frame)
+            if adaptive.mode == "active":
+                if decision is None or time.time() - phone_frame.timestamp > 0.65:
+                    self.window_controller.stop_joystick()
+                    return None
+                self.match_intent_summary = decision.reason
+                return adaptive.perform(self, decision, data, phone_frame.timestamp)
         self.refresh_enemy_spacing_config()
         self.refresh_teammate_follow_config()
         self.track_enemy(data, brawler=brawler)
@@ -2539,9 +2741,27 @@ class Play:
                 'JOYSTICK_RADIUS': JOYSTICK_RADIUS,
                 'rotate_movement': self.rotate_movement
             }
-        movement = self.get_movement()
-        movement = self.apply_los_evasion_movement(brawler, data, movement)
-        if data.get("player"):
+        if ball_plan is not None and (ball_plan.holding or ball_plan.suppress_combat):
+            self.release_held_attack_for_super()
+            movement = (0, 0)
+        else:
+            movement = self.get_movement()
+        if ball_plan is not None:
+            movement = self._ball_movement(ball_plan, data, (0, 0), current_time)
+            self._clear_dodge_commitment()
+            if ball_plan.defensive or ball_plan.kick:
+                self.escape_state["phase"] = None
+                self._reset_wall_stuck_state(current_time)
+                if self._movement_magnitude(movement) < 1:
+                    self.window_controller.release_movement()
+                    self.last_movement = ''
+                    return None
+                movement = self.clamp_movement(movement)
+                self.last_movement = movement
+                self.last_movement_change_time = current_time
+                return movement
+        else:
+            movement = self.apply_los_evasion_movement(brawler, data, movement)
             movement = self.apply_teammate_combat_regroup(
                 movement,
                 data["player"][0],
@@ -2554,7 +2774,7 @@ class Play:
                 data["player"][0],
                 data.get("wall") or [],
             )
-        self._update_match_intent(brawler, data)
+            self._update_match_intent(brawler, data)
         self.current_frame = self.frame
         escape_override = False
         escape_angle = self.semicircle_escape_step(current_time)
@@ -2594,8 +2814,11 @@ class Play:
                         movement = self.vector_from_angle(esc)
                         escape_override = True
 
-        if self.movement_to_vector(movement) is None:
-            if data.get("player"):
+        if self._movement_magnitude(movement) < 1:
+            if ball_plan is None and data.get("player"):
+                movement = self.enemy_pressure_movement_fallback(movement, data, brawler, current_time=current_time)
+                if isinstance(movement, (int, float)):
+                    movement = self.vector_from_angle(movement)
                 movement = self.ensure_active_movement(
                     movement,
                     data["player"][0],
@@ -2755,21 +2978,20 @@ class Play:
             profiler = None
 
         def _run():
-            tile_data = detector.detect_objects(frame, conf_tresh=conf_tresh)
+            can_retry = (self.last_wall_primary_count < self.wall_detection_retry_min_objects
+                         and self.wall_detection_retry_confidence < conf_tresh)
+            if can_retry:
+                thresholds = (conf_tresh, self.wall_detection_retry_confidence)
+                detections = detector.detect_thresholds(frame, thresholds)
+                tile_data = next(detections)
+            else:
+                tile_data = detector.detect_objects(frame, conf_tresh=conf_tresh)
             primary_count = sum(len(boxes or []) for boxes in (tile_data or {}).values())
-            previous_primary_count = self.last_wall_primary_count
             self.last_wall_primary_count = primary_count
-            if (
-                primary_count < self.wall_detection_retry_min_objects
-                and previous_primary_count < self.wall_detection_retry_min_objects
-                and self.wall_detection_retry_confidence < conf_tresh
-            ):
+            if can_retry and primary_count < self.wall_detection_retry_min_objects:
                 if profiler:
                     profiler.mark_counter("tile_retry")
-                retry_data = detector.detect_objects(
-                    frame,
-                    conf_tresh=self.wall_detection_retry_confidence,
-                )
+                retry_data = next(detections)
                 retry_count = sum(len(boxes or []) for boxes in (retry_data or {}).values())
                 if retry_count > primary_count:
                     tile_data = retry_data
@@ -2918,6 +3140,7 @@ class Play:
             "crate",
             "barrel",
             "fence",
+            "rope_fence",
             "indestructible",
             "themed",
             "bouncer",
@@ -3000,7 +3223,7 @@ class Play:
             "wallywall": "wall",
             "wallyfillerwall": "wall",
             "indestructiblefence": "fence",
-            "ropefence": "fence",
+            "ropefence": "rope_fence",
             "damageable1": "damageable",
             "damageable2": "damageable",
             "damageable3": "damageable",
@@ -3496,7 +3719,7 @@ class Play:
         else:
             _publish()
 
-    def main(self, frame, brawler, main):
+    def main(self, frame, brawler, main, *, phone_frame=None):
         try:
             from perf_profiler import get_profiler
 
@@ -3506,11 +3729,30 @@ class Play:
 
         current_time = time.time()
         state = main.get_latest_state()
-        data = self.get_main_data(frame)
+        if state == "match" and getattr(main, "rotation", None) is not None and main.rotation.in_flight is None:
+            self.window_controller.release_movement()
+            return
+        adaptive = getattr(self, "adaptive_ball", None)
+        if adaptive is not None:
+            on_pitch = adaptive.update_state(self, phone_frame, state, brawler,
+                                             lambda: load_toml_as_dict("cfg/bot_config.toml"))
+            if on_pitch and getattr(main, "rotation", None) is not None:
+                main.rotation.observe_play()
+            self.adaptive_phone_frame = phone_frame if on_pitch else None
+            if (adaptive.mode == "active" or adaptive.policy) and state == "match" and not on_pitch:
+                if adaptive.charge_at is not None:
+                    self.window_controller.release_combat_aim(cancel=True)
+                    adaptive.charge_at = None
+                    adaptive.held_kind = None
+                self.window_controller.stop_joystick()
+                if adaptive.mode != "active":
+                    return
+            if state is not None and state != "match" and getattr(main, "rotation", None) is not None:
+                return
         if current_time - self.time_since_walls_checked > self.walls_treshold:
             if profiler:
                 profiler.mark_counter("wall_pass")
-            tile_data = self.get_tile_data(frame, data.get("player"))
+            data, tile_data = self._detect_entities_and_walls(frame)
             if profiler:
                 with profiler.time_stage("tile_postprocess"):
                     walls, map_objects = self.process_tile_data(tile_data, frame)
@@ -3533,6 +3775,7 @@ class Play:
             data['map_objects'] = map_objects
             data['bushes'] = bushes
         else:
+            data = self.get_main_data(frame)
             data['wall'] = self.last_walls_data
             data['bushes'] = self.last_bushes_data
             data['map_objects'] = self.last_map_object_data
@@ -3540,6 +3783,7 @@ class Play:
                 self.last_map_object_data,
                 self.line_of_sight_map_object_classes(),
             )
+        data["projectile_walls"] = data["line_of_sight_wall"]
 
         if profiler:
             with profiler.time_stage("validate_data"):
@@ -3553,6 +3797,11 @@ class Play:
                 data = None
 
         if not data:
+            if adaptive is not None and on_pitch:
+                adaptive.no_player(self, phone_frame)
+                if adaptive.mode == "active":
+                    self.publish_debug_view(frame, None, state)
+                    return
             if profiler:
                 profiler.mark_counter("no_detection_path")
             if current_time - self.time_since_player_last_found > 1.0:
@@ -3568,6 +3817,9 @@ class Play:
                     state = current_state
                     self.time_since_last_proceeding = current_time
                 else:
+                    if getattr(main, "rotation", None) is not None:
+                        self.time_since_last_proceeding = current_time
+                        return
                     try:
                         import runtime_log
                         runtime_log.log_warn("match", "Player not detected — pressing proceed")
@@ -3590,7 +3842,8 @@ class Play:
         else:
             movement = self.loop(brawler, data, current_time)
         self.publish_debug_view(frame, data, state, movement)
-        if movement is not None:
+        active_usb = adaptive is not None and adaptive.mode == "active" and self.adaptive_phone_frame is not None
+        if movement is not None and not active_usb:
             if profiler:
                 with profiler.time_stage("do_movement"):
                     self.do_movement(movement)

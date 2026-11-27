@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo=$(dirname -- "$here")
+bin_dir="$HOME/.local/bin"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/borabrawl"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/borabrawl"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+venv="$data_dir/venv"
+audio_helper="$data_dir/live-audio.jar"
+
+if [[ $# -gt 1 ]]; then
+    echo 'Uso: linux/install.sh [serial-usb]' >&2
+    exit 2
+fi
+command -v uv >/dev/null
+if [[ ! -x /usr/bin/adb ]]; then
+    echo 'Instale o pacote adb do Ubuntu para habilitar a conexão USB.' >&2
+    exit 1
+fi
+if [[ $# -eq 1 ]]; then
+    serial=$1
+elif [[ -f "$config_dir/device.env" ]]; then
+    serial=$(sed -n 's/^BORABRAWL_ADB_SERIAL=//p' "$config_dir/device.env")
+else
+    mapfile -t devices < <(/usr/bin/adb devices -l | awk '$2 == "device" && /[[:space:]]usb:/ { print $1 }')
+    if [[ ${#devices[@]} -ne 1 ]]; then
+        echo 'Conecte e autorize um único Android por USB ou informe o serial explicitamente.' >&2
+        exit 1
+    fi
+    serial=${devices[0]}
+fi
+if [[ ! "$serial" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    echo 'Serial USB inválido.' >&2
+    exit 1
+fi
+
+mkdir -p -- "$bin_dir" "$config_dir" "$data_dir" "$state_dir" "$unit_dir"
+if [[ ! -x "$venv/bin/python" ]]; then
+    uv venv --python 3.12 "$venv"
+fi
+uv pip install --python "$venv/bin/python" --index https://download.pytorch.org/whl/cpu \
+    'torch==2.9.1+cpu' 'torchvision==0.24.1+cpu'
+uv pip install --python "$venv/bin/python" --requirement "$here/requirements.txt"
+"$venv/bin/python" -B -c 'import easyocr; easyocr.Reader(["en"], gpu=False, verbose=False)'
+
+android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+android_jar=$(printf '%s\n' "$android_sdk"/platforms/android-*/android.jar | sort -V | tail -n 1)
+d8=$(printf '%s\n' "$android_sdk"/build-tools/*/d8 | sort -V | tail -n 1)
+if command -v javac >/dev/null && [[ -x "$d8" && -f "$android_jar" ]]; then
+    audio_build=$(mktemp -d "$data_dir/.live-audio.XXXXXX")
+    trap 'rm -rf -- "$audio_build"' EXIT
+    javac --release 11 -cp "$android_jar" -d "$audio_build" "$here/LiveAudio.java"
+    "$d8" --min-api 30 --lib "$android_jar" --output "$audio_build/live-audio.jar" \
+        "$audio_build/borabrawl/audio/LiveAudio.class"
+    install -m 600 "$audio_build/live-audio.jar" "$audio_helper"
+elif [[ ! -f "$audio_helper" ]]; then
+    echo 'A live com áudio precisa de um JDK e do Android SDK com Platform e Build Tools.' >&2
+fi
+
+printf 'BORABRAWL_ADB_SERIAL=%s\n' "$serial" > "$config_dir/device.env"
+install -m 755 "$here/bora-brawl" "$here/chega-brawl" "$here/autorizar-borabrawl-web" "$bin_dir/"
+
+unit_path() {
+    local value=${1//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '"%s"' "${value//%/%%}"
+}
+
+cat > "$unit_dir/borabrawl.service" <<EOF
+[Unit]
+Description=BoraBrawl com painel web e Android USB
+
+[Service]
+Type=notify
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --state-dir $(unit_path "$state_dir")
+EnvironmentFile=${config_dir//%/%%}/device.env
+Environment=OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 BORABRAWL_ONNX_THREADS=4
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+UMask=0077
+KillMode=mixed
+TimeoutStartSec=25
+TimeoutStopSec=30
+EOF
+chmod 644 "$unit_dir/borabrawl.service"
+
+cat > "$unit_dir/borabrawl-circuit.service" <<EOF
+[Unit]
+Description=Circuito Top 3 e treino offline do BoraBrawl
+
+[Service]
+Type=notify
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --circuit --state-dir $(unit_path "$state_dir/circuit-top3")
+EnvironmentFile=${config_dir//%/%%}/device.env
+EnvironmentFile=-${config_dir//%/%%}/circuit.env
+Environment=OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 BORABRAWL_ONNX_THREADS=4
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+UMask=0077
+KillMode=mixed
+TimeoutStartSec=25
+TimeoutStopSec=30
+EOF
+chmod 644 "$unit_dir/borabrawl-circuit.service"
+
+cat > "$unit_dir/borabrawl-live.service" <<EOF
+[Unit]
+Description=Transmissão do BoraBrawl para o YouTube
+
+[Service]
+Type=notify
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web.live --key-file $(unit_path "$config_dir/youtube-stream-key") --audio-helper $(unit_path "$audio_helper") --state-dir $(unit_path "$state_dir")
+ExecStopPost=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web.live --restore-audio --audio-helper $(unit_path "$audio_helper") --state-dir $(unit_path "$state_dir")
+EnvironmentFile=${config_dir//%/%%}/device.env
+EnvironmentFile=-${config_dir//%/%%}/live.env
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+UMask=0077
+KillMode=mixed
+TimeoutStartSec=40
+TimeoutStopSec=18
+EOF
+chmod 644 "$unit_dir/borabrawl-live.service"
+systemctl --user daemon-reload
+echo 'BoraBrawl instalado. Use bora-brawl para iniciar e chega-brawl para encerrar.'

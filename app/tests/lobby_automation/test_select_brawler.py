@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 
 from lobby_automation import LobbyAutomation
@@ -37,6 +38,121 @@ class TestLobbyAutomation(unittest.TestCase):
         self.lobby.coords_cfg = {"lobby": {"brawler_btn": (0, 0), "select_btn": (260, 991)}}
         self.assertTrue(self.lobby.select_brawler("shelly"))
         self.assertTrue(self.mock_window_controller.click.called)
+
+    def test_phone_refreshes_ocr_when_returning_from_a_card_shifts_the_grid(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        before = np.zeros((540, 960, 3), dtype=np.uint8)
+        shifted = np.full_like(before, 60)
+        self.mock_window_controller.screenshot.side_effect = (before, before, shifted)
+        matches = [(2.0, "carl", {"center": (800, 320)}, "CARL")]
+        with (patch.object(self.lobby, "_interrupted", return_value=False),
+              patch.object(self.lobby, "_select_button_visible", return_value=True),
+              patch.object(self.lobby, "_verify_brawler_detail_card", return_value=False),
+              patch.object(self.lobby, "press_back") as go_back,
+              patch("lobby_automation.time.sleep", return_value=None)):
+            self.assertFalse(self.lobby._attempt_easyocr_pick("carl", "carl", before, matches))
+        go_back.assert_called_once_with()
+        self.mock_window_controller.click.assert_called_once()
+
+    def test_phone_can_select_a_stable_label_while_another_portrait_animates(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        grid = np.zeros((540, 960, 3), dtype=np.uint8)
+        cv2.putText(grid, "NAJIA", (209, 408), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        animated = grid.copy()
+        animated[140:380, 420:840] = 100
+        card = np.full_like(grid, 120)
+        self.mock_window_controller.screenshot.side_effect = (animated, card)
+        box = {"center": (241, 400), "top_left": (208, 389), "bottom_right": (273, 411)}
+        matched = [(2.0, "najia", box, "NAJIA")]
+        with (patch.object(self.lobby, "_select_button_visible", return_value=True),
+              patch.object(self.lobby, "_verify_brawler_detail_card", return_value=True),
+              patch.object(self.lobby, "_confirm_phone_lobby", return_value=True),
+              patch("phone_trophies.read_brawler_card_power_level", return_value=7),
+              patch("lobby_automation.time.sleep", return_value=None)):
+            self.assertTrue(self.lobby._attempt_easyocr_pick("najia", "najia", grid, matched))
+        shifted = np.roll(animated, 20, axis=1)
+        self.assertFalse(self.lobby._phone_grid_label_still_in_place(grid, shifted, box))
+
+    def test_phone_keeps_power_of_the_confirmed_card(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        grid = np.zeros((540, 960, 3), dtype=np.uint8)
+        card = np.full_like(grid, 120)
+        self.mock_window_controller.screenshot.side_effect = (grid, card)
+        matches = [(2.0, "colt", {"center": (800, 320)}, "COLT")]
+        with (patch.object(self.lobby, "_select_button_visible", return_value=True),
+              patch.object(self.lobby, "_verify_brawler_detail_card", return_value=True),
+              patch.object(self.lobby, "_confirm_phone_lobby", return_value=True),
+              patch("phone_trophies.read_brawler_card_power_level", return_value=7) as read,
+              patch("lobby_automation.time.sleep", return_value=None)):
+            self.assertTrue(self.lobby._attempt_easyocr_pick("colt", "colt", grid, matches))
+        self.assertIs(read.call_args.args[0], card)
+        self.assertEqual(self.lobby.last_verified_power, 7)
+
+    def test_phone_rechecks_a_fresh_card_when_the_first_name_read_is_empty(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        self.lobby.known_brawler_names.add("carl")
+        grid = np.zeros((540, 960, 3), dtype=np.uint8)
+        opening = np.full_like(grid, 50)
+        partial_card = np.full_like(grid, 120)
+        ready_card = np.full_like(grid, 180)
+        self.mock_window_controller.screenshot.side_effect = (grid, opening, partial_card, partial_card, ready_card)
+        matches = [(2.0, "carl", {"center": (800, 320)}, "CARL")]
+
+        with (patch.object(self.lobby, "_select_button_visible", side_effect=lambda frame: frame is not opening),
+              patch.object(self.lobby, "_detail_card_texts", side_effect=([], ["CARL"])) as recognize,
+              patch.object(self.lobby, "_confirm_phone_lobby", return_value=True),
+              patch("phone_trophies.read_brawler_card_power_level", return_value=7) as read_power,
+              patch("lobby_automation.time.sleep", return_value=None)):
+            self.assertTrue(self.lobby._attempt_easyocr_pick("carl", "carl", grid, matches))
+
+        self.assertEqual(recognize.call_count, 2)
+        self.assertIs(read_power.call_args.args[0], ready_card)
+
+    def test_phone_first_reads_the_full_grid_and_leaves_time_to_confirm_the_card(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        self.lobby._selection_deadline = 10.5
+        frame = np.zeros((540, 960, 3), dtype=np.uint8)
+        self.mock_window_controller.screenshot.return_value = frame
+        matches = [(2.0, "bull", {"center": (320, 400)}, "BULL")]
+
+        def pick(*args, **kwargs):
+            self.assertEqual(self.lobby._selection_deadline, 16)
+            return True
+
+        with (patch.object(self.lobby, "_dismiss_open_detail_card"),
+              patch.object(self.lobby, "_dismiss_phone_dialog", return_value=False),
+              patch("lobby_automation.is_in_lobby", return_value=False),
+              patch("lobby_automation.time.monotonic", return_value=10),
+              patch.object(self.lobby, "_run_easyocr_on_brawler_grid") as read_grid,
+              patch.object(self.lobby, "_collect_easyocr_grid_matches", return_value=matches),
+              patch.object(self.lobby, "_attempt_easyocr_pick", side_effect=pick)):
+            self.assertTrue(self.lobby._select_brawler_on_open_grid("bull", max_scrolls=1))
+
+        read_grid.assert_called_once_with(frame, 1.35, include_left=True)
+        self.assertEqual(self.lobby._selection_deadline, 10.5)
+
+    def test_phone_advances_a_readable_page_to_find_a_brawler_off_screen(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        self.lobby.known_brawler_names.update(("barley", "elprimo", "bull"))
+        frame = np.zeros((540, 960, 3), dtype=np.uint8)
+        self.mock_window_controller.screenshot.return_value = frame
+        box = {"center": (320, 390)}
+        first_page = [{"text": name, "confidence": 0.9, "box": box} for name in ("BARLEY", "EL PRIMO")]
+        second_page = [{"text": "BULL", "confidence": 0.9, "box": box}]
+
+        with (patch.object(self.lobby, "_dismiss_open_detail_card"),
+              patch.object(self.lobby, "_dismiss_phone_dialog", return_value=False),
+              patch("lobby_automation.is_in_lobby", return_value=False),
+              patch.object(self.lobby, "_is_probable_grid_label", return_value=True),
+              patch.object(self.lobby, "_run_easyocr_on_brawler_grid",
+                           side_effect=(first_page, second_page)) as read_grid,
+              patch.object(self.lobby, "_scroll_brawler_grid") as scroll,
+              patch.object(self.lobby, "_attempt_easyocr_pick", return_value=True) as pick):
+            self.assertTrue(self.lobby._select_brawler_on_open_grid("bull", max_scrolls=2))
+
+        self.assertEqual([read.args[1] for read in read_grid.call_args_list], [1.35, 1.35])
+        scroll.assert_called_once_with(1, 1, direction="down")
+        self.assertEqual(pick.call_args.args[3][0][1], "bull")
 
     def assert_click_within_tolerance(self, expected_x, expected_y, tolerance=50):
         """Check if any click was within tolerance of expected coordinates."""

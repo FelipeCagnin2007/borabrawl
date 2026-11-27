@@ -57,7 +57,9 @@
     "amber": [],
     "lou": [],
     "byron": [],
-    "edgar": [],
+    "edgar": [
+        "edcar"
+    ],
     "stu": [],
     "belle": [],
     "squeak": [],
@@ -128,7 +130,9 @@
     "pierce": [],
     "glowy": [],
     "sirius": [],
-    "najia": [],
+    "najia": [
+        "majia"
+    ],
     "damian": [],
     "bolt": []
 }

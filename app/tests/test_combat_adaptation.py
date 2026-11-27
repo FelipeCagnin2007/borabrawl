@@ -385,7 +385,7 @@ class CombatAdaptationTests(unittest.TestCase):
         play.get_distance = Play.get_distance
         play.angle_from_direction = Play.angle_from_direction
         blocked = {45.0}
-        play.is_path_blocked_angle = lambda _player, angle, _walls: round(angle, 1) in blocked
+        play.is_path_blocked_angle = lambda _player, angle, _walls, **_kwargs: round(angle, 1) in blocked
 
         movement = play.showdown_follow_teammate(
             [90, 90, 110, 110],
@@ -485,7 +485,7 @@ class CombatAdaptationTests(unittest.TestCase):
     def test_find_best_angle_degrees_avoids_blocked_diagonal(self):
         play = object.__new__(Play)
         blocked = {45.0}
-        play.is_path_blocked_angle = lambda _player, angle, _walls: round(angle % 360, 1) in blocked
+        play.is_path_blocked_angle = lambda _player, angle, _walls, **_kwargs: round(angle % 360, 1) in blocked
 
         result = play.find_best_angle_degrees((100, 100), 45.0, [])
 
@@ -508,7 +508,7 @@ class CombatAdaptationTests(unittest.TestCase):
         play.angle_from_direction = Play.angle_from_direction
         play.vector_from_angle = Play.vector_from_angle
         blocked = {45.0}
-        play.is_path_blocked_angle = lambda _player, angle, _walls: round(angle % 360, 1) in blocked
+        play.is_path_blocked_angle = lambda _player, angle, _walls, **_kwargs: round(angle % 360, 1) in blocked
         play.find_best_angle = Play.find_best_angle.__get__(play, Play)
         play.window_controller = type("WC", (), {"scale_factor": 1.0})()
 

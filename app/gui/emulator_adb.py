@@ -60,7 +60,7 @@ def ports_for_emulator(emulator: str, preferred_port: int | None = None) -> list
 
 
 def adb_executable() -> str:
-    if LOCAL_ADB_EXE.exists():
+    if os.name == "nt" and LOCAL_ADB_EXE.exists():
         return str(LOCAL_ADB_EXE)
     return shutil.which("adb") or ""
 

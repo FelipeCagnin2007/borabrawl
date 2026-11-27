@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional, Tuple, Union
 import cv2
 import numpy as np
 from adbutils import AdbConnection, AdbDevice, AdbError, Network, adb
+from av import Packet
 from av.codec import CodecContext
 from av.error import InvalidDataError
 
@@ -34,6 +35,7 @@ class Client:
         lock_screen_orientation: int = LOCK_SCREEN_ORIENTATION_UNLOCKED,
         connection_timeout: int = 3000,
         encoder_name: Optional[str] = None,
+        session_id: Optional[int] = None,
     ):
         """
         Create a scrcpy client, this client won't be started until you call the start function
@@ -49,6 +51,7 @@ class Client:
             lock_screen_orientation: lock screen orientation, LOCK_SCREEN_ORIENTATION_*
             connection_timeout: timeout for connection, unit is ms
             encoder_name: encoder name, enum: [OMX.google.h264.encoder, OMX.qcom.video.encoder.avc, c2.qti.avc.encoder, c2.android.avc.encoder], default is None (Auto)
+            session_id: optional 31-bit ID that isolates the Android socket and server file
         """
         # Check Params
         assert max_width >= 0, "max_width must be greater than or equal to 0"
@@ -78,6 +81,12 @@ class Client:
         self.lock_screen_orientation = lock_screen_orientation
         self.connection_timeout = connection_timeout
         self.encoder_name = encoder_name
+        self.session_id = session_id
+        self.socket_name = "scrcpy" if session_id is None else f"scrcpy_{session_id:08x}"
+        self.server_path = (
+            "/data/local/tmp/scrcpy-server.jar" if session_id is None
+            else f"/data/local/tmp/bb{session_id:08x}.jar"
+        )
 
         # Connect to device
         if device is None:
@@ -112,29 +121,41 @@ class Client:
         for _ in range(self.connection_timeout // 100):
             try:
                 self.__video_socket = self.device.create_connection(
-                    Network.LOCAL_ABSTRACT, "scrcpy"
+                    Network.LOCAL_ABSTRACT, self.socket_name
                 )
                 break
             except AdbError:
                 sleep(0.1)
                 pass
         else:
-            raise ConnectionError("Failed to connect scrcpy-server after 3 seconds")
+            raise ConnectionError("Failed to connect to the scrcpy server")
 
-        dummy_byte = self.__video_socket.recv(1)
-        if not len(dummy_byte) or dummy_byte != b"\x00":
+        self.__video_socket.settimeout(max(1, self.connection_timeout / 1000))
+        if self.__read_video_bytes(1) != b"\x00":
             raise ConnectionError("Did not receive Dummy Byte!")
 
         self.control_socket = self.device.create_connection(
-            Network.LOCAL_ABSTRACT, "scrcpy"
+            Network.LOCAL_ABSTRACT, self.socket_name
         )
-        self.device_name = self.__video_socket.recv(64).decode("utf-8").rstrip("\x00")
+        self.control_socket.settimeout(1)
+        self.device_name = self.__read_video_bytes(64).decode("utf-8").rstrip("\x00")
         if not len(self.device_name):
             raise ConnectionError("Did not receive Device Name!")
 
-        res = self.__video_socket.recv(4)
-        self.resolution = struct.unpack(">HH", res)
-        self.__video_socket.setblocking(False)
+        codec, width, height = struct.unpack(">4sII", self.__read_video_bytes(12))
+        if codec != b"h264" or not (width and height):
+            raise ConnectionError("Invalid H.264 video metadata from scrcpy 2.4")
+        self.resolution = (width, height)
+        self.__video_socket.setblocking(self.session_id is not None)
+
+    def __read_video_bytes(self, size: int) -> bytes:
+        result = bytearray()
+        while len(result) < size:
+            chunk = self.__video_socket.recv(size - len(result))
+            if not chunk:
+                raise ConnectionError("scrcpy closed the video socket during startup")
+            result.extend(chunk)
+        return bytes(result)
 
     def __deploy_server(self) -> None:
         """
@@ -144,34 +165,34 @@ class Client:
         server_file_path = os.path.join(
             os.path.abspath(os.path.dirname(__file__)), jar_name
         )
-        self.device.sync.push(server_file_path, f"/data/local/tmp/{jar_name}")
+        self.device.sync.push(server_file_path, self.server_path)
+        # Keep the Android app_process command compact for older Samsung builds.
         commands = [
-            f"CLASSPATH=/data/local/tmp/{jar_name}",
+            f"CLASSPATH={self.server_path}",
             "app_process",
             "/",
             "com.genymobile.scrcpy.Server",
             "2.4",  # Scrcpy server version
-            "log_level=info",
             f"max_size={self.max_width}",
             f"max_fps={self.max_fps}",
             f"video_bit_rate={self.bitrate}",
             "tunnel_forward=true",
-            "send_frame_meta=false",
-            "control=true",
             "audio=false",
-            "show_touches=false",
-            "stay_awake=false",
-            "power_off_on_close=false",
             "clipboard_autosync=false"
         ]
+        if self.session_id is None:
+            commands.extend(("log_level=info", "send_frame_meta=false"))
+        else:
+            commands.append(f"scid={self.session_id:08x}")
+        if self.stay_awake:
+            commands.append("stay_awake=true")
+        if self.encoder_name:
+            commands.append(f"video_encoder={self.encoder_name}")
 
         self.__server_stream: AdbConnection = self.device.shell(
             commands,
             stream=True,
         )
-
-        # Wait for server to start
-        self.__server_stream.read(10)
 
     def start(self, threaded: bool = False, daemon_threaded: bool = False) -> None:
         """
@@ -183,8 +204,12 @@ class Client:
         """
         assert self.alive is False
 
-        self.__deploy_server()
-        self.__init_server_connection()
+        try:
+            self.__deploy_server()
+            self.__init_server_connection()
+        except Exception:
+            self.stop()
+            raise
         self.alive = True
         self.__send_to_listeners(EVENT_INIT)
 
@@ -215,6 +240,10 @@ class Client:
 
         if self.__video_socket is not None:
             try:
+                self.__video_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 self.__video_socket.close()
             except Exception:
                 pass
@@ -224,6 +253,12 @@ class Client:
         Core loop for video parsing
         """
         codec = CodecContext.create("h264", "r")
+        if self.session_id is not None:
+            try:
+                self.__stream_framed_video(codec)
+            except (ConnectionError, OSError):
+                self.__disconnected()
+            return
         while self.alive:
             try:
                 raw_h264 = self.__video_socket.recv(0x100000)
@@ -231,23 +266,47 @@ class Client:
                     raise ConnectionError("Video stream is disconnected")
                 packets = codec.parse(raw_h264)
                 for packet in packets:
-                    frames = codec.decode(packet)
-                    for frame in frames:
-                        frame = frame.to_ndarray(format="rgb24")
-                        if self.flip:
-                            frame = cv2.flip(frame, 1)
-                        self.last_frame = frame
-                        self.resolution = (frame.shape[1], frame.shape[0])
-                        self.__send_to_listeners(EVENT_FRAME, frame)
+                    self.__decode_frames(codec, packet)
             except (BlockingIOError, InvalidDataError):
                 time.sleep(0.01)
                 if not self.block_frame:
                     self.__send_to_listeners(EVENT_FRAME, None)
             except (ConnectionError, OSError):  # Socket closed or reset by emulator/host
-                if self.alive:
-                    self.__send_to_listeners(EVENT_DISCONNECT)
-                    self.stop()
+                self.__disconnected()
                 return
+
+    def __stream_framed_video(self, codec) -> None:
+        # scrcpy prefixes SPS/PPS and video packets with flags and a packet length.
+        # Bound reads and feed full packets to PyAV, including on an idle screen.
+        config = b""
+        while self.alive:
+            flags, size = struct.unpack(">QI", self.__read_video_bytes(12))
+            if not 0 < size <= 16 * 1024 * 1024:
+                raise ConnectionError("Invalid scrcpy video packet length")
+            data = self.__read_video_bytes(size)
+            if flags & (1 << 63):
+                config = data
+                continue
+            packet = Packet(config + data)
+            config = b""
+            try:
+                self.__decode_frames(codec, packet)
+            except InvalidDataError:
+                continue
+
+    def __decode_frames(self, codec, packet) -> None:
+        for frame in codec.decode(packet):
+            frame = frame.to_ndarray(format="rgb24")
+            if self.flip:
+                frame = cv2.flip(frame, 1)
+            self.last_frame = frame
+            self.resolution = (frame.shape[1], frame.shape[0])
+            self.__send_to_listeners(EVENT_FRAME, frame)
+
+    def __disconnected(self) -> None:
+        if self.alive:
+            self.stop()
+            self.__send_to_listeners(EVENT_DISCONNECT)
 
     def add_listener(self, cls: str, listener: Callable[..., Any]) -> None:
         """

@@ -1,14 +1,27 @@
 ﻿import os
 import requests
+from phone_trophies import MAX_OBSERVED_TROPHY_LOSS
 from utils import load_toml_as_dict, api_base_url, hash_playstyle, PYLA_VERSION, resolve_project_path
 import pandas as pd
 from datetime import datetime
+
+
+MAX_MATCH_TROPHY_CHANGE = 100
+
+
+def _single_digit_nearby(observed, expected):
+    if abs(observed - expected) > 9:
+        return False
+    a, b = str(observed), str(expected)
+    return len(a) == len(b) and sum(first != second for first, second in zip(a, b)) == 1
+
 
 class TrophyObserver:
 
     def __init__(self):
         self.history_file = resolve_project_path("cfg/match_history.csv")
         self.current_trophies = None
+        self.last_screen_trophies = None
         self.current_wins = None
         self.session_wins = 0
         self.session_losses = 0
@@ -89,7 +102,7 @@ class TrophyObserver:
             return {0: "1st", 1: "2nd", 2: "3rd", 3: "4th"}.get(place, raw)
         return raw
 
-    def add_trophies(self, game_result, current_brawler, playstyle_info, power_level=None):
+    def add_trophies(self, game_result, current_brawler, playstyle_info, power_level=None, *, reading=None):
         print(f"Found game result!: {game_result} win streak: {self.win_streak}")
         old = self.current_trophies
         display_result = self._display_result(game_result)
@@ -116,8 +129,47 @@ class TrophyObserver:
         else:
             print("Catastrophic failure")
             trophy_delta = 0
+        if reading is not None:
+            delta = reading.delta
+            total = reading.total
+            if delta is not None and (display_result in {"defeat", "4th"} and not -MAX_OBSERVED_TROPHY_LOSS <= delta <= 0
+                                      or display_result in {"victory", "1st"} and delta < 0):
+                delta = None
+            confirmed_prior = self.last_screen_trophies == (current_brawler, old)
+            if confirmed_prior:
+                if total is not None and abs(total - old) > MAX_MATCH_TROPHY_CHANGE:
+                    total = None
+                if delta is None and total is not None:
+                    difference = total - old
+                    valid_sign = not (game_result == "defeat" and not -MAX_OBSERVED_TROPHY_LOSS <= difference <= 0
+                                      or game_result == "victory" and difference < 0)
+                    if valid_sign:
+                        delta = difference
+                    else:
+                        total = None
+                elif delta is not None:
+                    settled = max(0, old + delta)
+                    # The bar can still be animating, or the OCR can confuse one digit.
+                    if (total is None or min(old, settled) <= total <= max(old, settled)
+                            or _single_digit_nearby(total, settled)):
+                        total = settled
+            if delta is not None:
+                trophy_delta = delta
+            if total is None:
+                self.current_trophies = max(0, old + trophy_delta)
+                self.last_screen_trophies = None
+                source = "Variação lida no jogo" if delta is not None else "Variação estimada"
+                print(f"{source}: {trophy_delta:+d}. Saldo estimado: {self.current_trophies}.")
+            else:
+                old = max(0, total - trophy_delta)
+                self.current_trophies = total
+                self.last_screen_trophies = (current_brawler, total)
+                source = "variação lida no jogo" if delta is not None else "variação estimada"
+                print(f"Troféus no jogo: {total} ({source})")
+        else:
+            self.current_trophies += trophy_delta
+            self.last_screen_trophies = None
         self._record_session_result(game_result)
-        self.current_trophies += trophy_delta
         self.last_match_record = {
             "brawler": current_brawler,
             "result": display_result,
@@ -125,6 +177,7 @@ class TrophyObserver:
             "trophy_delta": trophy_delta,
             "trophies": self.current_trophies,
             "win_streak": self.win_streak,
+            "trophies_observed": reading is not None and delta is not None,
         }
 
         print(f"Trophies : {old} -> {self.current_trophies}")

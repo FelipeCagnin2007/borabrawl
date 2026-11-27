@@ -1,3 +1,4 @@
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +31,48 @@ class DummyDropWindowController:
 
 
 class StarDropHandlingTests(unittest.TestCase):
+    def test_chaos_drop_requires_the_badge_and_a_rarity_title(self):
+        image = np.full((456, 960, 3), (172, 80, 154), dtype=np.uint8)
+        image[30:65, 440:570] = (10, 10, 10)
+        image[131:365, 379:631] = (26, 4, 43)
+        image[246:278, 444:485] = (146, 26, 245)
+        image[246:278, 525:569] = (146, 26, 245)
+        with patch.dict(os.environ, BORABRAWL_STATE_DIR="/tmp/validation"), patch(
+            "state_finder._phone_text_cache", {}
+        ), patch("state_finder.extract_text_strings", return_value=["Épico"]):
+            self.assertEqual(get_star_drop_type(image), "chaos")
+            self.assertEqual(get_in_game_state(image), "star_drop")
+            image[246:278, 525:569] = (26, 4, 43)
+            self.assertIsNone(get_star_drop_type(image))
+
+    @patch("stage_manager.get_star_drop_type", side_effect=["chaos", "chaos", None])
+    def test_chaos_drop_taps_the_badge_and_stops_when_it_disappears(self, _drop_type):
+        manager = object.__new__(StageManager)
+        manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
+        with patch.object(manager, "_sleep_interruptible", return_value=False) as settle:
+            manager.handle_star_drop()
+
+        self.assertEqual(manager.window_controller.clicks, [(1008, 602, 0.04)] * 2)
+        self.assertEqual([call.args for call in settle.call_args_list], [(0.45,), (0.45,)])
+
+    def test_rare_drop_has_no_opening_prompt_after_partial_taps(self):
+        image = np.full((540, 960, 3), (60, 185, 35), dtype=np.uint8)
+        image[33:61, 438:570] = (0, 0, 0)
+        image[216:372, 441:590] = (17, 185, 239)
+        image[205:315, 500:605] = (246, 246, 246)
+        image[284:344, 468:523] = (0, 0, 0)
+        with patch.dict(os.environ, BORABRAWL_STATE_DIR="/tmp/validation"), patch(
+            "state_finder._phone_text_cache", {}
+        ), patch("state_finder.extract_text_strings", return_value=["Raro"]):
+            self.assertEqual(get_star_drop_type(image), "standard")
+
+        image[105:438, 845:942] = (150, 90, 20)
+        with patch.dict(os.environ, BORABRAWL_STATE_DIR="/tmp/validation"), patch(
+            "state_finder.extract_text_strings", return_value=["Raro"]
+        ):
+            self.assertIsNone(get_star_drop_type(image))
+
     def test_green_reward_like_screen_does_not_trigger_without_template(self):
         image = np.zeros((1080, 1920, 3), dtype=np.uint8)
         green_bgr = cv2.cvtColor(
@@ -133,6 +176,7 @@ class StarDropHandlingTests(unittest.TestCase):
     def test_daily_wins_tap_and_hold_drop_uses_long_clicks(self, *_):
         manager = object.__new__(StageManager)
         manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
 
         manager.handle_star_drop()
 
@@ -146,6 +190,7 @@ class StarDropHandlingTests(unittest.TestCase):
     def test_starr_nova_drop_uses_five_second_hold_first(self, *_):
         manager = object.__new__(StageManager)
         manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
 
         manager.handle_star_drop()
 
@@ -159,6 +204,7 @@ class StarDropHandlingTests(unittest.TestCase):
     def test_starr_nova_drop_tries_ten_seconds_when_still_detected(self, *_):
         manager = object.__new__(StageManager)
         manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
 
         manager.handle_star_drop()
 
@@ -171,6 +217,7 @@ class StarDropHandlingTests(unittest.TestCase):
     def test_standard_star_drop_uses_five_fast_clicks(self, *_):
         manager = object.__new__(StageManager)
         manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
 
         manager.handle_star_drop()
 

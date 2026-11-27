@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import time
+from collections import Counter
+from contextvars import ContextVar
 from enum import IntEnum
 
 DEFAULT_CONFIG_PATH = "./cfg/general_config.toml"
@@ -46,6 +48,7 @@ _trace_times: dict[str, float] = {}
 _status_active = False
 _last_status_len = 0
 _movement_trace_interval = 2.0
+_combat_counts = ContextVar("combat_counts", default=None)
 
 
 def _truthy(value) -> bool:
@@ -164,7 +167,19 @@ def log_trace(category: str, message: str, *, key: str | None = None, interval: 
     _emit(LEVEL_TRACE, category, message)
 
 
+def start_combat_count():
+    _combat_counts.set(Counter())
+
+
+def finish_combat_count():
+    counts = _combat_counts.get()
+    _combat_counts.set(None)
+    return counts or Counter()
+
+
 def log_once(key: str, interval: float, level: int, category: str, message: str) -> None:
+    if category == "combat" and (counts := _combat_counts.get()) is not None:
+        counts[key] += 1
     now = time.time()
     last = _once_times.get(key)
     if last is not None and (now - last) < interval:

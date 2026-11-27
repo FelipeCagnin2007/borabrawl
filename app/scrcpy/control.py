@@ -19,9 +19,10 @@ def inject(control_type: int):
         @functools.wraps(f)
         def inner(*args, **kwargs):
             package = struct.pack(">B", control_type) + f(*args, **kwargs)
-            if args[0].parent.control_socket is not None:
-                with args[0].parent.control_socket_lock:
-                    args[0].parent.control_socket.send(package)
+            parent = args[0].parent
+            if parent.control_socket is not None:
+                with parent.control_socket_lock:
+                    parent.control_socket.sendall(package)
             return package
 
         return inner

@@ -1,14 +1,24 @@
 ﻿from difflib import SequenceMatcher
+import json
+from pathlib import Path
+import re
+import threading
 import time
+from concurrent.futures import Future, TimeoutError as OCRWaitTimeout
 
 import cv2
 import numpy as np
 
+from phone_skins import BOOTSTRAP, identify_card, skin_cache
 from state_finder import (
+    PHONE_CONNECTION_STATES,
+    get_resource_reward_button,
     get_state,
     get_starr_nova_hub_back_button_center,
+    get_trophy_milestone_button,
     is_in_brawl_pass,
     is_in_brawler_selection,
+    is_in_lobby,
     is_in_star_road,
     is_starr_nova_hub_screen,
 )
@@ -31,6 +41,48 @@ IDLE_RELOAD_REF_X = 960
 IDLE_RELOAD_REF_Y = 620
 IDLE_RESTART_STRIKES = 3
 IDLE_ACTION_COOLDOWN_SECONDS = 2.0
+PHONE_SELECTION_TIMEOUT = 30
+PHONE_CARD_CONFIRM_SECONDS = 6
+
+
+class RosterReadError(RuntimeError):
+    pass
+
+
+def unlocked_count(texts):
+    for text in (" ".join(texts), *texts):
+        match = re.search(r"brawlers?[^0-9]{0,12}(\d{1,3})\s*/\s*(\d{2,4})", text, re.IGNORECASE)
+        if not match:
+            continue
+        count, total = match.groups()
+        if len(total) == 4 and total.endswith("1"):
+            total = total[:-1]  # OCR sometimes reads the closing parenthesis as a one.
+        if 0 < int(count) <= int(total) <= 250:
+            return int(count)
+    return None
+
+
+def has_owned_trophy_chip(frame, entry):
+    """Recognize trophies or the purple prestige badge beside the nameplate."""
+    height, width = frame.shape[:2]
+    box = entry["box"]
+    x = box.get("top_right", box["center"])[0] - width * 0.146
+    y = box["center"][1] + height * 0.022
+    crop = frame[max(0, round(y - height * 0.020)):round(y + height * 0.027),
+                 max(0, round(x - width * 0.018)):round(x + width * 0.027)]
+    if not crop.size:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+    price_row = hsv[round(hsv.shape[0] * 0.30):]
+    gem = cv2.inRange(price_row, (39, 118, 125), (83, 255, 255))
+    if cv2.countNonZero(gem) >= gem.size * 0.055:
+        return False
+    orange = cv2.inRange(hsv, (7, 125, 140), (35, 255, 255))
+    if cv2.countNonZero(orange) >= orange.size * 0.11:
+        return True
+    prestige = cv2.inRange(hsv, (124, 140, 62), (156, 255, 185))
+    level = cv2.inRange(hsv, (0, 0, 175), (179, 95, 255))
+    return cv2.countNonZero(prestige) >= prestige.size * 0.16 and cv2.countNonZero(level) >= level.size * 0.035
 
 
 def looks_like_idle_disconnect_dialog(frame):
@@ -47,22 +99,88 @@ def looks_like_idle_disconnect_dialog(frame):
     return dialog_mean <= 90 and dialog_std <= 75 and dialog_saturation <= 85
 
 
+def looks_like_phone_reload_dialog(frame):
+    height, width = frame.shape[:2]
+    panel = frame[int(height * 0.62):int(height * 0.94), int(width * 0.28):int(width * 0.72)]
+    gray = cv2.inRange(panel, (24, 24, 24), (62, 62, 62))
+    if cv2.countNonZero(gray) < gray.size * 0.65:
+        return False
+    footer = frame[int(height * 0.84):int(height * 0.94), int(width * 0.38):int(width * 0.63)]
+    try:
+        return any("recarreg" in text or "reload" in text for text in extract_text_strings(footer))
+    except (OSError, RuntimeError):
+        return False
+
+
 class LobbyAutomation:
 
-    def __init__(self, window_controller):
+    def __init__(self, window_controller, runtime_control=None):
         self.coords_cfg = load_toml_as_dict("./cfg/lobby_config.toml")
         self.window_controller = window_controller
+        self.runtime_control = runtime_control
         self.known_brawler_names = self._load_known_brawler_names()
+        if getattr(type(window_controller), "brawl_ball_vision", False):
+            from brawl_ball_catalog import load_catalog
+
+            self.known_brawler_names.update(self.normalize_ocr_name(profile.name) for profile in load_catalog().roster())
+        self.phone_grid_vertical_scale = getattr(type(window_controller), "brawler_grid_vertical_scale", None)
+        self._skin_cache = (skin_cache(resolve_project_path("data/brawler_skins.json"))
+                            if self.phone_grid_vertical_scale else None)
+        self.last_verified_skin = None
+        self.last_verified_power = None
+        self.inventory_player = ""
         self.selecting_brawler = False
+        self.selection_progress = None
+        self._selection_deadline = None
+        self._selection_job = None
         self._idle_strikes = 0
         self._last_idle_action_at = 0.0
+
+    def _interrupted(self):
+        runtime = getattr(self, "runtime_control", None)
+        deadline = getattr(self, "_selection_deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
+        return runtime is not None and (runtime.should_stop() or runtime.should_pause()
+                                        or getattr(runtime, "finishing_for_battery", False) is True)
+
+    def _selection_step(self, detail):
+        progress = getattr(self, "selection_progress", None)
+        if progress:
+            progress(detail)
+
+    def _read_selection(self, decode, image):
+        deadline = getattr(self, "_selection_deadline", None)
+        if deadline is None:
+            return decode(image)
+        if self._interrupted() or (self._selection_job is not None and not self._selection_job.done()):
+            return []
+        job = self._selection_job = Future()
+
+        def recognize():
+            if not job.set_running_or_notify_cancel():
+                return
+            try:
+                job.set_result(decode(image))
+            except Exception as error:
+                job.set_exception(error)
+
+        threading.Thread(target=recognize, name="brawler-ocr", daemon=True).start()
+        while not self._interrupted():
+            try:
+                return job.result(timeout=0.20)
+            except OCRWaitTimeout:
+                if job.done():
+                    return []
+        job.cancel()
+        return []
 
     def reset_idle_recovery(self):
         self._idle_strikes = 0
         self._last_idle_action_at = 0.0
 
     def _timing(self, key, default):
-        section = self.coords_cfg.get("lobby_timing") or {}
+        section = getattr(self, "coords_cfg", {}).get("lobby_timing") or {}
         try:
             return float(section.get(key, default))
         except (TypeError, ValueError):
@@ -118,6 +236,8 @@ class LobbyAutomation:
         height, width = screenshot.shape[:2]
         if width <= 0 or height <= 0:
             return False
+        if getattr(self, "phone_grid_vertical_scale", None):
+            return width * 0.035 <= x <= width * 0.17 and height * 0.415 <= y <= height * 0.54
         if x > width * 0.22:
             return False
         y_on_1080 = y * (1080.0 / height)
@@ -134,6 +254,10 @@ class LobbyAutomation:
         time.sleep(self._timing("back_panel_delay", 0.35))
 
     def _brawler_button_points(self):
+        calibrated = getattr(type(self.window_controller), "lobby_brawler_button", None)
+        if calibrated is not None:
+            x, y = calibrated
+            return ((x, y), (x, y - 24), (x, y + 24))
         cfg_x, cfg_y = tuple(self.coords_cfg.get("lobby", {}).get("brawler_btn", (110, 490)))
         if cfg_y < 400:
             cfg_x, cfg_y = cfg_x, 430
@@ -152,8 +276,12 @@ class LobbyAutomation:
 
     def _ensure_lobby_before_brawler_click(self, max_attempts=4):
         for _ in range(max_attempts):
+            if self._interrupted():
+                return False
             state = self._read_state()
             screenshot = self.window_controller.screenshot()
+            if self._dismiss_phone_dialog(screenshot):
+                continue
             if state in (None, "lobby"):
                 return True
             if state == "brawler_selection" or self._confirm_brawler_menu_open(screenshot):
@@ -178,30 +306,37 @@ class LobbyAutomation:
         return False
 
     def open_brawler_selection(self, attempts=None):
+        if self._interrupted():
+            return False
         wr = self.window_controller.width_ratio
         hr = self.window_controller.height_ratio
         brawler_button_points = self._brawler_button_points()
         if attempts is None:
             attempts = len(brawler_button_points)
         menu_retry_delay = self._timing("menu_retry_delay", 0.35)
+        calibrated = getattr(type(self.window_controller), "lobby_brawler_button", None)
 
         self._dismiss_starr_nova_hub_if_present()
 
         state = self._read_state()
         if state == "brawler_selection" or self._confirm_brawler_menu_open():
             return True
-        if state == "shop" and self.is_probably_brawler_selection_screen():
+        if (state == "shop" or calibrated is not None) and self.is_probably_brawler_selection_screen():
             return True
         if state == "shop":
             self._back_out_of_lobby_panel()
             state = self._read_state()
 
-        if state in (None, "lobby") and self._try_open_brawler_via_ocr():
+        if calibrated is None and state in (None, "lobby") and self._try_open_brawler_via_ocr():
             return True
 
         for attempt in range(attempts):
+            if self._interrupted():
+                return False
             if not self._ensure_lobby_before_brawler_click():
                 continue
+            if calibrated is not None and self.is_probably_brawler_selection_screen():
+                return True
 
             x, y = brawler_button_points[min(attempt, len(brawler_button_points) - 1)]
             click_x = int(x * wr)
@@ -211,16 +346,24 @@ class LobbyAutomation:
 
             state = self._read_state()
             screenshot = self.window_controller.screenshot()
+            if calibrated is not None and state != "brawler_selection":
+                for _ in range(3):
+                    if self.is_probably_brawler_selection_screen(screenshot):
+                        return True
+                    if self._interrupted():
+                        return False
+                    time.sleep(0.18)
+                    screenshot = self.window_controller.screenshot()
+                state = self._read_state()
             screenshot_bgr = self._screenshot_bgr(screenshot)
             nova_hub = screenshot_bgr is not None and is_starr_nova_hub_screen(screenshot_bgr)
             brawler_open = self._confirm_brawler_menu_open(screenshot)
-            probably_brawler = self.is_probably_brawler_selection_screen(screenshot)
             if nova_hub:
                 self._dismiss_starr_nova_hub_if_present()
                 continue
             if brawler_open or state == "brawler_selection":
                 return True
-            if state == "shop" and probably_brawler:
+            if (state == "shop" or calibrated is not None) and self.is_probably_brawler_selection_screen(screenshot):
                 return True
             if state == "shop":
                 time.sleep(self._timing("menu_open_delay", 0.35))
@@ -234,11 +377,13 @@ class LobbyAutomation:
                     "backing out and retrying Brawlers."
                 )
                 self._back_out_of_lobby_panel()
+                if calibrated is not None and self._read_state() == "lobby" and self._try_open_brawler_via_ocr():
+                    return True
                 continue
             if state is None:
                 continue
 
-        if self._read_state() in (None, "lobby") and self._try_open_brawler_via_ocr():
+        if not self._interrupted() and self._read_state() in (None, "lobby") and self._try_open_brawler_via_ocr():
             return True
 
         return False
@@ -255,9 +400,6 @@ class LobbyAutomation:
 
             load_brawler_name_aliases()
             try:
-                import json
-                from pathlib import Path
-
                 raw_aliases = json.loads(
                     Path(resolve_project_path("cfg/names.json")).read_text(encoding="utf-8")
                 )
@@ -280,6 +422,14 @@ class LobbyAutomation:
                 screenshot = self.window_controller.screenshot()
             if screenshot is None:
                 return False
+            if getattr(self, "phone_grid_vertical_scale", None):
+                if self._read_grid_count(screenshot) is not None:
+                    return True
+                controls = " ".join(self._read_phone_text_region(screenshot, (0.40, 0.015, 0.875, 0.09)))
+                if not any(word in controls for word in ("procurar", "search", "raridade", "rarity")):
+                    return False
+                heading = " ".join(self._read_phone_text_region(screenshot, (0.015, 0.09, 0.94, 0.162)))
+                return "brawler" in heading
             results = extract_text_and_positions(screenshot)
         except Exception:
             return False
@@ -349,8 +499,12 @@ class LobbyAutomation:
         x_start, x_end = int(700 * wr), int(1220 * wr)
         y_start, y_end = int(470 * hr), int(620 * hr)
         gray_pixels = count_hsv_pixels(frame[y_start:y_end, x_start:x_end], (0, 0, 18), (10, 20, 100))
-        dialog_shape_match = looks_like_idle_disconnect_dialog(frame)
-        dialog_detected = dialog_shape_match or gray_pixels > gray_pixels_threshold
+        phone_button = getattr(type(self.window_controller), "idle_reload_button", None)
+        if phone_button is None:
+            dialog_shape_match = looks_like_idle_disconnect_dialog(frame)
+            dialog_detected = dialog_shape_match or gray_pixels > gray_pixels_threshold
+        else:
+            dialog_shape_match = dialog_detected = looks_like_phone_reload_dialog(frame)
         if debug_enabled:
             print(
                 f"idle check: gray_pixels={gray_pixels} threshold={gray_pixels_threshold} "
@@ -375,14 +529,31 @@ class LobbyAutomation:
 
         print("Idle disconnect detected; pressing Reload.")
         self.window_controller.keys_up(list("wasd"))
-        self.window_controller.click(int(IDLE_RELOAD_REF_X * wr), int(IDLE_RELOAD_REF_Y * hr))
+        x, y = phone_button or (IDLE_RELOAD_REF_X, IDLE_RELOAD_REF_Y)
+        self.window_controller.click(int(x * wr), int(y * hr))
         return "clicked"
 
     @staticmethod
     def _select_button_words():
-        return {"select", "selegt", "selec", "selct", "selert"}
+        return {"select", "selegt", "selec", "selct", "selert", "selecionar"}
+
+    def _read_phone_text_region(self, screenshot, bounds):
+        height, width = screenshot.shape[:2]
+        left, top, right, bottom = bounds
+        crop = screenshot[int(top * height):int(bottom * height), int(left * width):int(right * width)]
+        grayscale = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        fitted = cv2.resize(grayscale, None, fx=1, fy=self.phone_grid_vertical_scale)
+        return self._read_selection(extract_text_strings, fitted)
+
+    def _read_grid_count(self, image):
+        height = image.shape[0]
+        header = image[round(height * 0.095):round(height * 0.168), :]
+        fitted = cv2.resize(cv2.cvtColor(header, cv2.COLOR_RGB2GRAY), None, fx=1.7, fy=1.4)
+        return unlocked_count(self._read_selection(extract_text_strings, fitted))
 
     def _grid_region_bounds(self, full_h, full_w):
+        if getattr(self, "phone_grid_vertical_scale", None):
+            return int(full_w * 0.008), int(full_h * 0.15), int(full_w * 0.995), int(full_h * 0.96)
         # Brawler cards start around x=420 on a 1920-wide reference screen.
         return (
             int(full_w * 0.17),
@@ -391,31 +562,39 @@ class LobbyAutomation:
             int(full_h * 0.92),
         )
 
-    def _map_ocr_box_to_full_screen(self, box, ocr_scale, x0, y0):
+    def _map_ocr_box_to_full_screen(self, box, ocr_scale, x0, y0, vertical_scale=None):
+        vertical_scale = vertical_scale or ocr_scale
         mapped = {}
         for corner in ("top_left", "top_right", "bottom_left", "bottom_right"):
             if corner in box:
                 px, py = box[corner]
-                mapped[corner] = (px / ocr_scale + x0, py / ocr_scale + y0)
+                mapped[corner] = (px / ocr_scale + x0, py / vertical_scale + y0)
         cx, cy = box["center"]
-        mapped["center"] = (cx / ocr_scale + x0, cy / ocr_scale + y0)
+        mapped["center"] = (cx / ocr_scale + x0, cy / vertical_scale + y0)
         return mapped
 
-    def _run_easyocr_on_brawler_grid(self, screenshot_full, ocr_scale):
+    def _run_easyocr_on_brawler_grid(self, screenshot_full, ocr_scale, *, include_left=False):
         full_h, full_w = screenshot_full.shape[:2]
         x0, y0, x1, y1 = self._grid_region_bounds(full_h, full_w)
+        vertical_scale = getattr(self, "phone_grid_vertical_scale", None)
+        if vertical_scale and not include_left:
+            x0 = int(full_w * 0.454)
         crop = screenshot_full[y0:y1, x0:x1]
+        if vertical_scale:
+            crop = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+            ocr_scale = max(1.15, ocr_scale)
+        vertical_scale = ocr_scale * (vertical_scale or 1)
         scaled = cv2.resize(
             crop,
-            (max(1, int(crop.shape[1] * ocr_scale)), max(1, int(crop.shape[0] * ocr_scale))),
+            (max(1, int(crop.shape[1] * ocr_scale)), max(1, int(crop.shape[0] * vertical_scale))),
             interpolation=cv2.INTER_CUBIC if ocr_scale > 1.0 else cv2.INTER_AREA,
         )
         entries = []
-        for item in extract_all_text_boxes(scaled):
+        for item in self._read_selection(extract_all_text_boxes, scaled):
             entries.append({
                 "text": item["text"],
                 "confidence": item["confidence"],
-                "box": self._map_ocr_box_to_full_screen(item["box"], ocr_scale, x0, y0),
+                "box": self._map_ocr_box_to_full_screen(item["box"], ocr_scale, x0, y0, vertical_scale),
             })
         return entries
 
@@ -543,18 +722,57 @@ class LobbyAutomation:
 
     def _press_select_button(self):
         select_x, select_y = self.coords_cfg["lobby"]["select_btn"][0], self.coords_cfg["lobby"]["select_btn"][1]
-        self.window_controller.click(select_x, select_y, already_include_ratio=False)
+        return self.window_controller.click(select_x, select_y, already_include_ratio=False)
+
+    @staticmethod
+    def _phone_grid_label_still_in_place(before, after, text_box):
+        corners = [text_box[key] for key in ("top_left", "top_right", "bottom_left", "bottom_right") if key in text_box]
+        if len(corners) < 2:
+            return False
+        xs, ys = zip(*corners)
+        height, width = before.shape[:2]
+        x0, x1 = max(0, int(min(xs)) - 2), min(width, int(max(xs)) + 3)
+        y0, y1 = max(0, int(min(ys)) - 2), min(height, int(max(ys)) + 3)
+        if x1 - x0 < 8 or y1 - y0 < 7:
+            return False
+        # Animations can change unrelated portraits while the name stays in the same place.
+        old_letters = cv2.cvtColor(before[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY) >= 190
+        new_letters = cv2.cvtColor(after[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY) >= 190
+        union = np.count_nonzero(old_letters | new_letters)
+        return union >= 18 and np.count_nonzero(old_letters & new_letters) >= 0.82 * union
+
+    def _wait_for_phone_detail(self, previous=None):
+        deadline = time.monotonic() + 0.85
+        while time.monotonic() < deadline and not self._interrupted():
+            screenshot = self.window_controller.screenshot()
+            if screenshot is not None and screenshot is not previous and self._select_button_visible(screenshot):
+                return screenshot
+            time.sleep(0.10)
+        return None
 
     def _attempt_easyocr_pick(self, brawler, target_key, screenshot_full, matches, debug_enabled=False):
         full_h, full_w = screenshot_full.shape[:2]
         lift_factors = (2.8, 3.5, 2.2, 4.0)
+        phone_layout = bool(getattr(self, "phone_grid_vertical_scale", None))
+        grid = (slice(round(full_h * 0.17), round(full_h * 0.84), 3),
+                slice(round(full_w * 0.22), round(full_w * 0.91), 3))
         opened_detail = False
 
         for _, detected_name, text_box, raw_text in matches[:3]:
             for lift_factor in lift_factors:
+                if self._interrupted():
+                    return False
                 if opened_detail:
                     self.press_back()
                     time.sleep(self._timing("detail_back_delay", 0.25))
+                    opened_detail = False
+                if phone_layout:
+                    refreshed = self.window_controller.screenshot()
+                    if refreshed is None or refreshed.shape != screenshot_full.shape:
+                        return False
+                    if (cv2.absdiff(refreshed[grid], screenshot_full[grid]).mean() > 8
+                            and not self._phone_grid_label_still_in_place(screenshot_full, refreshed, text_box)):
+                        return False
 
                 click_x, click_y = self._text_box_click_position(
                     text_box,
@@ -562,6 +780,8 @@ class LobbyAutomation:
                     full_w,
                     lift_factor=lift_factor,
                 )
+                if phone_layout:
+                    click_x = max(round(full_w * 0.025), click_x - round(full_w * 0.043))
                 self.window_controller.click(click_x, click_y)
                 print(
                     f"EasyOCR found {raw_text!r} for {brawler}; "
@@ -569,27 +789,54 @@ class LobbyAutomation:
                 )
                 time.sleep(self._timing("pick_tap_delay", 0.35))
 
-                verify_screenshot = self.window_controller.screenshot()
-                verify_state = get_state(verify_screenshot)
-                card_is_open = verify_state in ("brawler_selection", "shop")
-                if not card_is_open:
-                    card_is_open = self._select_button_visible(verify_screenshot)
-                    if card_is_open and debug_enabled:
-                        print(f"Brawler card detected by EasyOCR SELECT text (state was {verify_state}).")
-
+                if phone_layout:
+                    verify_screenshot = self._wait_for_phone_detail()
+                    verify_state = None
+                    card_is_open = verify_screenshot is not None
+                else:
+                    verify_screenshot = self.window_controller.screenshot()
+                    verify_state = get_state(verify_screenshot)
+                    card_is_open = verify_state in ("brawler_selection", "shop")
+                    if not card_is_open:
+                        card_is_open = self._select_button_visible(verify_screenshot)
+                        if card_is_open and debug_enabled:
+                            print(f"Brawler card detected by EasyOCR SELECT text (state was {verify_state}).")
                 if not card_is_open:
                     if debug_enabled:
                         print(f"Brawler card did not open after tap (state={verify_state}).")
                     continue
 
                 opened_detail = True
-                if self._verify_brawler_detail_card(verify_screenshot, target_key):
-                    self._press_select_button()
+                self._selection_step("Confirmando o cartão")
+                confirmed = self._verify_brawler_detail_card(verify_screenshot, target_key)
+                if phone_layout and not confirmed and getattr(self, "_last_detail_texts", None) == []:
+                    # The yellow button can be visible before the name has finished appearing.
+                    fresh = self._wait_for_phone_detail(previous=verify_screenshot)
+                    if fresh is not None:
+                        verify_screenshot = fresh
+                        confirmed = self._verify_brawler_detail_card(fresh, target_key)
+                if confirmed:
+                    if self._interrupted():
+                        return False
+                    power = None
+                    if phone_layout:
+                        from phone_trophies import read_brawler_card_power_level
+
+                        power = self._read_selection(read_brawler_card_power_level, verify_screenshot)
+                        if self._interrupted():
+                            return False
+                    if self._press_select_button() is False and phone_layout:
+                        return False
                     time.sleep(self._timing("pick_verify_delay", 0.35))
+                    if phone_layout:
+                        self._selection_step("Confirmando a volta ao lobby")
+                        if not self._confirm_phone_lobby(target_key):
+                            return False
+                        self.last_verified_power = power if type(power) is int else None
                     print(f"Selected brawler {brawler}")
                     return True
 
-                card_texts = self._detail_card_texts(verify_screenshot)
+                card_texts = getattr(self, "_last_detail_texts", ())
                 print(
                     f"EasyOCR detail texts {card_texts} did not confirm '{brawler}' "
                     f"(matched label {detected_name!r})."
@@ -601,7 +848,12 @@ class LobbyAutomation:
         return False
 
     def _select_button_visible(self, screenshot):
-        full_h = screenshot.shape[0]
+        full_h, full_w = screenshot.shape[:2]
+        if getattr(self, "phone_grid_vertical_scale", None):
+            button = screenshot[int(full_h * 0.86):int(full_h * 0.965), int(full_w * 0.068):int(full_w * 0.263)]
+            hsv = cv2.cvtColor(button, cv2.COLOR_RGB2HSV)
+            yellow = cv2.inRange(hsv, (18, 85, 125), (39, 255, 255))
+            return cv2.countNonZero(yellow) > yellow.size * 0.42
         bottom = screenshot[int(full_h * 0.82):, :]
         try:
             texts = extract_text_strings(bottom)
@@ -611,6 +863,8 @@ class LobbyAutomation:
         return any(self.normalize_ocr_name(text) in select_words for text in texts)
 
     def _detail_card_texts(self, screenshot):
+        if getattr(self, "phone_grid_vertical_scale", None):
+            return self._read_phone_text_region(screenshot, (0.06, 0.12, 0.36, 0.34))
         full_h, full_w = screenshot.shape[:2]
         detail_regions = (
             (0.04, 0.38, 0.0, 0.72),
@@ -630,7 +884,14 @@ class LobbyAutomation:
         return texts
 
     def _verify_brawler_detail_card(self, screenshot, target_key):
-        texts = self._detail_card_texts(screenshot)
+        texts = self._last_detail_texts = self._detail_card_texts(screenshot)
+        if getattr(self, "phone_grid_vertical_scale", None):
+            cache = getattr(self, "_skin_cache", None)
+            verified, skin = identify_card(texts, target_key, self.known_brawler_names,
+                                           cache.aliases if cache else BOOTSTRAP, self._normalize_grid_label)
+            if verified:
+                self.last_verified_skin = skin
+            return verified
         for text in texts:
             normalized = self.resolve_ocr_typos(self.normalize_ocr_name(text))
             if self.names_match(normalized, target_key):
@@ -645,6 +906,30 @@ class LobbyAutomation:
                 return False
 
         return True
+
+    def _confirm_phone_lobby(self, target_key):
+        deadline = time.monotonic() + 5
+        tried_again = False
+        stable_frames = 0
+        last_id = None
+        while time.monotonic() < deadline and not self._interrupted():
+            frame = self.window_controller.capture_frame()
+            if frame.number == last_id:
+                time.sleep(0.10)
+                continue
+            last_id = frame.number
+            if get_state(frame.game) == "lobby":
+                stable_frames += 1
+                if stable_frames >= 2:
+                    return True
+            else:
+                stable_frames = 0
+                if not tried_again and self._select_button_visible(frame.game):
+                    tried_again = True
+                    if self._verify_brawler_detail_card(frame.game, target_key) and not self._interrupted():
+                        self._press_select_button()
+            time.sleep(0.14)
+        return False
 
     def _dismiss_open_detail_card(self):
         screenshot = self.window_controller.screenshot()
@@ -681,7 +966,17 @@ class LobbyAutomation:
             time.sleep(delay)
 
     def _scroll_brawler_grid(self, wr, hr, direction="down"):
-        scroll_x = int(320 * wr)
+        scroll_x = int(getattr(type(self.window_controller), "brawler_grid_scroll_x", 320) * wr)
+        if getattr(self, "phone_grid_vertical_scale", None):
+            height, width = self.window_controller.screenshot().shape[:2]
+            # Leave one complete column in view between inventory pages. Partially
+            # visible tiles can lose the trophy chip or the name at either edge.
+            left = round(width * 0.60)
+            right = round(width * 0.83)
+            start, end = (left, right) if direction == "up" else (right, left)
+            self.window_controller.swipe(start, round(height * 0.69), end, round(height * 0.69), duration=0.45)
+            self._wait_for_grid_settle(stable_frames=2)
+            return
         if direction == "up":
             start_y = int(570 * hr)
             end_y = int(790 * hr)
@@ -714,9 +1009,12 @@ class LobbyAutomation:
             ocr_scale = 0.65
         ocr_scale = max(0.35, min(1.0, ocr_scale))
         target_key = self._brawler_target_key(brawler)
+        phone_layout = bool(getattr(self, "phone_grid_vertical_scale", None))
         grid_ocr_scale = max(ocr_scale, 0.75)
         if len(target_key) <= 5:
             grid_ocr_scale = max(grid_ocr_scale, 0.95)
+        if phone_layout:
+            grid_ocr_scale = max(grid_ocr_scale, 1.35)
         if sort_applied:
             max_scrolls = min(max_scrolls, int(self._timing("sorted_max_scrolls", 90)))
 
@@ -726,13 +1024,19 @@ class LobbyAutomation:
         previous_page_signature = None
         unchanged_pages = 0
         for scroll_index in range(max_scrolls):
+            if self._interrupted():
+                return False
             self._dismiss_open_detail_card()
 
             screenshot_full = self.window_controller.screenshot()
-            entries = self._run_easyocr_on_brawler_grid(screenshot_full, grid_ocr_scale)
-            page_signature = self._grid_page_signature(entries)
-            page_labels = [entry["text"] for entry in entries]
-
+            if self._dismiss_phone_dialog(screenshot_full):
+                continue
+            if phone_layout and is_in_lobby(cv2.cvtColor(screenshot_full, cv2.COLOR_RGB2BGR)):
+                if not self.open_brawler_selection():
+                    return False
+                continue
+            self._selection_step("Identificando os brawlers da lista")
+            entries = self._run_easyocr_on_brawler_grid(screenshot_full, grid_ocr_scale, include_left=phone_layout)
             matches = self._collect_easyocr_grid_matches(
                 screenshot_full,
                 target_key,
@@ -740,16 +1044,33 @@ class LobbyAutomation:
                 debug_enabled=debug_enabled,
                 entries=entries,
             )
+            if not matches and phone_layout:
+                readable_names = {
+                    self._normalize_grid_label(entry["text"])
+                    for entry in entries if entry["confidence"] >= GRID_OCR_MIN_CONFIDENCE
+                } & self.known_brawler_names
+                # Scroll a readable page when the requested name is off screen.
+                if len(readable_names) < 2:
+                    entries = self._run_easyocr_on_brawler_grid(screenshot_full, 1.75, include_left=True)
+                    matches = self._collect_easyocr_grid_matches(
+                        screenshot_full, target_key, 1.75, debug_enabled=debug_enabled, entries=entries,
+                    )
+            page_signature = self._grid_page_signature(entries)
+            page_labels = [entry["text"] for entry in entries]
 
             if matches:
                 scroll_reason = "pick_failed"
-                if self._attempt_easyocr_pick(
-                    brawler,
-                    target_key,
-                    screenshot_full,
-                    matches,
-                    debug_enabled=debug_enabled,
-                ):
+                search_deadline = self._selection_deadline
+                if phone_layout and search_deadline is not None:
+                    # Reserve enough time to verify the card when a slow search just finished.
+                    self._selection_deadline = max(search_deadline, time.monotonic() + PHONE_CARD_CONFIRM_SECONDS)
+                try:
+                    selected = self._attempt_easyocr_pick(
+                        brawler, target_key, screenshot_full, matches, debug_enabled=debug_enabled,
+                    )
+                finally:
+                    self._selection_deadline = search_deadline
+                if selected:
                     return True
 
                 same_screen_attempts += 1
@@ -804,13 +1125,231 @@ class LobbyAutomation:
         return False
 
     def select_brawler(self, brawler):
-        self.window_controller.screenshot()
-        if not self.open_brawler_selection():
-            print(f"WARNING: Could not open brawler selection menu for '{brawler}'. "
-                  "Continuing with the currently selected brawler instead of crashing.")
-            self.press_back()
+        phone = bool(getattr(self, "phone_grid_vertical_scale", None))
+        if phone:
+            self.last_verified_skin = None
+            self.last_verified_power = None
+            self._selection_deadline = time.monotonic() + PHONE_SELECTION_TIMEOUT
+        try:
+            self.window_controller.screenshot()
+            self._selection_step("Abrindo a lista de brawlers")
+            if not self.open_brawler_selection():
+                print(f"WARNING: Could not open brawler selection menu for '{brawler}'.")
+                if not phone:
+                    self.press_back()
+                return False
+            return self._select_brawler_on_open_grid(brawler)
+        finally:
+            if phone:
+                self._selection_deadline = None
+
+    def refresh_phone_skins(self):
+        if self._skin_cache is not None:
+            self._skin_cache.refresh_in_lobby()
+
+    def owned_brawlers_on_page(self, image, entries):
+        found = set()
+        for entry in entries:
+            if entry["confidence"] < 0.35 or not has_owned_trophy_chip(image, entry):
+                continue
+            name = self._normalize_grid_label(entry["text"])
+            if name in self.known_brawler_names:
+                found.add(name)
+            elif len(name) >= 5:
+                matches = {self.resolve_ocr_typos(candidate) for candidate in self.known_brawler_names
+                           if SequenceMatcher(None, name, candidate).ratio() >= 0.90}
+                if len(matches) == 1:
+                    found.update(matches)
+        return found
+
+    def _dismiss_phone_dialog(self, image):
+        if not getattr(self, "phone_grid_vertical_scale", None) or self._interrupted():
             return False
-        return self._select_brawler_on_open_grid(brawler)
+        from phone_dialog import dismiss_phone_dialog
+
+        return dismiss_phone_dialog(self.window_controller, image, self._interrupted)
+
+    def _phone_detail_visible(self, image):
+        labels = [self.normalize_ocr_name(text) for text in
+                  self._read_phone_text_region(image, (0.74, 0.38, 0.98, 0.74))]
+        return (any("poder" in label or "power" in label for label in labels)
+                and any("ataque" in label or "attack" in label or "super" in label for label in labels))
+
+    def _wait_for_inventory_lobby(self, timeout, *, close_grid=False):
+        deadline = time.monotonic() + timeout
+        next_return = 0.0
+        reconnect = getattr(getattr(self, "runtime_control", None), "recover_game_connection", None)
+        reconnecting = False
+        while not self._interrupted() and time.monotonic() < deadline:
+            try:
+                state = self._read_state()
+            except ConnectionError:
+                if not reconnecting:
+                    raise
+                # A relaunch may briefly hide the landscape capture.
+                time.sleep(0.25)
+                continue
+            if state == "lobby":
+                if reconnect is not None:
+                    reconnect(state)
+                return True
+            if state in PHONE_CONNECTION_STATES and reconnect is not None:
+                reconnect(state)
+                reconnecting = True
+                # The loading artwork can outlast the regular lobby timeout.
+                deadline = time.monotonic() + max(timeout, 90)
+            elif state == "phone_dialog":
+                self._dismiss_phone_dialog(self.window_controller.screenshot())
+            elif (close_grid and (not reconnecting or state in {
+                    "brawler_selection", "trophy_milestone", "resource_reward", "shop",
+            }) and time.monotonic() >= next_return):
+                image = self.window_controller.screenshot()
+                if image is None:
+                    time.sleep(0.25)
+                    continue
+                height, width = image.shape[:2]
+                button = None
+                if state == "brawler_selection" or self.is_probably_brawler_selection_screen(image):
+                    button = round(width * 0.088), round(height * 0.042)
+                elif state == "trophy_milestone":
+                    button = get_trophy_milestone_button(self._screenshot_bgr(image))
+                elif state == "resource_reward":
+                    button = get_resource_reward_button(self._screenshot_bgr(image), phone=True)
+                elif state in {"shop", None} and self._phone_detail_visible(image):
+                    button = round(width * 0.965), round(height * 0.046)
+                if button is not None and not self._interrupted():
+                    self.window_controller.click(*button)
+                    next_return = time.monotonic() + 0.70
+            time.sleep(0.25)
+        return False
+
+    def scan_owned_brawlers(self, *, previous=()):
+        """Read the account counter and find just as many distinct unlocked cards."""
+        if not self.phone_grid_vertical_scale:
+            raise RuntimeError("A conferência do elenco precisa do Samsung conectado.")
+        self._selection_step("Aguardando o lobby para conferir o elenco")
+        if not self._wait_for_inventory_lobby(30, close_grid=True):
+            raise RuntimeError("Deixe o Brawl Stars no lobby para conferir os brawlers desbloqueados.")
+        if getattr(type(self.window_controller), "brawl_ball_vision", False):
+            from phone_trophies import read_lobby_player
+
+            player, stored = "", ()
+            for attempt in range(3):
+                observed = read_lobby_player(self.window_controller.screenshot())
+                if observed:
+                    player = observed
+                    stored = self._read_verified_inventory(player)
+                    if stored or (previous and player == self.inventory_player):
+                        break
+                if self._interrupted():
+                    break
+                if attempt < 2:
+                    time.sleep(0.20)
+            if self.inventory_player and player != self.inventory_player:
+                previous = ()
+            self.inventory_player = player
+            if player:
+                self.window_controller.lobby_player = player
+                if not previous:
+                    previous = stored
+        self.refresh_phone_skins()
+        self._selection_deadline = time.monotonic() + 120
+        opened = False
+        try:
+            opened = self.open_brawler_selection()
+            if not opened:
+                raise RosterReadError("A lista de brawlers não abriu para conferência.")
+            self._selection_step("Conferindo o contador da conta")
+            image = self.window_controller.screenshot()
+            counts = []
+            for _ in range(3):
+                image = self.window_controller.screenshot()
+                count = self._read_grid_count(image)
+                if count is not None:
+                    counts.append(count)
+                    if counts.count(count) >= 2:
+                        break
+                time.sleep(0.18)
+            if not counts or counts.count(counts[-1]) < 2:
+                raise RosterReadError("Não foi possível confirmar o contador de brawlers desbloqueados.")
+            expected = counts[-1]
+            if previous and len(previous) == expected:
+                return previous
+            found = set()
+            signatures = {}
+            for _ in range(26):
+                if self._interrupted():
+                    break
+                image = self.window_controller.screenshot()
+                if self._dismiss_phone_dialog(image):
+                    continue
+                if not self.is_probably_brawler_selection_screen(image) and self._phone_detail_visible(image):
+                    self.press_back()
+                    self._wait_for_grid_settle(stable_frames=2)
+                    continue
+                entries = self._run_easyocr_on_brawler_grid(image, 1.75, include_left=True)
+                found.update(self.owned_brawlers_on_page(image, entries))
+                # The same nameplate can resolve differently depending on scale.
+                # Keep the trophy-chip check on every reading.
+                if len(found) < expected and any(has_owned_trophy_chip(image, entry) for entry in entries):
+                    for scale in (1.25, 1.45):
+                        alternate = self._run_easyocr_on_brawler_grid(image, scale, include_left=True)
+                        found.update(self.owned_brawlers_on_page(image, alternate))
+                        if len(found) >= expected or self._interrupted():
+                            break
+                self._selection_step(f"Conferindo brawlers desbloqueados · {len(found)}/{expected}")
+                if len(found) >= expected:
+                    break
+                if self._dismiss_phone_dialog(self.window_controller.screenshot()):
+                    continue
+                signature = self._grid_page_signature(entries)
+                if signature:
+                    signatures[signature] = signatures.get(signature, 0) + 1
+                    if signatures[signature] >= 3:
+                        break
+                self._scroll_brawler_grid(self.window_controller.width_ratio, self.window_controller.height_ratio)
+            if len(found) != expected:
+                raise RosterReadError(f"Identifiquei {len(found)} de {expected} brawlers desbloqueados.")
+            return tuple(sorted(found))
+        finally:
+            self._selection_deadline = None
+            if (opened and not self._interrupted() and not self._wait_for_inventory_lobby(8, close_grid=True)
+                    and not self._interrupted()):
+                raise RuntimeError("A conferência encontrou a grade, mas o retorno ao lobby não foi confirmado.")
+
+    def _read_verified_inventory(self, player):
+        try:
+            saved = json.loads(Path(resolve_project_path("data/validation_roster.json")).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ()
+        if (not isinstance(saved, dict) or saved.get("player") != player
+                or saved.get("game_build") != self.window_controller.game_build):
+            return ()
+        names = saved.get("brawlers", ())
+        if not isinstance(names, list) or any(not isinstance(name, str) or name not in self.known_brawler_names
+                                              for name in names):
+            return ()
+        return tuple(dict.fromkeys(names))
+
+    def recover_brawler_selection(self):
+        if self._interrupted():
+            return False
+        screenshot = self.window_controller.screenshot()
+        state = get_state(screenshot)
+        if state == "lobby":
+            return True
+        if self._select_button_visible(screenshot):
+            self.press_back()
+            time.sleep(self._timing("detail_back_delay", 0.25))
+            return True
+        if getattr(self, "phone_grid_vertical_scale", None) and self.is_probably_brawler_selection_screen(screenshot):
+            return self._wait_for_inventory_lobby(8, close_grid=True)
+        if state == "brawler_selection" or self._confirm_brawler_menu_open(screenshot):
+            self._scroll_brawler_grid(self.window_controller.width_ratio, self.window_controller.height_ratio,
+                                      direction="up")
+            return True
+        # A grid the general detector calls a shop can be re-read from the same position.
+        return state == "shop"
 
     def _select_sorted_trophy_brawler(self, *, sort_y, sort_label, recovery_label):
         wr = self.window_controller.width_ratio
@@ -895,6 +1434,8 @@ class LobbyAutomation:
     def ensure_lobby_after_selection(self, timeout=6.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self._interrupted():
+                return False
             try:
                 state = get_state(self.window_controller.screenshot())
             except Exception as e:

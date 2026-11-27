@@ -31,7 +31,9 @@ debug = load_toml_as_dict("cfg/general_config.toml")["super_debug"] == "yes"
 
 def get_optimal_threads(max_limit=4):
     general_config = load_toml_as_dict("cfg/general_config.toml")
-    configured_threads = general_config.get("used_threads", general_config.get("onnx_cpu_threads", "auto"))
+    configured_threads = os.environ.get("BORABRAWL_ONNX_THREADS") or general_config.get(
+        "used_threads", general_config.get("onnx_cpu_threads", "auto")
+    )
     if str(configured_threads).strip().lower() != "auto":
         try:
             threads_amount = max(1, int(configured_threads))
@@ -219,9 +221,9 @@ def _postprocess_raw(raw_output, conf_thresh=0.6, iou_thresh=0.6):
 
 
 class Detect:
-    def __init__(self, model_path, ignore_classes=None, classes=None, input_size=(640, 640), model_tag="model"):
+    def __init__(self, model_path, ignore_classes=None, classes=None, input_size=(640, 640), model_tag="model", preferred_device=None):
         self.model_tag = str(model_tag or "model")
-        self.preferred_device = load_toml_as_dict("cfg/general_config.toml")["cpu_or_gpu"]
+        self.preferred_device = preferred_device or load_toml_as_dict("cfg/general_config.toml")["cpu_or_gpu"]
         self.requested_provider = ""
         self.model_path = resolve_project_path(model_path)
         self.classes = classes
@@ -388,6 +390,10 @@ class Detect:
         return results
 
     def detect_objects(self, img, conf_tresh=0.6):
+        return next(self.detect_thresholds(img, (conf_tresh,)))
+
+    def detect_thresholds(self, img, thresholds):
+        """Read one frame and decode the same model output at each requested threshold."""
         try:
             from perf_profiler import get_profiler
 
@@ -411,14 +417,17 @@ class Detect:
         if infer_started is not None:
             profiler.record(f"onnx_inference:{self.model_tag}", (time.perf_counter() - infer_started) * 1000.0)
 
-        post_started = time.perf_counter() if profiler and profiler.enabled else None
-        detections = self.postprocess(outputs, (orig_h, orig_w), (resized_w, resized_h), conf_tresh)
-        if post_started is not None:
-            profiler.record(f"onnx_postprocess:{self.model_tag}", (time.perf_counter() - post_started) * 1000.0)
-
         if profiler and profiler.enabled and self.device == "CPUExecutionProvider":
             profiler.mark_counter("onnx_cpu_frames")
 
+        for confidence in thresholds:
+            post_started = time.perf_counter() if profiler and profiler.enabled else None
+            detections = self.postprocess(outputs, (orig_h, orig_w), (resized_w, resized_h), confidence)
+            if post_started is not None:
+                profiler.record(f"onnx_postprocess:{self.model_tag}", (time.perf_counter() - post_started) * 1000.0)
+            yield self._group_objects(detections)
+
+    def _group_objects(self, detections):
         results = {}
         for detection in detections:
             for row in detection:

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BoraBrawl</title>
+  <link rel="stylesheet" href="/static/panel.css?v=circuit">
+  <script type="module" src="/static/panel.js?v=circuit"></script>
+</head>
+<body>
+  <main class="page">
+    <header class="top">
+      <h1>Bora<span>Brawl</span></h1>
+      <div class="system-state">
+        <span class="connection"><span class="light" id="usb-light"></span><span id="usb-label">Conectando ao Samsung</span></span>
+        <span class="battery"><span id="battery">Bateria indisponível</span><progress id="charge-meter" max="100" aria-label="Bateria do Samsung" hidden></progress></span>
+        <span id="display-state" hidden></span>
+        <span class="mute" id="mute" hidden>Silêncio total</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="live" aria-labelledby="screen-title">
+        <header class="section-head">
+          <h2 id="screen-title">Tela do Samsung</h2>
+          <span id="screen-mode">Aguardando vídeo</span>
+        </header>
+        <div class="device">
+          <div id="viewport" class="viewport">
+            <canvas id="screen" aria-label="Imagem ao vivo do Samsung" hidden></canvas>
+            <p class="screen-message" id="screen-message">Aguardando o vídeo pela USB.</p>
+          </div>
+        </div>
+        <div class="transport">
+          <div class="run-state">
+            <span class="light" id="run-light"></span>
+            <strong id="phase">Parado</strong>
+            <span id="ips" hidden></span>
+          </div>
+          <div class="actions">
+            <button id="open-game" class="secondary" hidden>Abrir jogo</button>
+            <button id="stop" class="secondary" disabled>Parar</button>
+            <button id="pause" class="secondary" disabled>Pausar</button>
+            <button id="start" class="primary" disabled>Iniciar</button>
+          </div>
+        </div>
+        <p class="feedback" id="match-intent" hidden></p>
+        <p class="feedback" id="match-progress" hidden></p>
+        <button class="secondary" id="continue-review" hidden>Retomar após revisão</button>
+        <details class="validation-progress" id="validation-progress" hidden>
+          <summary>Sequências por brawler</summary>
+          <ul id="validation-pairs"></ul>
+        </details>
+        <details class="validation-progress" id="circuit-training" hidden>
+          <summary id="circuit-training-summary">Treino offline</summary>
+          <p class="feedback" id="circuit-training-note"></p>
+          <ul id="circuit-training-pairs"></ul>
+        </details>
+        <p class="feedback" id="stream-health" hidden></p>
+        <p class="feedback" id="battery-shutdown" role="status" hidden></p>
+        <p class="feedback" id="feedback" role="status"></p>
+      </section>
+
+      <section class="setup" aria-labelledby="setup-title">
+        <header class="section-head">
+          <h2 id="setup-title">Fila de partidas</h2>
+          <button id="save" class="text-button" disabled>Salvar</button>
+        </header>
+        <div class="fields">
+          <label for="mode">Evento da fila</label>
+          <select id="mode" disabled></select>
+          <p class="mode-hint" id="mode-hint"></p>
+        </div>
+        <div class="queue-area">
+          <h3>Brawlers</h3>
+          <p id="empty">Adicione um brawler para iniciar.</p>
+          <ol id="queue"></ol>
+          <form id="add" class="add-row">
+            <label class="sr-only" for="brawler">Brawler</label>
+            <select id="brawler" disabled required></select>
+            <button class="secondary" id="add-brawler" disabled>Adicionar</button>
+          </form>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

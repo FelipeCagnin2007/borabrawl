@@ -3,11 +3,20 @@ import unittest
 from main import (
     apply_in_match_overlay_guard,
     normalize_detected_state,
+    protect_usb_match_from_reward,
     should_accept_lobby_after_match,
 )
 
 
 class StateTransitionGuardTests(unittest.TestCase):
+    def test_pending_usb_match_keeps_rewards_out_until_result_is_settled(self):
+        for state in ("reward_unlock", "resource_reward", "daily_star_drop", "trophy_milestone"):
+            with self.subTest(state=state):
+                self.assertEqual(protect_usb_match_from_reward(state, match_pending=True), "match")
+                self.assertEqual(protect_usb_match_from_reward(state, match_pending=False), state)
+        self.assertEqual(protect_usb_match_from_reward("end_trio_showdown_0", match_pending=True),
+                         "end_trio_showdown_0")
+
     def test_out_of_match_rewards_are_ignored_until_result_or_lobby_was_seen(self):
         for state in ("prestige_reward", "trophy_reward", "reward_unlock"):
             with self.subTest(state=state):

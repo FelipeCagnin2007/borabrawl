@@ -1,9 +1,11 @@
 import unittest
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 
 from play import Play
+from detect import Detect
 
 
 class TestWallDetectionPostprocess(unittest.TestCase):
@@ -25,6 +27,13 @@ class TestWallDetectionPostprocess(unittest.TestCase):
         play.Detect_close_tile_detector = None
         play.TILE_SIZE = 60
         return play
+
+    def test_swept_path_can_leave_wall_margin_without_crossing_the_wall(self):
+        walls = [(100, 100, 140, 140)]
+        start = (94, 120)
+        self.assertTrue(Play.walls_block_swept_circle(start, (190, 120), 13, walls))
+        self.assertFalse(Play.walls_block_swept_circle(start, (75, 120), 13, walls))
+        self.assertFalse(Play.walls_block_swept_circle(start, (94, 162), 13, walls))
 
     def test_merges_jittered_wall_boxes(self):
         play = self.make_play()
@@ -147,6 +156,15 @@ class TestWallDetectionPostprocess(unittest.TestCase):
         self.assertEqual(Play.normalize_map_object_class("RespawningForest"), "bush")
         self.assertEqual(Play.normalize_map_object_class("GravityPush"), "gravity_push")
 
+    def test_rope_fence_blocks_movement_but_leaves_the_shot_open(self):
+        play = self.make_play()
+        rope = [60, 10, 100, 50]
+        movement, objects = play.process_tile_data({"RopeFence": [rope]})
+        sight = play.map_object_boxes_for_classes(objects, play.line_of_sight_map_object_classes())
+
+        self.assertEqual(movement, [rope])
+        self.assertEqual(sight, [])
+
     def test_get_tile_data_retries_when_primary_threshold_is_empty(self):
         play = self.make_play()
         play.wall_detection_confidence = 0.9
@@ -155,11 +173,10 @@ class TestWallDetectionPostprocess(unittest.TestCase):
         calls = []
 
         class Detector:
-            def detect_objects(self, _frame, conf_tresh=0.6):
-                calls.append(conf_tresh)
-                if conf_tresh == 0.9:
-                    return {}
-                return {"wall": [[1, 2, 3, 4]]}
+            def detect_thresholds(self, _frame, thresholds):
+                for confidence in thresholds:
+                    calls.append(confidence)
+                    yield {} if confidence == 0.9 else {"wall": [[1, 2, 3, 4]]}
 
         play.Detect_tile_detector = Detector()
 
@@ -175,16 +192,34 @@ class TestWallDetectionPostprocess(unittest.TestCase):
         play.wall_detection_retry_min_objects = 3
 
         class Detector:
-            def detect_objects(self, _frame, conf_tresh=0.6):
-                if conf_tresh == 0.9:
-                    return {"wall": [[1, 2, 3, 4]]}
-                return {"wall": [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]}
+            def detect_thresholds(self, _frame, thresholds):
+                for confidence in thresholds:
+                    walls = [[1, 2, 3, 4]]
+                    if confidence < 0.9:
+                        walls.extend([[5, 6, 7, 8], [9, 10, 11, 12]])
+                    yield {"wall": walls}
 
         play.Detect_tile_detector = Detector()
 
         data = play.get_tile_data(np.zeros((10, 10, 3), dtype=np.uint8))
 
         self.assertEqual(len(data["wall"]), 3)
+
+    def test_threshold_retry_uses_one_model_run_and_preserves_classes(self):
+        detector = Detect.__new__(Detect)
+        detector.input_name, detector.output_names = "image", ["objects"]
+        detector.model_tag, detector.device = "tile", "CPUExecutionProvider"
+        detector.classes, detector.ignore_classes = ["wall", "bush"], set()
+        detector.preprocess_image = Mock(return_value=(None, 20, 20))
+        objects = np.array([[1, 2, 4, 5, 0.92, 0], [5, 6, 9, 10, 0.50, 1]], dtype=np.float32)
+        detector.model = Mock(run=Mock(return_value=[objects]))
+        frame = np.zeros((20, 20, 3), dtype=np.uint8)
+
+        primary, retry = detector.detect_thresholds(frame, (0.9, 0.35))
+
+        detector.model.run.assert_called_once()
+        self.assertEqual(primary, {"wall": [[1, 2, 4, 5]]})
+        self.assertEqual(retry, {"wall": [[1, 2, 4, 5]], "bush": [[5, 6, 9, 10]]})
 
     def test_water_does_not_block_movement_or_line_of_sight_until_map_alignment_is_safe(self):
         play = self.make_play()

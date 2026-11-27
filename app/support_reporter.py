@@ -504,6 +504,8 @@ def report_support_event(
     screenshot: Any = None,
     extra: dict[str, Any] | None = None,
 ) -> None:
+    if os.environ.get("BORABRAWL_STATE_DIR"):
+        return
     if not str(message or "").strip() and exc is None:
         return
     with _send_lock:

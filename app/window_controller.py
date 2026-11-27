@@ -20,6 +20,7 @@ from utils import load_toml_as_dict, resolve_project_path
 from gui.emulator_adb import (
     EMULATOR_PORTS,
     ADB_SERVER_PORT,
+    adb_executable as _adb_executable,
     cleanup_conflicting_devices,
     is_port_open as _is_port_open,
     is_local_adb_serial as _is_local_adb_serial,
@@ -83,7 +84,6 @@ COMMON_MUMU_MANAGERS = [
     r"C:\Program Files (x86)\Netease\MuMuPlayer\nx_main\MuMuManager.exe",
 ]
 
-LOCAL_ADB_EXE = resolve_project_path("bin/adb.exe")
 _ADB_ONLINE_CACHE = {}
 _ADB_ONLINE_CACHE_TTL = 1.0
 
@@ -155,12 +155,6 @@ def _window_title_matches_emulator(title, selected_emulator):
 def _valid_window_rect(rect):
     left, top, right, bottom = rect
     return right - left >= 320 and bottom - top >= 240
-
-
-def _adb_executable():
-    if os.path.exists(LOCAL_ADB_EXE):
-        return LOCAL_ADB_EXE
-    return "adb"
 
 
 def _run_adb(serial, args, timeout=5):
@@ -1695,9 +1689,9 @@ class WindowController:
 
     def press(self, key, delay=0.02, touch_up=True, touch_down=True):
         if key not in press_coords_dict:
-            return
+            return False
         x, y = press_coords_dict[key]
-        self.click(x * self.width_ratio, y * self.height_ratio, delay, touch_up=touch_up, touch_down=touch_down)
+        return self.click(x * self.width_ratio, y * self.height_ratio, delay, touch_up=touch_up, touch_down=touch_down)
 
     def reconnect_scrcpy(self, max_retries=3):
         for attempt in range(1, max_retries + 1):

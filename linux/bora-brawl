@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/borabrawl"
+key_file="$config_dir/youtube-stream-key"
+live=false
+panel_service=borabrawl.service
+
+if [[ $# -eq 2 && $1 == live && $2 == configurar ]]; then
+    if [[ ! -t 0 ]]; then
+        echo 'Abra uma sessão SSH de terminal para colar a chave com a entrada oculta.' >&2
+        exit 2
+    fi
+    umask 077
+    mkdir -p -- "$config_dir"
+    IFS= read -r -s -p 'Cole a chave de transmissão do YouTube Studio e pressione Enter: ' stream_key
+    printf '\n'
+    if [[ ! "$stream_key" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
+        echo 'Chave inválida. Copie a chave de transmissão no YouTube Studio.' >&2
+        exit 2
+    fi
+    pending=$(mktemp "$config_dir/.youtube-stream-key.XXXXXX")
+    trap 'rm -f -- "$pending"' EXIT
+    printf '%s' "$stream_key" > "$pending"
+    unset stream_key
+    mv -f -- "$pending" "$key_file"
+    echo 'Chave de transmissão salva.'
+    exit 0
+elif [[ $# -eq 1 && $1 == live ]]; then
+    live=true
+    if [[ ! -s "$key_file" ]]; then
+        echo 'Configure a chave de transmissão com bora-brawl live configurar.' >&2
+        exit 1
+    fi
+elif [[ $# -eq 1 && $1 == circuito ]]; then
+    panel_service=borabrawl-circuit.service
+elif [[ $# -ne 0 ]]; then
+    echo 'Uso: bora-brawl [circuito | live [configurar]]' >&2
+    exit 2
+fi
+
+if [[ $panel_service == borabrawl-circuit.service ]]; then
+    if systemctl --user is-active --quiet borabrawl.service borabrawl-live.service; then
+        echo 'O painel normal ou a live está em uso. O circuito usa a mesma porta e o mesmo Samsung.' >&2
+        exit 1
+    fi
+elif systemctl --user is-active --quiet borabrawl-circuit.service; then
+    echo 'O circuito está em uso. Use chega-brawl para encerrar a sessão atual.' >&2
+    exit 1
+fi
+
+panel_running=true
+if ! systemctl --user is-active --quiet "$panel_service"; then
+    panel_running=false
+    if ! systemctl --user is-active --quiet borabrawl-live.service; then
+        systemctl --user daemon-reload
+    fi
+    if ! systemd-run --user --scope --quiet /usr/bin/adb start-server; then
+        echo 'O ADB não iniciou. Confira o estado da USB pelo painel.' >&2
+    fi
+fi
+
+if $live; then
+    serial=$(sed -n 's/^BORABRAWL_ADB_SERIAL=//p' "$config_dir/device.env")
+    if [[ -z "$serial" ]] || [[ $(/usr/bin/adb -s "$serial" get-state 2>/dev/null) != device ]]; then
+        echo 'Conecte e autorize o Samsung por USB antes de iniciar a transmissão.' >&2
+        exit 1
+    fi
+    if ! systemctl --user start borabrawl-live.service; then
+        echo 'A transmissão não iniciou. Veja journalctl --user -u borabrawl-live.service -n 30.' >&2
+        exit 1
+    fi
+    echo 'Encoder conectado ao YouTube. O jogo será aberto no Samsung.'
+fi
+
+if ! systemctl --user start "$panel_service"; then
+    if $live; then
+        systemctl --user stop borabrawl-live.service || true
+    fi
+    echo "O painel não iniciou. Veja journalctl --user -u $panel_service -n 40." >&2
+    exit 1
+fi
+if $live && $panel_running; then
+    if ! curl -fsS --max-time 12 -X POST -H 'Origin: http://127.0.0.1:8765' \
+        http://127.0.0.1:8765/api/game/open >/dev/null; then
+        systemctl --user stop borabrawl-live.service || true
+        echo 'O Samsung não abriu o Brawl Stars. Confira a conexão e desbloqueie o aparelho.' >&2
+        exit 1
+    fi
+fi
+echo 'Painel BoraBrawl disponível em http://127.0.0.1:8765. No Mac, abra o túnel com ssh -NT borabrawl-web.'

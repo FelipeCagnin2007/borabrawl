@@ -1,0 +1,826 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+import logging
+import os
+from pathlib import Path
+import threading
+import time
+from uuid import uuid4
+
+from adbutils import AdbError
+
+from core.integration import format_state_label, normalize_queue, read_queue_data, save_queue_data
+from brawl_ball_catalog import load_catalog
+from gameplay_review import QUALITY_CAMPAIGN, queue_progress, read_records
+from gui.hub_state import apply_bot_mode
+from runtime_metrics import delete_metrics, metrics_path_for_pid, read_metrics
+from utils import (
+    get_brawler_list, load_toml_as_dict, normalize_brawler_name,
+    resolve_project_path, save_dict_as_toml, write_state_json,
+)
+
+from .battery import BATTERY_INTERVAL, LOW_BATTERY_PERCENT, RESUME_BATTERY_PERCENT, BatteryShutdown, LiveService
+
+
+LOG = logging.getLogger(__name__)
+MODES = {"showdown-trio": "Combate Triplo", "brawl-ball": "Fute-Brawl"}
+GOAL_KINDS = {"trophies-earned": "Saldo de troféus", "wins": "Vitórias confirmadas"}
+CONFIG = "cfg/bot_config.toml"
+
+
+def current_stream_health():
+    live_state = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "borabrawl"
+    paths = (live_state / "logs/live_health.json", Path(resolve_project_path("logs/live_health.json")))
+    for path in dict.fromkeys(paths):
+        try:
+            health = json.loads(path.read_text(encoding="utf-8"))
+            if 0 <= time.time() - health["updated_at"] <= 16:
+                return health
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return {}
+
+
+class Conflict(RuntimeError):
+    pass
+
+
+class GameRun:
+    """The existing match loop uses this control in place of the Tk window."""
+
+    def __init__(self, controller, queue, available, preferred_mode="brawl-ball", *, validation=False,
+                 resume_charge=False, circuit_venue=None, circuit_training=None, battery_allows_launch=None):
+        self.controller = controller
+        self.queue = queue
+        self.available = available
+        self._lock = threading.Lock()
+        self._phase = "starting"
+        self._stop = threading.Event()
+        self._stop_at_lobby = threading.Event()
+        self._finish_for_battery = threading.Event()
+        self.review_continue = threading.Event()
+        self.battery_lobby = False
+        self.battery_result_confirmed = True
+        self.error = ""
+        self.game_state = None
+        self.preferred_mode = preferred_mode
+        self.validation = validation
+        self.resume_charge = resume_charge
+        self.circuit_venue = circuit_venue
+        self.circuit_training = circuit_training
+        self.circuit_state = circuit_training.path if circuit_training else None
+        self.battery_allows_launch = battery_allows_launch
+        self.manual_epoch = 0
+        self._verified_roster = ()
+        self._roster_epoch = None
+        self.gameplay = {}
+        self._connection_since = None
+        self._connection_retry_at = 0.0
+        self._connection_backoff = 15.0
+        self._relaunch_capture_until = 0.0
+        self.thread = threading.Thread(target=self._play, name="borabrawl-engine", daemon=True)
+
+    @property
+    def phase(self):
+        with self._lock:
+            return self._phase
+
+    def start(self):
+        self.controller.set_input_mode("blocked")
+        self.thread.start()
+
+    def should_stop(self):
+        return self._stop.is_set()
+
+    @property
+    def stopping_at_lobby(self):
+        return self._stop_at_lobby.is_set()
+
+    def request_stop_at_lobby(self):
+        with self._lock:
+            if not self.validation or self._phase != "running":
+                raise Conflict("A parada no lobby precisa de uma validação em andamento.")
+            self._stop_at_lobby.set()
+
+    @property
+    def finishing_for_battery(self):
+        return self._finish_for_battery.is_set()
+
+    def arm_battery_finish(self):
+        with self._lock:
+            self._finish_for_battery.set()
+
+    def cancel_battery_finish(self):
+        with self._lock:
+            self._finish_for_battery.clear()
+            self.battery_lobby = False
+            self.battery_result_confirmed = True
+
+    def launch_if_allowed(self, launch):
+        with self._lock:
+            if self._phase != "running" or self._stop.is_set() or self.stopping_at_lobby or self.finishing_for_battery:
+                return False
+            if self.battery_allows_launch is not None and not self.battery_allows_launch():
+                return False
+            return launch()
+
+    def should_pause(self):
+        return self.phase in {"pausing", "paused"}
+
+    def mark_running(self):
+        with self._lock:
+            if self._phase == "starting" and self.available.is_set():
+                self.controller.set_input_mode("bot")
+                self._phase = "running"
+
+    def mark_paused(self):
+        with self._lock:
+            if self._phase == "pausing" and self.available.is_set():
+                self.controller.set_input_mode("manual")
+                self.manual_epoch += 1
+                self._phase = "paused"
+
+    def pause(self):
+        with self._lock:
+            if self._phase != "running":
+                raise Conflict("A automação precisa estar em execução para pausar.")
+            self.controller.set_input_mode("blocked")
+            self._phase = "pausing"
+
+    def resume(self):
+        with self._lock:
+            if self._phase != "paused" or not self.available.is_set():
+                raise Conflict("Aguarde a confirmação da pausa e a conexão com o Samsung.")
+            self.controller.set_input_mode("bot")
+            self._phase = "running"
+
+    def request_stop(self):
+        with self._lock:
+            if self._phase != "stopped":
+                self._stop.set()
+                self.controller.set_input_mode("blocked")
+                self._phase = "stopping"
+
+    def confirm_game_connection(self):
+        if self._connection_since is None:
+            return
+        self._connection_since = None
+        self._connection_retry_at = 0.0
+        self._connection_backoff = 15.0
+        self._relaunch_capture_until = 0.0
+        self.gameplay = {**self.gameplay, "notice": ""}
+
+    @property
+    def waiting_for_relaunch_video(self):
+        return time.monotonic() < self._relaunch_capture_until
+
+    def recover_game_connection(self, state, *, pending_until=0.0):
+        from state_finder import PHONE_CONNECTION_STATES
+
+        if state not in PHONE_CONNECTION_STATES:
+            if state == "lobby" or state.startswith("end_"):
+                self.confirm_game_connection()
+            return False
+
+        login_error = state == "phone_login_error"
+        self.game_state = state
+        self.gameplay = {**self.gameplay, "notice": (
+            "O Brawl Stars informou falha no login. A rodada aguarda reconexão." if login_error
+            else "Aguardando o Brawl Stars reconectar.")}
+        now = time.monotonic()
+        if self._connection_since is None:
+            self._connection_since = now
+        deadline = self._connection_since + (10 if login_error else 90)
+        if (now < max(self._connection_retry_at, deadline, 0 if login_error else pending_until)
+                or self.should_stop() or self.should_pause() or self.finishing_for_battery):
+            return True
+
+        self._connection_retry_at = now + self._connection_backoff
+        self._connection_backoff = min(240.0, self._connection_backoff * 2)
+        try:
+            if login_error:
+                import cv2
+                from state_finder import get_phone_login_retry_button
+
+                frame = self.controller.screenshot()
+                button = get_phone_login_retry_button(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)) if frame is not None else None
+                if button is not None and self.controller.click(*button):
+                    LOG.info("Botão de reconexão do Brawl Stars acionado.")
+            else:
+                self._relaunch_capture_until = now + 30.0
+                if self.controller.restart_brawl_stars():
+                    LOG.info("Brawl Stars reaberto após a tela de reconexão ficar parada.")
+        except (AdbError, OSError, RuntimeError) as exc:
+            LOG.warning("Não foi possível tentar reconectar o Brawl Stars: %s", exc)
+        return True
+
+    def scan_validation_roster(self, lobby=None):
+        from lobby_automation import LobbyAutomation, RosterReadError
+
+        lobby = lobby or LobbyAutomation(self.controller, self)
+        previous_reporter = lobby.selection_progress
+        lobby.selection_progress = lambda notice: setattr(self, "gameplay", {**self.gameplay, "notice": notice})
+        lobby.selecting_brawler = True
+        previous = self._verified_roster if self._roster_epoch == self.manual_epoch else ()
+        try:
+            try:
+                roster = lobby.scan_owned_brawlers(previous=previous)
+            except RosterReadError as error:
+                if self.should_stop() or self.should_pause() or self.finishing_for_battery:
+                    raise
+                LOG.warning("Repetindo a conferência do elenco: %s", error)
+                roster = lobby.scan_owned_brawlers(previous=previous)
+        finally:
+            lobby.selecting_brawler = False
+            lobby.selection_progress = previous_reporter
+        verified_roster = roster
+        saved = {normalize_brawler_name(row["brawler"]): row for row in self.queue}
+        if self.circuit_venue:
+            from circuit_rules import CIRCUIT, SELECTED
+
+            roster = tuple(name for name in SELECTED if name in roster)
+            criteria = CIRCUIT
+        else:
+            criteria = QUALITY_CAMPAIGN
+        queue = normalize_queue([{**saved.get(name, {}), "brawler": name, "push_until": 100_000,
+                                  "type": "trophies", "automatically_pick": True} for name in roster])
+        save_queue_data(queue)
+        player = getattr(lobby, "inventory_player", "")
+        write_state_json(resolve_project_path("data/validation_roster.json"),
+                         {"brawlers": list(roster), "game_build": self.controller.game_build, "criteria": criteria,
+                          "player": player if isinstance(player, str) else ""})
+        self.queue = queue
+        self._verified_roster, self._roster_epoch = verified_roster, self.manual_epoch
+        self.gameplay = {**self.gameplay, "notice": f"{len(queue)} brawlers desbloqueados confirmados."}
+        return queue
+
+    def _play(self):
+        try:
+            from main import pyla_main
+
+            with self._lock:
+                if self.should_stop():
+                    return
+                self.controller.ensure_silent()
+                if not self.controller.is_brawl_stars_running() and not self.controller.open_game():
+                    raise RuntimeError("Desbloqueie o Samsung para abrir o Brawl Stars.")
+            self.controller.game_build = self.controller.read_game_build()
+            for _ in range(60):
+                if self.should_stop():
+                    return
+                frame, _ = self.controller.get_latest_frame()
+                if frame is not None:
+                    break
+                self._stop.wait(0.15)
+            else:
+                raise RuntimeError("Aguarde o jogo aparecer em paisagem no Samsung.")
+            if self.validation:
+                self.mark_running()
+                self.scan_validation_roster()
+            pyla_main(self.queue, managed=self)
+        except Exception as exc:
+            LOG.exception("Falha na automação")
+            self.error = str(exc) or "A automação parou. Consulte o journal do serviço."
+        finally:
+            with self._lock:
+                self.controller.set_input_mode("manual" if self.available.is_set() else "blocked")
+                self._phase = "stopped"
+
+
+class Session:
+    def __init__(self, controller, *, live_service=None, validation=False, circuit=False, circuit_venue=None):
+        self.controller = controller
+        self.available = threading.Event()
+        self.closing = threading.Event()
+        self._lock = threading.RLock()
+        self._phone_lifecycle = threading.Lock()
+        self._phone = "connecting"
+        self._detail = "Procurando o Samsung pela USB."
+        self._game_opened = False
+        self._silenced = False
+        self._standby = bool(circuit and not circuit_venue)
+        self._battery = None
+        self._battery_read_at = None
+        self._next_battery_at = 0.0
+        self._shutdown = None
+        self._shutdown_state = ""
+        self._live_service = live_service if live_service is not None else LiveService()
+        self.circuit, self.circuit_venue = circuit, circuit_venue
+        self.validation = validation or circuit
+        self._circuit_start = bool(circuit and circuit_venue)
+        self.circuit_training = None
+        self._charge_path = Path(resolve_project_path("data/validation_charge.json"))
+        self._charge_wait = self.validation and self._charge_path.is_file()
+        self._charge_resume = False
+        self._charge_ready = False
+        self._charge_exit_frame = None
+        if self._charge_wait:
+            try:
+                self._charge_resume = json.loads(self._charge_path.read_text(encoding="utf-8")).get("resume") is True
+            except (OSError, ValueError, AttributeError):
+                LOG.warning("Não foi possível ler a retomada da reserva de bateria.")
+            self._standby = True
+        self._saved_validation = None
+        if circuit:
+            from circuit_campaign import saved_circuit_progress
+            from .circuit_training import CircuitTraining
+
+            history = resolve_project_path("logs/gameplay_matches.jsonl")
+            self.circuit_training = CircuitTraining(resolve_project_path("data/circuit"), history)
+            self._saved_validation = saved_circuit_progress(history, circuit_venue)
+            if not circuit_venue:
+                self._detail = "Treino offline ativo. A validação em partidas aguarda um ambiente autorizado."
+        elif validation:
+            from validation_campaign import saved_progress
+
+            self._saved_validation = saved_progress(resolve_project_path("logs/gameplay_matches.jsonl"))
+        self.run = None
+        self.metrics = metrics_path_for_pid(os.getpid())
+        legacy = get_brawler_list()
+        combat = load_catalog()
+        configured = {profile.id for name in legacy if (profile := combat.get(name))}
+        self.catalog = sorted([*legacy, *(profile.name for profile in combat.roster() if profile.id not in configured)],
+                              key=str.casefold)
+        self._brawlers = {normalize_brawler_name(name): name for name in self.catalog}
+
+    def _unavailable(self, state, detail):
+        self.available.clear()
+        with self._lock:
+            self._phone, self._detail = state, detail
+            if state in {"offline", "unauthorized", "missing"}:
+                self._battery = None
+            if self.run and not (state == "connecting" and self.run.waiting_for_relaunch_video):
+                self.run.request_stop()
+            self.controller.set_input_mode("blocked")
+
+    def refresh_phone(self):
+        with self._phone_lifecycle:
+            self._refresh_phone()
+
+    def _refresh_phone(self):
+        if self.closing.is_set():
+            return
+        usb = self.controller.usb_state()
+        if usb != "device":
+            messages = {
+                "unauthorized": "Autorize a depuração USB na tela do Samsung.",
+                "offline": "Conecte o Samsung por USB ao Dell.",
+            }
+            self._unavailable(usb, messages.get(usb, "Aguardando o ADB reconhecer o Samsung."))
+            self._game_opened = False
+            self._silenced = False
+            if self.controller.capturing or self.controller.latest():
+                self.controller.close()
+            return
+        with self._lock:
+            if self._standby:
+                self._phone = "standby"
+                if self.circuit and not self.circuit_venue and not self._silenced:
+                    try:
+                        self.controller.ensure_silent()
+                        self._silenced = True
+                    except (AdbError, OSError, RuntimeError):
+                        LOG.warning("Não foi possível verificar o silêncio do Samsung em espera.")
+                return
+        try:
+            try:
+                self.controller.ensure_silent()
+            except Exception:
+                self._silenced = False
+                raise
+            self._silenced = True
+            if not self._game_opened:
+                self.controller.remember_display()
+                self.controller.wake()
+                self._game_opened = self.controller.open_game()
+            if not self._game_opened or self.controller.is_locked():
+                self._unavailable("locked", "Desbloqueie o Samsung para continuar.")
+                if self.controller.capturing:
+                    self.controller.close()
+                return
+            if not self.controller.capture_ready():
+                self._unavailable("connecting", "Conectando o vídeo do Samsung.")
+                self.controller.start_capture()
+            if not self.controller.ensure_display_dark():
+                self._unavailable("connecting", "Aguardando vídeo ativo com a tela física apagada ou no brilho mínimo.")
+                return
+            with self._lock:
+                if self.closing.is_set():
+                    return
+                returning_from_relaunch = self._phone == "connecting" and self.run and self.run.phase == "running"
+                self.available.set()
+                self._phone, self._detail = "ready", "Samsung conectado. Silêncio total ativo."
+                if self._shutdown_state != "stopping":
+                    if returning_from_relaunch:
+                        self.controller.set_input_mode("bot")
+                    elif not self.run or self.run.phase == "stopped":
+                        self.controller.set_input_mode("manual")
+                if (self._charge_wait and self._charge_ready and self._charge_resume and self._shutdown is None
+                        and (not self.run or self.run.phase == "stopped")):
+                    self._start_run(resume_charge=True)
+                    self._clear_charge_wait()
+                    self._circuit_start = False
+                elif self._circuit_start and not self._charge_wait and self._circuit_can_queue():
+                    self._start_run()
+                    self._circuit_start = False
+        except Exception as exc:
+            message = str(exc) or "Falha ao preparar o Samsung."
+            if message != self._detail:
+                LOG.warning("Samsung: %s", message)
+            self._unavailable("error", message)
+
+    def refresh_battery(self):
+        if self.closing.is_set():
+            return
+        now = time.monotonic()
+        if now >= self._next_battery_at:
+            self._next_battery_at = now + BATTERY_INTERVAL
+            sample = self.controller.read_battery()
+            with self._lock:
+                self._battery = sample
+                self._battery_read_at = now if sample else None
+                if self.validation and sample is not None and self.run and self.run.phase != "stopped":
+                    if sample.percent < LOW_BATTERY_PERCENT:
+                        if not self._charge_wait:
+                            self._hold_for_charge(resume=True)
+                        self.run.arm_battery_finish()
+                elif self._circuit_start and sample is not None and sample.percent < LOW_BATTERY_PERCENT:
+                    if not self._charge_wait:
+                        self._hold_for_charge(resume=True)
+            if sample is not None and sample.percent < LOW_BATTERY_PERCENT and self._shutdown is None:
+                current = self._live_service.inspect()
+                if current and current[0] == "active" and current[1]:
+                    with self._lock:
+                        self._shutdown = BatteryShutdown(current[1], now)
+                        self._shutdown_state = "finishing"
+                        if self.run:
+                            self.run.arm_battery_finish()
+                    LOG.warning("Bateria em %d%%. Encerramento da live solicitado.", sample.percent)
+        if self._shutdown is not None:
+            self._advance_battery_shutdown(now)
+        if self.validation and self._charge_wait:
+            self._advance_validation_charge(now)
+        if self.circuit_training is not None:
+            run = self.run
+            playing = bool(run and run.phase == "running" and run.game_state == "match")
+            metrics = (read_metrics(self.metrics) or {}) if playing else {}
+            sample = (run.gameplay.get("reaction_live") or {}) if playing else {}
+            self.circuit_training.tick(playing=playing, fps=metrics.get("feed_fps"), p95=sample.get("p95"),
+                                       connected=self.available.is_set())
+
+    def _circuit_can_queue(self):
+        sample, read_at = self._battery, self._battery_read_at
+        return (self.available.is_set() and sample is not None and read_at is not None
+                and time.monotonic() - read_at < 2 * BATTERY_INTERVAL and sample.percent >= LOW_BATTERY_PERCENT)
+
+    def _hold_for_charge(self, *, resume):
+        write_state_json(self._charge_path, {"resume": resume})
+        self._charge_wait, self._charge_resume, self._charge_ready = True, resume, False
+
+    def _clear_charge_wait(self):
+        self._charge_path.unlink(missing_ok=True)
+        self._charge_wait = self._charge_resume = self._charge_ready = False
+        self._charge_exit_frame = None
+        if self._shutdown_state == "ended":
+            self._shutdown_state = ""
+
+    def _battery_sample_is_fresh(self, now):
+        return (self._battery is not None and self._battery_read_at is not None
+                and now - self._battery_read_at < 2 * BATTERY_INTERVAL)
+
+    def _advance_validation_charge(self, now):
+        with self._lock:
+            run = self.run
+            at_lobby = run is None or run.phase == "stopped" or run.battery_lobby
+            self._charge_ready = (self._battery_sample_is_fresh(now)
+                                  and self._battery.percent >= RESUME_BATTERY_PERCENT)
+            finish_run = bool(run and run.battery_lobby and run.phase not in {"stopped", "stopping"})
+            live_ending = self._shutdown is not None
+            park = not live_ending and not self._standby and at_lobby and (finish_run or not self._charge_ready)
+            if not live_ending and self._standby and self._charge_ready and self._charge_resume:
+                self._standby = False
+        if park:
+            self._park_phone_after_battery()
+        elif (run and run.phase == "paused" and self.available.is_set()
+              and (not live_ending or self._shutdown_state != "stopping")):
+            self._resume_paused_result_for_charge(run)
+
+    def _resume_paused_result_for_charge(self, run):
+        from state_finder import get_state
+
+        frame = self.controller.latest()
+        if not frame or frame.game is None or not 0 <= time.time() - frame.timestamp <= 3:
+            return
+        previous = self._charge_exit_frame
+        if previous and previous[1] == frame.number:
+            return
+        state = get_state(frame.game)
+        self._charge_exit_frame = (state, frame.number)
+        if previous and previous[0] == state and state and (state == "lobby" or state.startswith("end_")):
+            try:
+                run.resume()
+            except Conflict:
+                pass
+
+    def _advance_battery_shutdown(self, now):
+        pending = self._shutdown
+        state = self._live_service.inspect()
+        if state is None:
+            return
+        if state[1] and state[1] != pending.pid:
+            with self._lock:
+                if self._charge_wait and state[0] in {"active", "activating", "deactivating"}:
+                    self._shutdown = BatteryShutdown(state[1], now)
+                    self._shutdown_state = "finishing"
+                    return
+                if self.run:
+                    self.run.cancel_battery_finish()
+                    if self.available.is_set() and self.run.phase == "paused":
+                        self.controller.set_input_mode("manual")
+                self._shutdown = None
+                self._shutdown_state = ""
+                self._next_battery_at = 0
+            return
+        encoder_ended = not state[1] and state[0] in {"inactive", "failed"}
+        if pending.stopping:
+            if encoder_ended:
+                self._park_phone_after_battery(live_ended=True)
+            return
+        if now - pending.requested_at < 5:
+            return
+        frame = self.controller.latest()
+        fresh = frame and frame.game is not None and 0 <= time.time() - frame.timestamp < 4
+        if fresh:
+            pending.last_video_at = now
+        run = self.run
+        parked = bool(run and run.battery_lobby and fresh)
+        if fresh and not parked and (not run or run.phase in {"stopped", "paused"}):
+            from state_finder import get_state
+
+            if pending.last_frame != frame.number:
+                pending.last_frame = frame.number
+                visible = get_state(frame.game)
+                pending.lobby_frames = pending.lobby_frames + 1 if visible == "lobby" else 0
+            parked = pending.lobby_frames >= 2
+        lost_video = now - pending.last_video_at >= 30
+        if not (parked or lost_video):
+            return
+        if encoder_ended:
+            self._park_phone_after_battery(live_ended=True)
+            return
+        pending.requested_at = now
+        if state[0] == "deactivating" or self._live_service.stop():
+            pending.stopping = True
+            with self._lock:
+                self._shutdown_state = "stopping"
+                self.controller.set_input_mode("blocked")
+            confirmed = parked and (not run or run.battery_result_confirmed)
+            LOG.warning("Bateria baixa · parando o encoder · %s.",
+                        "lobby confirmado" if confirmed else "último resultado sem confirmação")
+        else:
+            LOG.error("Não foi possível solicitar a parada do encoder por bateria baixa.")
+
+    def _park_phone_after_battery(self, *, live_ended=False):
+        with self._phone_lifecycle:
+            with self._lock:
+                charging = self.validation and self._charge_wait
+                self.available.clear()
+                self._standby = True
+                self._game_opened = False
+                self._phone = "standby"
+                self.controller.set_input_mode("blocked")
+                if self.run:
+                    if charging:
+                        self._saved_validation = self.run.gameplay.get("validation", self._saved_validation)
+                    self.run.request_stop()
+            detail = ("Campanha em espera até 80% de bateria." if charging
+                      else "Brawl Stars fechado após encerrar a live por bateria baixa.")
+            try:
+                self.controller.close_game()
+            except (AdbError, OSError, RuntimeError):
+                detail = "Não foi possível confirmar o fechamento do Brawl Stars."
+                LOG.warning(detail)
+            finally:
+                try:
+                    self.controller.close()
+                finally:
+                    with self._lock:
+                        self._detail = detail
+                        if live_ended:
+                            self._shutdown_state = "ended"
+                            self._shutdown = None
+
+    def status(self):
+        with self._lock:
+            phase = self.run.phase if self.run else "stopped"
+            metrics = (read_metrics(self.metrics) or {}) if phase in {"running", "paused"} else {}
+            battery = self._battery if (self._battery_read_at is not None
+                                        and time.monotonic() - self._battery_read_at < 2 * BATTERY_INTERVAL) else None
+            gameplay = dict(self.run.gameplay) if self.run else {}
+            if self._saved_validation:
+                gameplay.setdefault("validation", self._saved_validation)
+            circuit = None
+            if self.circuit_training is not None:
+                circuit = {"venue_ready": bool(self.circuit_venue), "training": self.circuit_training.status()}
+            display = getattr(self.controller, "display_state", "pending")
+            return {
+                "phone": self._phone,
+                "detail": self._detail,
+                "phase": phase,
+                "control": (self.available.is_set() and phase in {"stopped", "paused"}
+                            and self._shutdown_state != "stopping" and not self._charge_wait),
+                "silenced": self._silenced,
+                "error": self.run.error if self.run else "",
+                "ips": metrics.get("ips"),
+                "game_state": format_state_label(self.run.game_state) if self.run and self.run.game_state else None,
+                "feed_fps": metrics.get("feed_fps"),
+                "match_intent": (metrics.get("session") or {}).get("match_intent", ""),
+                "ball_strategy": (metrics.get("session") or {}).get("ball_strategy", ""),
+                "gameplay": gameplay,
+                "circuit": circuit,
+                "live": current_stream_health(),
+                "battery": asdict(battery) if battery else None,
+                "battery_shutdown": self._shutdown_state,
+                "battery_wait": {"target": RESUME_BATTERY_PERCENT, "ready": self._charge_ready,
+                                 "resume": self._charge_resume} if self._charge_wait else None,
+                "display": display if isinstance(display, str) else "pending",
+            }
+
+    def setup(self):
+        cfg = load_toml_as_dict(CONFIG)
+        mode = "brawl-ball" if self.validation or cfg.get("gamemode") == "brawlball" else "showdown-trio"
+        queue = read_queue_data()
+        if not self.validation and any(row.get("goal_id") for row in queue):
+            records = read_records(resolve_project_path("logs/gameplay_matches.jsonl"))
+            for row in queue:
+                row["progress"], row["unchecked"] = queue_progress(row, records, mode)
+        modes = MODES
+        if self.circuit:
+            from circuit_rules import EVENTS
+
+            modes = {mode: spec.title for mode, spec in EVENTS.items()}
+        return {
+            "mode": mode,
+            "modes": modes,
+            "brawlers": self.catalog,
+            "queue": queue,
+            "rotation": self.validation,
+            "validation": self.validation,
+            "circuit": self.circuit,
+            "goal_kinds": GOAL_KINDS,
+        }
+
+    def _require_stopped(self):
+        if self.closing.is_set() or (self.run and self.run.phase != "stopped"):
+            raise Conflict("Pare a automação para editar o plano de partidas.")
+
+    def show_game(self, _):
+        with self._lock:
+            if self._shutdown is not None:
+                raise Conflict("Aguarde o encerramento da live por bateria baixa.")
+            if self._charge_wait:
+                if not self._charge_ready:
+                    raise Conflict("Aguarde o Samsung carregar até 80%.")
+                self._clear_charge_wait()
+            if self._standby and not self.closing.is_set():
+                self._standby = False
+                self._shutdown_state = ""
+                return {"opened": True}
+            if self.closing.is_set() or not self.available.is_set():
+                raise Conflict("Aguarde a conexão do Samsung antes de abrir o jogo.")
+            if self.controller.is_game_visible():
+                self.controller.ensure_silent()
+            elif not self.controller.open_game():
+                raise Conflict("Desbloqueie o Samsung para abrir o Brawl Stars.")
+            self._game_opened = True
+            self._silenced = True
+        return {"opened": True}
+
+    def save_setup(self, payload):
+        with self._lock:
+            self._require_stopped()
+            if self.circuit:
+                raise Conflict("O circuito usa a matriz fixa de três brawlers por evento.")
+            mode = payload.get("mode")
+            if mode not in MODES:
+                raise ValueError("Escolha um modo inicial disponível.")
+            queue = payload.get("queue")
+            if not isinstance(queue, list) or len(queue) > 200 or any(not isinstance(row, dict) for row in queue):
+                raise ValueError("A fila de brawlers é inválida.")
+            previous = self.setup()
+            known = {normalize_brawler_name(row["brawler"]): row for row in previous["queue"]}
+            prepared = []
+            seen = set()
+            for row in queue:
+                name = normalize_brawler_name(str(row.get("brawler", "")))
+                if name not in self._brawlers or not 1 <= int(row.get("push_until", 0)) <= 100_000:
+                    raise ValueError("Escolha um brawler e uma meta positiva para cada item.")
+                if name in seen:
+                    raise ValueError("Use uma meta por brawler na fila.")
+                seen.add(name)
+                if int(row.get("trophies", 0)) < 0 or int(row.get("wins", 0)) < 0:
+                    raise ValueError("Troféus e vitórias precisam ser positivos ou zero.")
+                old = known.get(name, {})
+                kind = row.get("goal_kind")
+                if kind is not None and kind not in GOAL_KINDS:
+                    raise ValueError("Escolha saldo de troféus ou vitórias confirmadas.")
+                if kind is None and (not old or old.get("goal_kind")):
+                    kind = "wins" if row.get("type") == "wins" else "trophies-earned"
+                saved = {"brawler": name, "push_until": int(row["push_until"]), "automatically_pick": True,
+                         "trophies": old.get("trophies", row.get("trophies", 0)),
+                         "wins": old.get("wins", row.get("wins", 0)), "win_streak": old.get("win_streak", 0),
+                         "type": "wins" if kind == "wins" else "trophies" if kind else old["type"]}
+                if kind:
+                    goal = old.get("goal_id") if kind == old.get("goal_kind") and mode == previous["mode"] else None
+                    saved.update(goal_kind=kind, goal_id=goal or uuid4().hex)
+                prepared.append(saved)
+            cfg = dict(load_toml_as_dict(CONFIG))
+            apply_bot_mode(cfg, mode)
+            if mode == "showdown-trio":
+                cfg["current_playstyle"] = "team_showdown.pyla"
+            cfg["showdown_playstyle_mode"] = "follow"
+            save_dict_as_toml(cfg, CONFIG)
+            save_queue_data(normalize_queue(prepared))
+            return self.setup()
+
+    def _start_run(self, *, resume_charge=False):
+        setup = self.setup()
+        queue = setup["queue"]
+        if not queue and not self.validation:
+            raise ValueError("Adicione pelo menos um brawler à fila.")
+        if self.validation and self.run:
+            self._saved_validation = self.run.gameplay.get("validation", self._saved_validation)
+        delete_metrics(self.metrics)
+        circuit = (dict(circuit_venue=self.circuit_venue, circuit_training=self.circuit_training,
+                        battery_allows_launch=self._circuit_can_queue) if self.circuit else {})
+        self.run = GameRun(self.controller, queue, self.available, setup["mode"],
+                           validation=self.validation, resume_charge=resume_charge, **circuit)
+        self.run.start()
+
+    def command(self, action):
+        with self._lock:
+            if self.closing.is_set():
+                raise Conflict("O serviço está encerrando.")
+            if action == "start":
+                self._require_stopped()
+                if self.circuit and not self.circuit_venue:
+                    raise Conflict("O treino está disponível. Partidas exigem um ambiente autorizado.")
+                if self._shutdown is not None:
+                    raise Conflict("Aguarde o encerramento da live por bateria baixa.")
+                if self.validation:
+                    if self._charge_wait:
+                        self._hold_for_charge(resume=True)
+                        return self.status()
+                    if not self._battery_sample_is_fresh(time.monotonic()):
+                        raise Conflict("Aguarde a leitura da bateria do Samsung.")
+                    if self._battery.percent < LOW_BATTERY_PERCENT:
+                        self._hold_for_charge(resume=True)
+                        return self.status()
+                if not self.available.is_set():
+                    raise Conflict("Aguarde o Samsung ficar pronto antes de iniciar.")
+                self._start_run()
+            elif action == "stop" and self._charge_wait:
+                self._circuit_start = False
+                self._hold_for_charge(resume=False)
+                if self.run:
+                    self.run.request_stop()
+            elif not self.run:
+                raise Conflict("Inicie a automação pelo painel.")
+            elif action == "stop":
+                self.run.request_stop()
+            elif action == "stop-at-lobby":
+                self.run.request_stop_at_lobby()
+            elif action == "review-continue":
+                if not self.validation or not self.run.gameplay.get("review_required") or self.run.phase != "running":
+                    raise Conflict("Nenhum bloco de partidas está aguardando revisão.")
+                self.run.review_continue.set()
+            elif action == "pause":
+                if self._shutdown is not None:
+                    raise Conflict("Aguarde a partida terminar para poupar a bateria.")
+                self.run.pause()
+            elif action == "resume":
+                if self._shutdown_state == "stopping":
+                    raise Conflict("O encoder já está encerrando por bateria baixa.")
+                self.run.resume()
+            return self.status()
+
+    def begin_shutdown(self):
+        self.closing.set()
+        self._unavailable("stopping", "Encerrando o BoraBrawl.")
+
+    def close(self):
+        self.begin_shutdown()
+        if self.circuit_training is not None:
+            self.circuit_training.close()
+        if self.run:
+            self.run.thread.join(timeout=5)
+        try:
+            if not self.circuit or self._game_opened or self.circuit_venue:
+                self.controller.close_game()
+        finally:
+            try:
+                self.controller.restore_display()
+            finally:
+                self.controller.close()

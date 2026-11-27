@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Register a Mac-generated public key for the panel's SSH tunnel."""
+
+import base64
+import fcntl
+import ipaddress
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    source = ipaddress.ip_address(os.environ["SSH_CONNECTION"].split()[0])
+    networks = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+    if not any(source in network for network in networks):
+        raise ValueError("Abra a conexão de instalação pelo Tailscale.")
+    fields = sys.stdin.read(512).split()
+    if len(fields) not in (2, 3) or fields[0] != "ssh-ed25519":
+        raise ValueError("Envie uma chave pública SSH Ed25519.")
+    blob = base64.b64decode(fields[1], validate=True)
+    prefix = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+    if not blob.startswith(prefix) or len(blob) != len(prefix) + 32:
+        raise ValueError("Chave pública SSH inválida.")
+
+    folder = Path.home() / ".ssh"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    key = f"ssh-ed25519 {fields[1]}"
+    entry = (
+        f'from="{source}",restrict,port-forwarding,permitopen="127.0.0.1:8765",'
+        f'command="/usr/bin/false" {key} borabrawl-web'
+    )
+    fd = os.open(folder / "authorized_keys", os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a+", encoding="utf-8") as auth:
+        fcntl.flock(auth, fcntl.LOCK_EX)
+        auth.seek(0)
+        existing = auth.read()
+        if entry in existing.splitlines():
+            return
+        if any(key in line for line in existing.splitlines()):
+            raise ValueError("Esta chave já está cadastrada com outras restrições. Crie uma chave própria para o túnel.")
+        if existing and not existing.endswith("\n"):
+            auth.write("\n")
+        auth.write(entry + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, IndexError, OSError, ValueError) as error:
+        sys.exit(f"Não foi possível configurar a chave do BoraBrawl. {error}")

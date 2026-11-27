@@ -5,6 +5,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 from io import BytesIO
@@ -36,6 +37,22 @@ DEFAULT_QUEUE_PATH = "data/latest_brawler_data.json"
 LEGACY_QUEUE_PATH = "latest_brawler_data.json"
 
 
+def write_state_json(path, value):
+    """Publish a complete JSON checkpoint without leaving a partial file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def install_root():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
@@ -63,6 +80,12 @@ def resolve_project_path(file_path):
     normalized = file_path.replace("\\", "/")
     if normalized.startswith("./"):
         normalized = normalized[2:]
+    runtime_root = os.environ.get("BORABRAWL_STATE_DIR")
+    if runtime_root and (
+        normalized.startswith(("data/", "logs/"))
+        or normalized in {"cfg/bot_config.toml", "cfg/general_config.toml", "cfg/match_history.csv", "cfg/support_reporting.local.toml"}
+    ):
+        return os.path.join(runtime_root, normalized)
     return os.path.join(project_root(), normalized)
 
 
@@ -341,6 +364,9 @@ class DefaultEasyOCR:
 
     def readtext(self, image_input):
         return self.reader.readtext(image_input)
+
+    def recognize(self, image_input, *, allowlist):
+        return self.reader.recognize(image_input, allowlist=allowlist)
 
 
 cached_toml = {}

@@ -1,0 +1,36 @@
+{
+  "16000010": {
+    "approach_health": 0.72,
+    "disengage_health": 0.58,
+    "support_distance": 3.8,
+    "team_spacing": 2.35,
+    "jump_follow_up": 0.55,
+    "modes": {
+      "brawl-ball": {
+        "approach_health": 0.58,
+        "approach_ammo": 1,
+        "support_distance": 4.5,
+        "preferred_range": 1.55
+      },
+      "showdown-trio": {
+        "support_distance": 4.5,
+        "team_spacing": 1.85,
+        "partial_cube_boxes": true,
+        "light_cube_drops": true,
+        "jump_from_crossfire": true,
+        "keep_covered_advance": true
+      }
+    }
+  },
+  "16000043": {
+    "approach_health": 0.70,
+    "jump_follow_up": 0.82
+  },
+  "16000103": {
+    "modes": {
+      "showdown-trio": {
+        "partial_cube_boxes": true
+      }
+    }
+  }
+}

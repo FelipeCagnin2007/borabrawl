@@ -37,7 +37,8 @@ def _normalize_session(session):
         normalized["uptime_s"] = max(0.0, float(session.get("uptime_s", 0.0)))
     except (TypeError, ValueError):
         normalized["uptime_s"] = 0.0
-    for key in ("state", "brawler", "target", "notice", "last_match", "queue_preview", "last_recovery"):
+    for key in ("state", "brawler", "target", "notice", "last_match", "queue_preview", "last_recovery",
+                "match_intent", "ball_strategy"):
         value = session.get(key)
         normalized[key] = "" if value is None else str(value)
     try:

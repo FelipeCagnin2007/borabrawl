@@ -1,0 +1,137 @@
+"""Conservative objective hints from the current USB frame."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import math
+import re
+
+import cv2
+
+from circuit_objectives import Objective
+from circuit_rules import BOUNTY, GEMS, HEIST, ZONE
+from phone_trophies import _read_number
+
+
+_OCR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="circuit-hud")
+
+
+def _objects(mask, bounds):
+    x0, y0, x1, y1 = bounds
+    count, _, stats, centers = cv2.connectedComponentsWithStats(mask[y0:y1, x0:x1], connectivity=8)
+    for index in range(1, count):
+        x, y, width, height, area = stats[index]
+        cx, cy = centers[index]
+        yield (x0 + cx, y0 + cy), (x0 + x, y0 + y, width, height, area)
+
+
+def _percent(crop, maximum):
+    value = _read_number(crop, "0123456789%")
+    if re.fullmatch(r"\d{1,3}%?", value):
+        number = int(value.rstrip("%"))
+        if number <= maximum:
+            return number
+    return None
+
+
+def _read_hud(frame, mode, position):
+    height, width = frame.shape[:2]
+    y = round(height * .10)
+    x = width // 2
+    maximum = 100 if mode in {ZONE, HEIST} else 30
+    left = _percent(frame[5:y, x - 164:x - 50], maximum)
+    right = _percent(frame[5:y, x + 50:x + 164], maximum)
+    value = _read_number(frame[5:y, x - 43:x + 43], "0123456789:")
+    clock = re.fullmatch(r"([0-4]):([0-5][0-9])", value)
+    score = (left, right) if left is not None and right is not None else None
+    seconds = int(clock[1]) * 60 + int(clock[2]) if clock else None
+    gems = None
+    if mode == GEMS:
+        px, py = map(round, position)
+        crop = frame[max(0, py - 91):max(0, py - 40), max(0, px - 29):px + 29]
+        if crop.size:
+            purple = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), (134, 120, 137), (165, 255, 255))
+            for _, (bx, by, bw, bh, area) in _objects(purple, (0, 0, crop.shape[1], crop.shape[0])):
+                if 6 <= bw <= 19 and 8 <= bh <= 24 and 36 <= area <= 240:
+                    digits = crop[max(0, by - 3):by + bh + 3, bx + bw:min(crop.shape[1], bx + bw + 21)]
+                    if digits.size and (amount := _percent(digits, 29)) is not None:
+                        gems = amount
+                        break
+    return score, seconds, gems
+
+
+class CircuitVision:
+    def __init__(self):
+        self.frame = Objective()
+        self._pending = None
+        self._sampled_at = float("-inf")
+        self._ocr_at = float("-inf")
+        self._previous = None
+        self._gems = 0
+        self.collected = 0
+        self.support = False
+        self.evidence_frame = None
+
+    def observe(self, mode, phone_frame, position, allies, enemies):
+        if mode not in {GEMS, ZONE, HEIST, BOUNTY}:
+            return self.frame
+        now = phone_frame.timestamp
+        pixels = phone_frame.game
+        if self._pending and self._pending[1].done():
+            pending, job, source_frame = self._pending
+            self._pending = None
+            if now - pending < 1.0:
+                try:
+                    score, seconds, gems = job.result()
+                except (cv2.error, OSError, RuntimeError, ValueError):
+                    score, seconds, gems = None, None, None
+                self.frame = replace(self.frame, score=score, seconds=seconds)
+                if gems is not None and self._previous == gems and self._gems != gems:
+                    if gems > self._gems:
+                        self.collected += gems - self._gems
+                        self.evidence_frame = source_frame
+                    self._gems = gems
+                    self.frame = replace(self.frame, gems=gems)
+                self._previous = gems
+        if now - self._ocr_at >= 0.65 and self._pending is None:
+            self._pending = (now, _OCR.submit(_read_hud, pixels, mode, position), phone_frame.raw)
+            self._ocr_at = now
+        if now - self._sampled_at < 0.18:
+            return self.frame
+        self._sampled_at = now
+        hsv = cv2.cvtColor(pixels, cv2.COLOR_RGB2HSV)
+        height, width = hsv.shape[:2]
+        bounds = (round(width * .18), round(height * .12), round(width * .82), round(height * .90))
+        if mode == GEMS:
+            mask = cv2.inRange(hsv, (134, 130, 159), (167, 255, 255))
+            occupied = (position, *allies, *enemies)
+            pickups = tuple(point for point, (_, _, w, h, area) in _objects(mask, bounds)
+                            if 6 <= w <= 16 and 7 <= h <= 21 and 0.43 * w * h <= area <= 0.90 * w * h
+                            and all(math.dist(point, other) > 21 for other in occupied))
+            if allies and ((self._gems > 0 and any(math.dist(position, ally) < 138 for ally in allies))
+                           or any(math.dist(position, item) < 52 and
+                                  any(math.dist(position, ally) < 145 for ally in allies) for item in pickups)):
+                self.support = True
+            self.frame = replace(self.frame, pickups=pickups)
+        elif mode == ZONE:
+            light = cv2.inRange(hsv, (0, 0, 208), (179, 66, 255))
+            zones = []
+            for point, (_, _, w, h, area) in _objects(light, bounds):
+                if 65 <= w <= 185 and 33 <= h <= w and 0.03 * w * h <= area <= 0.30 * w * h:
+                    zones.append(point)
+            self.frame = replace(self.frame, zones=tuple(zones))
+        elif mode == HEIST:
+            safes = []
+            for lower, upper in (((93, 122, 100), (130, 255, 255)), ((0, 138, 140), (14, 255, 255))):
+                mask = cv2.inRange(hsv, lower, upper)
+                candidates = []
+                for point, (x, y, w, h, area) in _objects(mask, bounds):
+                    if not (31 <= w <= 70 and 24 <= h <= 72 and area > w * h * .60):
+                        continue
+                    bar = (max(0, x - 16), max(0, y - 31), min(width, x + w + 16), y - 4)
+                    if any(bw >= 25 and bh <= 10 and fill >= bw * bh * .60
+                           for _, (_, _, bw, bh, fill) in _objects(mask, bar)):
+                        candidates.append((point, area))
+                choice = max(candidates, key=lambda item: item[1], default=(None, 0))[0]
+                safes.append(choice)
+            self.frame = replace(self.frame, own_safe=safes[0], enemy_safe=safes[1])
+        return self.frame

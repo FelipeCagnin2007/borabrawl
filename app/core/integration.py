@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -132,7 +133,22 @@ def clean_queue(data):
 def save_queue_data(data) -> None:
     queue_path = get_queue_path()
     queue_path.parent.mkdir(parents=True, exist_ok=True)
-    queue_path.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=queue_path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(data, handle, indent=4)
+            handle.close()
+            os.replace(temporary, queue_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_queue_data(path=None) -> list[dict]:
+    path = path or get_queue_path()
+    try:
+        return normalize_queue(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return []
 
 
 def get_webhook_settings() -> dict:
@@ -216,11 +232,7 @@ def on_queue_file_changed(stage_manager, queue_path: Path | None = None) -> bool
     last_mtime = getattr(stage_manager, "_queue_file_mtime", None)
     if last_mtime is not None and mtime <= last_mtime:
         return False
-    try:
-        rows = json.loads(queue_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    normalized = normalize_queue(rows if isinstance(rows, list) else [])
+    normalized = read_queue_data(queue_path)
     if not normalized:
         return False
     stage_manager.brawlers_pick_data = normalized

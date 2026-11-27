@@ -1,6 +1,6 @@
 import unittest
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -196,8 +196,22 @@ class PrestigeRewardTests(unittest.TestCase):
             manager.handle_prestige_reward()
 
         self.assertTrue(manager.stop_after_post_match_rewards)
-        self.assertIn("Q", manager.window_controller.presses)
+        self.assertNotIn("Q", manager.window_controller.presses)
         self.assertIn((1280, 892), manager.window_controller.clicks)
+
+    @patch("stage_manager.on_queue_file_changed")
+    @patch("stage_manager.save_brawler_data")
+    def test_completed_prestige_persists_an_empty_queue_before_stopping(self, save_queue, _):
+        manager = object.__new__(StageManager)
+        manager.stop_after_post_match_rewards = True
+        manager.runtime_control = None
+        manager.window_controller = Mock()
+
+        with self.assertRaises(SystemExit):
+            manager.start_game()
+
+        save_queue.assert_called_once_with([])
+        manager.window_controller.release_movement.assert_called_once()
 
     def test_prestige_reward_handler_ignores_under_1000_trophies(self):
         manager = object.__new__(StageManager)

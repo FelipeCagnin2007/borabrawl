@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+live_stopped=true
+if [[ $(systemctl --user show borabrawl-live.service -p LoadState --value 2>/dev/null || true) == loaded ]]; then
+    if ! systemctl --user stop borabrawl-live.service; then
+        live_stopped=false
+    fi
+fi
+for panel_service in borabrawl-circuit.service borabrawl.service; do
+    if [[ $(systemctl --user show "$panel_service" -p LoadState --value 2>/dev/null || true) != loaded ]]; then
+        continue
+    fi
+    if ! systemctl --user is-active --quiet "$panel_service"; then
+        continue
+    fi
+    systemctl --user stop "$panel_service"
+    result=$(systemctl --user show "$panel_service" -p Result --value)
+    if [[ "$result" != success ]]; then
+        echo "O serviço parou com pendência no Samsung. Veja journalctl --user -u $panel_service -n 40." >&2
+        exit 1
+    fi
+done
+if ! $live_stopped; then
+    echo 'O jogo fechou, mas houve uma falha ao parar o encoder. Veja journalctl --user -u borabrawl-live.service -n 30.' >&2
+    exit 1
+fi
+echo 'Sessão do BoraBrawl encerrada.'
