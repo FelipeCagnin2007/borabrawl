@@ -180,6 +180,14 @@ class RotationAndReviewTests(unittest.TestCase):
         self.assertFalse(comparison([reference, {**candidate, "power": 4}] * 15, BALL)["promote"])
         self.assertFalse(comparison([reference, {**candidate, "trophies_observed": False}] * 15, BALL)["promote"])
 
+    def test_result_without_starting_trophies_is_saved_without_a_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matches.jsonl"
+            review = MatchReview(path)
+            row = self.record("victory", "candidate", started_trophies=None)
+            self.assertEqual(review.append(row)["matches_per_policy"], 0)
+            self.assertEqual(MatchReview(path).rows, [row])
+
     def test_validation_preserves_recent_win_loss_and_qualifying_replays_for_each_slot(self):
         review = MatchReview(Path("unused/matches.jsonl"))
         older = self.record("victory", "candidate", completed_at=1, criteria=QUALITY_CAMPAIGN, own_goals=1)

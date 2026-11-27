@@ -242,7 +242,7 @@ def comparable(rows, mode):
     groups = defaultdict(lambda: {"reference": [], "candidate": []})
     for row in rows:
         if (row["mode"] == mode and row.get("revision") == CANDIDATE and row.get("map")
-                and row.get("power") and row.get("confirmed")):
+                and row.get("power") and row.get("confirmed") and type(row.get("started_trophies")) is int):
             policy = row.get("policy")
             if policy in {"reference", "candidate"}:
                 groups[_context(row)][policy].append(row)
