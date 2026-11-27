@@ -221,6 +221,238 @@
       "start_seed": 85629500
     }
   ],
+  "gem_countdown_comparison": {
+    "candidate": "Direcionar a estratégia pela contagem de gemas",
+    "checks": [
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 6,
+          "gems": 52,
+          "goals": 0,
+          "kills": 33,
+          "objectives": 52,
+          "qualified": 17,
+          "reaction_ms": 125,
+          "score": 1509,
+          "series": 3,
+          "trials": 64,
+          "turns": 993,
+          "wins": 27
+        },
+        "case": "heldout",
+        "delay": 125,
+        "name": "ash",
+        "reference": {
+          "blocked": 0,
+          "deaths": 6,
+          "gems": 52,
+          "goals": 0,
+          "kills": 33,
+          "objectives": 52,
+          "qualified": 17,
+          "reaction_ms": 125,
+          "score": 1509,
+          "series": 3,
+          "trials": 64,
+          "turns": 993,
+          "wins": 27
+        },
+        "regression": false,
+        "seed": 85638011
+      },
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 6,
+          "gems": 83,
+          "goals": 0,
+          "kills": 200,
+          "objectives": 83,
+          "qualified": 28,
+          "reaction_ms": 125,
+          "score": 3725,
+          "series": 5,
+          "trials": 64,
+          "turns": 695,
+          "wins": 35
+        },
+        "case": "heldout",
+        "delay": 125,
+        "name": "8bit",
+        "reference": {
+          "blocked": 0,
+          "deaths": 6,
+          "gems": 83,
+          "goals": 0,
+          "kills": 200,
+          "objectives": 83,
+          "qualified": 28,
+          "reaction_ms": 125,
+          "score": 3725,
+          "series": 5,
+          "trials": 64,
+          "turns": 695,
+          "wins": 35
+        },
+        "regression": false,
+        "seed": 85638011
+      },
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 10,
+          "gems": 44,
+          "goals": 0,
+          "kills": 40,
+          "objectives": 44,
+          "qualified": 16,
+          "reaction_ms": 125,
+          "score": 1264,
+          "series": 1,
+          "trials": 64,
+          "turns": 1022,
+          "wins": 23
+        },
+        "case": "heldout",
+        "delay": 125,
+        "name": "carl",
+        "reference": {
+          "blocked": 0,
+          "deaths": 10,
+          "gems": 44,
+          "goals": 0,
+          "kills": 40,
+          "objectives": 44,
+          "qualified": 16,
+          "reaction_ms": 125,
+          "score": 1264,
+          "series": 1,
+          "trials": 64,
+          "turns": 1022,
+          "wins": 23
+        },
+        "regression": false,
+        "seed": 85638011
+      },
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 2,
+          "gems": 25,
+          "goals": 0,
+          "kills": 7,
+          "objectives": 25,
+          "qualified": 6,
+          "reaction_ms": 180,
+          "score": 1293,
+          "series": 0,
+          "trials": 64,
+          "turns": 508,
+          "wins": 19
+        },
+        "case": "countdown",
+        "delay": 180,
+        "name": "ash",
+        "reference": {
+          "blocked": 0,
+          "deaths": 1,
+          "gems": 35,
+          "goals": 0,
+          "kills": 10,
+          "objectives": 35,
+          "qualified": 9,
+          "reaction_ms": 180,
+          "score": 1695,
+          "series": 0,
+          "trials": 64,
+          "turns": 488,
+          "wins": 22
+        },
+        "regression": true,
+        "seed": 85638211
+      },
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 1,
+          "gems": 30,
+          "goals": 0,
+          "kills": 100,
+          "objectives": 30,
+          "qualified": 9,
+          "reaction_ms": 180,
+          "score": 2334,
+          "series": 0,
+          "trials": 64,
+          "turns": 430,
+          "wins": 31
+        },
+        "case": "countdown",
+        "delay": 180,
+        "name": "8bit",
+        "reference": {
+          "blocked": 0,
+          "deaths": 2,
+          "gems": 31,
+          "goals": 0,
+          "kills": 112,
+          "objectives": 31,
+          "qualified": 14,
+          "reaction_ms": 180,
+          "score": 2847,
+          "series": 2,
+          "trials": 64,
+          "turns": 356,
+          "wins": 32
+        },
+        "regression": true,
+        "seed": 85638211
+      },
+      {
+        "candidate": {
+          "blocked": 0,
+          "deaths": 4,
+          "gems": 19,
+          "goals": 0,
+          "kills": 12,
+          "objectives": 19,
+          "qualified": 2,
+          "reaction_ms": 180,
+          "score": 877,
+          "series": 0,
+          "trials": 64,
+          "turns": 555,
+          "wins": 17
+        },
+        "case": "countdown",
+        "delay": 180,
+        "name": "carl",
+        "reference": {
+          "blocked": 0,
+          "deaths": 5,
+          "gems": 26,
+          "goals": 0,
+          "kills": 16,
+          "objectives": 26,
+          "qualified": 5,
+          "reaction_ms": 180,
+          "score": 1192,
+          "series": 0,
+          "trials": 64,
+          "turns": 528,
+          "wins": 18
+        },
+        "regression": true,
+        "seed": 85638211
+      }
+    ],
+    "paired_comparisons": 384,
+    "promotion": {
+      "approved": false,
+      "reason": "Os três brawlers tiveram menos partidas válidas no cenário de contagem regressiva."
+    }
+  },
   "movement_replay": {
     "checks": [
       {
