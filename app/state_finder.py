@@ -541,8 +541,13 @@ def is_in_resource_reward(image):
     if title.size == 0 or balance.size == 0:
         return False
     white = (0, 0, 178), (179, 72, 255)
-    if mask_ratio(title, *white) < 0.06 or mask_ratio(balance, *white) < 0.012:
+    if mask_ratio(balance, *white) < 0.012:
         return is_in_phone_reward_summary(image)
+    if mask_ratio(title, *white) < 0.06:
+        short_title = crop_scaled_region(image, [760, 195, 430, 152])
+        if mask_ratio(short_title, *white) < 0.10:
+            return is_in_phone_reward_summary(image)
+        title = short_title
 
     for x in (24, 1746):
         edge = crop_scaled_region(image, [x, 200, 150, 650])
@@ -553,7 +558,8 @@ def is_in_resource_reward(image):
     previous, read_at, result = _resource_reward_cache
     if signature != previous or time.monotonic() - read_at > 2:
         titles = {
-            "pontos de poder", "power points", "moedas", "coins", "creditos", "credits", "bling", "gemas", "gems",
+            "pontos de poder", "power points", "moedas", "coins", "creditos", "credits", "vales", "vouchers",
+            "bling", "gemas", "gems",
             "duplicadores de xp", "duplicador de xp", "xp doublers", "xp doubler",
             "novo titulo de jogador", "new player title",
         }

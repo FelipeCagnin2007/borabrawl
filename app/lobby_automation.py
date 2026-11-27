@@ -13,6 +13,7 @@ from phone_skins import BOOTSTRAP, identify_card, skin_cache
 from state_finder import (
     PHONE_CONNECTION_STATES,
     get_resource_reward_button,
+    get_star_drop_type,
     get_state,
     get_starr_nova_hub_back_button_center,
     get_trophy_milestone_button,
@@ -1180,6 +1181,7 @@ class LobbyAutomation:
         next_return = 0.0
         reconnect = getattr(getattr(self, "runtime_control", None), "recover_game_connection", None)
         reconnecting = False
+        drops = {"daily_star_drop", "star_drop", "nova_star_drop"}
         while not self._interrupted() and time.monotonic() < deadline:
             try:
                 state = self._read_state()
@@ -1200,7 +1202,7 @@ class LobbyAutomation:
                 deadline = time.monotonic() + max(timeout, 90)
             elif state == "phone_dialog":
                 self._dismiss_phone_dialog(self.window_controller.screenshot())
-            elif (close_grid and (not reconnecting or state in {
+            elif (close_grid and (not reconnecting or state in drops | {
                     "brawler_selection", "trophy_milestone", "resource_reward", "shop",
             }) and time.monotonic() >= next_return):
                 image = self.window_controller.screenshot()
@@ -1209,7 +1211,16 @@ class LobbyAutomation:
                     continue
                 height, width = image.shape[:2]
                 button = None
-                if state == "brawler_selection" or self.is_probably_brawler_selection_screen(image):
+                hold = 0
+                if state in drops:
+                    drop_type = get_star_drop_type(self._screenshot_bgr(image))
+                    if drop_type:
+                        if drop_type == "chaos":
+                            button = round(width * .525), round(height * .557)
+                        else:
+                            button = round(width * .503), round(height * .486)
+                        hold = {"starr_nova_hold": 5, "daily_hold": 1.15, "angelic": 1.15, "demonic": 1.15}.get(drop_type, 0)
+                elif state == "brawler_selection" or self.is_probably_brawler_selection_screen(image):
                     button = round(width * 0.088), round(height * 0.042)
                 elif state == "trophy_milestone":
                     button = get_trophy_milestone_button(self._screenshot_bgr(image))
@@ -1218,13 +1229,16 @@ class LobbyAutomation:
                 elif state in {"shop", None} and self._phone_detail_visible(image):
                     button = round(width * 0.965), round(height * 0.046)
                 if button is not None and not self._interrupted():
-                    self.window_controller.click(*button)
+                    if hold:
+                        self.window_controller.long_press(*button, duration=hold)
+                    else:
+                        self.window_controller.click(*button)
                     next_return = time.monotonic() + 0.70
             time.sleep(0.25)
         return False
 
-    def scan_owned_brawlers(self, *, previous=()):
-        """Read the account counter and find just as many distinct unlocked cards."""
+    def scan_owned_brawlers(self, *, previous=(), required=()):
+        """Verify the requested unlocked cards, or the whole roster when unspecified."""
         if not self.phone_grid_vertical_scale:
             raise RuntimeError("A conferência do elenco precisa do Samsung conectado.")
         self._selection_step("Aguardando o lobby para conferir o elenco")
@@ -1273,9 +1287,10 @@ class LobbyAutomation:
             if not counts or counts.count(counts[-1]) < 2:
                 raise RosterReadError("Não foi possível confirmar o contador de brawlers desbloqueados.")
             expected = counts[-1]
-            if previous and len(previous) == expected:
+            required = set(required)
+            if previous and (len(previous) == expected or required and required.issubset(previous)):
                 return previous
-            found = set()
+            found = set(previous) if required else set()
             signatures = {}
             for _ in range(26):
                 if self._interrupted():
@@ -1295,10 +1310,10 @@ class LobbyAutomation:
                     for scale in (1.25, 1.45):
                         alternate = self._run_easyocr_on_brawler_grid(image, scale, include_left=True)
                         found.update(self.owned_brawlers_on_page(image, alternate))
-                        if len(found) >= expected or self._interrupted():
+                        if len(found) >= expected or required and required.issubset(found) or self._interrupted():
                             break
                 self._selection_step(f"Conferindo brawlers desbloqueados · {len(found)}/{expected}")
-                if len(found) >= expected:
+                if len(found) >= expected or required and required.issubset(found):
                     break
                 if self._dismiss_phone_dialog(self.window_controller.screenshot()):
                     continue
@@ -1308,7 +1323,7 @@ class LobbyAutomation:
                     if signatures[signature] >= 3:
                         break
                 self._scroll_brawler_grid(self.window_controller.width_ratio, self.window_controller.height_ratio)
-            if len(found) != expected:
+            if len(found) != expected and not (required & found):
                 raise RosterReadError(f"Identifiquei {len(found)} de {expected} brawlers desbloqueados.")
             return tuple(sorted(found))
         finally:

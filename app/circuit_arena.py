@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 import math
 from random import Random
 
-from brawl_ball import BallPlan
+from brawl_ball import BallPlan, _point_distance_to_path, choose_goal_shot, goal_kick_targets, goal_shot_value
 from brawl_ball_catalog import at_power, load_catalog
 from brawl_ball_combat import Decision, decide
 from brawl_ball_vision import CombatFrame, Fighter
@@ -16,15 +16,16 @@ from phone_powers import gadget_use
 from showdown_trio import decide_trio
 
 
-ARENA_VERSION = "reactive-2"
+ARENA_VERSION = "reactive-4"
 STEP_SECONDS = .46
 CENTER = (480, 230)
 RED_GOAL, BLUE_GOAL = (480, 70), (480, 390)
+GOAL_SPAN = 152
 FLOOR = (201, 49, 760, 412)
 RIVALS = ("colt", "shelly", "ash", "carl", "8bit", "barley", "frank", "poco", "edgar", "jacky", "jessie", "bull")
 SPAWNS = ((480, 345), (480, 106), (250, 222), (710, 231))
 ACTION_NAMES = tuple(KINDS)
-SEARCH_CASES = {"posse_sem_gol", "linha_bloqueada", "rota_repetida", "morte", "super_sem_uso",
+SEARCH_CASES = {"posse_sem_gol", "chute_sem_gol", "linha_bloqueada", "rota_repetida", "morte", "super_sem_uso",
                 "gadget_sem_uso", "coleta_ausente", "latencia_alta"}
 
 
@@ -74,6 +75,11 @@ class Arena:
         self.delay = frame_delay_ms
         self.layout = rng.randrange(4) + (4 if heldout else 0)
         self.walls = _geometry(self.layout)
+        if mode == BALL and self.layout in {5, 6}:
+            # Keep the reserved openings distinct from the wall setup derived from the device replay.
+            opening = 44 if self.layout == 5 else 51
+            for goal_y in (82, 357):
+                self.walls += ((420 - opening, goal_y, 60, 24), (480 + opening, goal_y, 60, 24))
         self.bushes = ((275 + 17 * (self.layout % 3), 189, 56, 58), (597, 221 - 12 * (self.layout % 2), 72, 55))
         self.limit = 54 if mode in {KNOCKOUT, TRIO} else 44
         catalog = load_catalog()
@@ -124,6 +130,13 @@ class Arena:
             self.hero.position = (471, 217)
             enemy.position, enemy.hp = (472, 155), enemy.maximum * .28
             self.carrier = self.hero
+        elif case == "chute_sem_gol" and self.mode == BALL:
+            side = self.rng.choice((-1, 1))
+            self.hero.position = (480 + side * self.rng.randint(119, 143), self.rng.randint(147, 170))
+            self.hero.charge = 1
+            enemy.position = (480 + side * self.rng.randint(94, 145), self.rng.randint(69, 116))
+            self.carrier = self.hero
+            self.walls += ((375, 72, 60, 25), (529, 74, 60, 25))
         elif case in {"linha_bloqueada", "rota_repetida"}:
             self.walls = (*self.walls, (433, 192, 88, 32))
             self.hero.position, enemy.position = (474, 251), (474, 163)
@@ -176,14 +189,49 @@ class Arena:
         return CombatFrame(viewer.fighter(self.tick), tuple(rivals), tuple(allies), score,
                            round(100 * (1 - self.tick / self.limit)))
 
-    def _ball_plan(self, actor):
+    def _ball_goal_shot(self, actor, goal, view, extra_lanes):
+        origin = actor.position
+        reach = TILE * (6.1 if actor.charge >= 1 else 4.6)
+        flipped = actor.side != 0
+        towards_top = (origin[0], 460 - origin[1]) if flipped else origin
+        def lanes(extra):
+            for x, y in goal_kick_targets(RED_GOAL, GOAL_SPAN, towards_top, extra=extra):
+                yield x, 460 - y if flipped else y
+
+        def score(target):
+            if math.dist(origin, target) > reach or not _clear(origin, target, self.walls, padding=7):
+                return None
+            gap = min((self._ball_interception_gap(origin, target, enemy) for enemy in view.enemies), default=90)
+            if gap < 24:
+                return None
+            ally_gap = min((_point_distance_to_path(ally.position, origin, target) for ally in view.allies), default=90)
+            return goal_shot_value(origin, goal, target, gap, ally_gap)
+
+        def wide(target):
+            return _clear(origin, target, self.walls, padding=13)
+
+        return choose_goal_shot(lanes(False), lanes(True), score, wide if extra_lanes else None)
+
+    def _ball_interception_gap(self, origin, target, fighter):
+        arrival = self.delay / 1000 + min(.55, math.dist(origin, fighter.position) / 238)
+        future = tuple(point + speed * arrival for point, speed in zip(fighter.position, fighter.velocity))
+        current = _point_distance_to_path(fighter.position, origin, target)
+        return min(current, _point_distance_to_path(future, origin, target)) if self.passable(fighter.position, future) else current
+
+    def _ball_plan(self, actor, view=None, *, extra_lanes=False):
         goal, own = (RED_GOAL, BLUE_GOAL) if actor.side == 0 else (BLUE_GOAL, RED_GOAL)
         if self.carrier is actor:
-            reach = 6.1 if actor.charge >= 1 else 4.6
-            can_score = actor.ammo >= 1 and math.dist(actor.position, goal) <= reach * TILE and self.projectile(actor.position, goal)
-            return BallPlan("Linha de gol" if can_score else "Conduzindo", goal, holding=True, kick=can_score,
-                            super_kick=can_score and math.dist(actor.position, goal) > 4.6 * TILE,
-                            objective="goal" if can_score else "advance")
+            target = None
+            if actor.ammo >= 1:
+                if view is not None:
+                    target = self._ball_goal_shot(actor, goal, view, extra_lanes)
+                elif (math.dist(actor.position, goal) <= TILE * (6.1 if actor.charge >= 1 else 4.6)
+                      and self.projectile(actor.position, goal)):
+                    target = goal
+            if target is None:
+                return BallPlan("Conduzindo", goal, holding=True, objective="advance")
+            return BallPlan("Linha de gol", target, holding=True, kick=True,
+                            super_kick=math.dist(actor.position, target) > 4.6 * TILE, objective="goal")
         target = self.carrier.position if self.carrier else self.ball
         defensive = bool(self.carrier and self.carrier.side != actor.side and math.dist(target, own) < TILE * 4.5)
         objective = "defend" if defensive else "support" if self.carrier and self.carrier.side == actor.side else "collect"
@@ -195,7 +243,7 @@ class Arena:
         delay = max(.05, (self.delay + tuning.lead_ms) / 1000)
         timing = {"input_delay": delay, "can_probe": False}
         if self.mode == BALL:
-            plan = self._ball_plan(actor)
+            plan = self._ball_plan(actor, view, extra_lanes=tuning.extra_goal_lanes)
             action = decide(view, plan, TILE, self.projectile, self.passable,
                             retreat_percent=tuning.retreat_percent, **timing)
             if plan.holding or plan.defensive:
@@ -300,8 +348,14 @@ class Arena:
             if not self.projectile(actor.position, target):
                 return None, True
             goal = RED_GOAL if actor.side == 0 else BLUE_GOAL
-            defenders = [math.dist(other.position, goal) for other in self.actors if other.hp > 0 and other.side != actor.side]
-            if math.dist(target, goal) < 25 and roll < min(.96, .52 + .004 * min(defenders, default=150)):
+            defenders = [other for other in self.actors if other.hp > 0 and other.side != actor.side]
+            on_goal = abs(target[0] - goal[0]) <= GOAL_SPAN / 2 - 8 and abs(target[1] - goal[1]) < 18
+            danger = min((math.dist(other.position, goal) for other in defenders), default=150)
+            gap, _, interception = min(((self._ball_interception_gap(actor.position, target, other), i, other)
+                                        for i, other in enumerate(defenders)), default=(math.inf, 0, None))
+            if gap < 17:
+                self.ball = interception.position
+            elif on_goal and roll < min(.96, .52 + .004 * danger):
                 self.score[actor.side] += 1
                 self.goals += actor is self.hero
                 self.ball = CENTER

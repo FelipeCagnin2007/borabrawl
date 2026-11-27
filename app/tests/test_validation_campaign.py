@@ -374,6 +374,18 @@ class SkinInventoryTests(unittest.TestCase):
 
         self.assertEqual(controller.click.call_args_list, [call(880, 415), call(480, 287)])
 
+    def test_inventory_opens_a_confirmed_daily_drop_after_reconnecting(self):
+        controller = Mock()
+        controller.screenshot.return_value = np.zeros((456, 960, 3), np.uint8)
+        runtime = Mock(finishing_for_battery=False)
+        runtime.should_stop.return_value = runtime.should_pause.return_value = False
+        lobby = LobbyAutomation(controller, runtime)
+        lobby._read_state = Mock(side_effect=("phone_connecting", "daily_star_drop", "lobby"))
+        with (patch("lobby_automation.get_star_drop_type", return_value="standard"),
+              patch("lobby_automation.time.sleep")):
+            self.assertTrue(lobby._wait_for_inventory_lobby(5, close_grid=True))
+        controller.click.assert_called_once_with(483, 222)
+
     def test_inventory_waits_through_the_loading_gap_after_login_recovery(self):
         controller = Mock()
         runtime = Mock(finishing_for_battery=False)

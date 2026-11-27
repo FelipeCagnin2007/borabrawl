@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from borabrawl_web.phone import UsbController
-from borabrawl_web.session import GameRun
+from borabrawl_web.session import GameRun, Session
 from brawl_ball import BallPlan, BrawlBallStrategy, ball_waypoint, locate_forward_ball_hint, locate_rear_ball_hint
 from phone_trophies import (
     TrophyReading, _parse_signed, read_battle_statistics, read_brawler_card_power_level, read_lobby_power_level, read_lobby_trophy_total,
@@ -21,6 +21,19 @@ from trophy_observer import TrophyObserver
 
 
 class UsbStartupTests(unittest.TestCase):
+    def test_circuit_capture_rate_counts_frames_the_engine_did_not_process(self):
+        session = object.__new__(Session)
+        session._capture_sample = session._capture_fps = None
+        first = SimpleNamespace(game=object(), geometry=0, number=100, timestamp=10)
+        second = SimpleNamespace(game=object(), geometry=0, number=155, timestamp=11)
+        session.controller = Mock()
+        session.controller.latest.side_effect = [first, second]
+        with patch("borabrawl_web.session.time.time", side_effect=[10, 11]):
+            self.assertTrue(session._sample_capture_rate(10))
+            self.assertIsNone(session._capture_fps)
+            self.assertTrue(session._sample_capture_rate(11))
+        self.assertEqual(session._capture_fps, 55.0)
+
     def setUp(self):
         self.phone = object.__new__(UsbController)
         self.phone.brawl_stars_package = "com.supercell.brawlstars"
@@ -559,6 +572,23 @@ class BallStrategyTests(unittest.TestCase):
         self.assertEqual(plan.objective, "goal")
         self.assertAlmostEqual(plan.target[0], 561.5)
         self.assertEqual(plan.target[1], 148)
+
+    def test_cross_goal_shot_uses_an_intermediate_lane_when_goal_aims_are_blocked(self):
+        player = (370, 224)
+        goal = (480, 110, 218)
+
+        def wide_lane(_, target):
+            return 498 <= target[0] <= 504
+
+        def clear(origin, target):
+            return target[1] > goal[1] or wide_lane(origin, target)
+
+        with (patch("brawl_ball.locate_ball", return_value=player),
+              patch("brawl_ball.shows_own_possession", return_value=True),
+              patch("brawl_ball.locate_away_goal", return_value=goal)):
+            plan = self.strategy.decide(self.frame, player, [], [], clear, 4, wide_shot_clear=wide_lane)
+        self.assertTrue(plan.kick)
+        self.assertEqual(plan.target, (500.5, 110))
 
     @patch("brawl_ball.read_own_health", return_value=0.50)
     @patch("brawl_ball.locate_ball", return_value=(480, 282))

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from circuit_rules import EVENTS
+from circuit_rules import BALL, EVENTS
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,7 @@ class Tuning:
     route_ms: int = 720
     quick_margin: int = 0
     retreat_percent: int = 28
+    extra_goal_lanes: int = 0
 
 
 STEPS = {
@@ -24,6 +25,7 @@ STEPS = {
     "route_ms": (480, 960, 120),
     "quick_margin": (-12, 12, 4),
     "retreat_percent": (20, 40, 4),
+    "extra_goal_lanes": (0, 1, 1),
 }
 DEFAULT = Tuning()
 SEED_POLICY = Path(__file__).resolve().parent / "cfg" / "circuit_top3_policy.json"
@@ -101,9 +103,16 @@ def kit(brawler):
 
 
 def effective(policy, mode, brawler):
-    return replace(DEFAULT, **{**policy["shared"], **policy["modes"].get(mode, {}),
-                               **policy.get("kits", {}).get(f"{mode}/{kit(brawler)}", {}),
-                               **policy["pairs"].get(f"{mode}/{brawler}", {})})
+    overrides = {**policy["shared"], **policy["modes"].get(mode, {}),
+                 **policy.get("kits", {}).get(f"{mode}/{kit(brawler)}", {}),
+                 **policy["pairs"].get(f"{mode}/{brawler}", {})}
+    if mode != BALL:
+        overrides.pop("extra_goal_lanes", None)
+    return replace(DEFAULT, **overrides)
+
+
+def matches_tuning(tuning, snapshot):
+    return isinstance(snapshot, dict) and asdict(tuning) == {**asdict(DEFAULT), **snapshot}
 
 
 def tuning_revision(tuning):

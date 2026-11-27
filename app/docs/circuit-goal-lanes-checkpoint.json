@@ -1,0 +1,249 @@
+{
+  "arena": "reactive-4",
+  "candidate": {
+    "extra_goal_lanes": 1
+  },
+  "checks": [
+    {
+      "candidate": {
+        "blocked": 1,
+        "deaths": 13,
+        "gems": 0,
+        "goals": 38,
+        "kills": 76,
+        "objectives": 38,
+        "qualified": 29,
+        "reaction_ms": 125,
+        "score": 3425,
+        "series": 6,
+        "trials": 64,
+        "turns": 490,
+        "wins": 43
+      },
+      "case": null,
+      "latency_ms": 125,
+      "name": "darryl",
+      "reference": {
+        "blocked": 1,
+        "deaths": 13,
+        "gems": 0,
+        "goals": 40,
+        "kills": 76,
+        "objectives": 40,
+        "qualified": 30,
+        "reaction_ms": 125,
+        "score": 3517,
+        "series": 7,
+        "trials": 64,
+        "turns": 488,
+        "wins": 43
+      },
+      "start_seed": 85628172
+    },
+    {
+      "candidate": {
+        "blocked": 0,
+        "deaths": 20,
+        "gems": 0,
+        "goals": 47,
+        "kills": 19,
+        "objectives": 47,
+        "qualified": 30,
+        "reaction_ms": 125,
+        "score": 3092,
+        "series": 8,
+        "trials": 64,
+        "turns": 564,
+        "wins": 40
+      },
+      "case": null,
+      "latency_ms": 125,
+      "name": "edgar",
+      "reference": {
+        "blocked": 0,
+        "deaths": 20,
+        "gems": 0,
+        "goals": 47,
+        "kills": 21,
+        "objectives": 47,
+        "qualified": 30,
+        "reaction_ms": 125,
+        "score": 3096,
+        "series": 8,
+        "trials": 64,
+        "turns": 569,
+        "wins": 40
+      },
+      "start_seed": 85628172
+    },
+    {
+      "candidate": {
+        "blocked": 0,
+        "deaths": 17,
+        "gems": 0,
+        "goals": 55,
+        "kills": 51,
+        "objectives": 55,
+        "qualified": 40,
+        "reaction_ms": 125,
+        "score": 4273,
+        "series": 14,
+        "trials": 64,
+        "turns": 461,
+        "wins": 44
+      },
+      "case": null,
+      "latency_ms": 125,
+      "name": "elprimo",
+      "reference": {
+        "blocked": 0,
+        "deaths": 18,
+        "gems": 0,
+        "goals": 54,
+        "kills": 49,
+        "objectives": 54,
+        "qualified": 40,
+        "reaction_ms": 125,
+        "score": 4248,
+        "series": 14,
+        "trials": 64,
+        "turns": 456,
+        "wins": 44
+      },
+      "start_seed": 85628172
+    },
+    {
+      "candidate": {
+        "blocked": 0,
+        "deaths": 45,
+        "gems": 0,
+        "goals": 41,
+        "kills": 43,
+        "objectives": 41,
+        "qualified": 35,
+        "reaction_ms": 180,
+        "score": 3299,
+        "series": 9,
+        "trials": 64,
+        "turns": 453,
+        "wins": 41
+      },
+      "case": "chute_sem_gol",
+      "latency_ms": 180,
+      "name": "darryl",
+      "reference": {
+        "blocked": 0,
+        "deaths": 46,
+        "gems": 0,
+        "goals": 40,
+        "kills": 42,
+        "objectives": 40,
+        "qualified": 35,
+        "reaction_ms": 180,
+        "score": 3264,
+        "series": 9,
+        "trials": 64,
+        "turns": 459,
+        "wins": 41
+      },
+      "start_seed": 85629500
+    },
+    {
+      "candidate": {
+        "blocked": 0,
+        "deaths": 53,
+        "gems": 0,
+        "goals": 34,
+        "kills": 5,
+        "objectives": 34,
+        "qualified": 25,
+        "reaction_ms": 180,
+        "score": 1903,
+        "series": 5,
+        "trials": 64,
+        "turns": 624,
+        "wins": 35
+      },
+      "case": "chute_sem_gol",
+      "latency_ms": 180,
+      "name": "edgar",
+      "reference": {
+        "blocked": 0,
+        "deaths": 53,
+        "gems": 0,
+        "goals": 33,
+        "kills": 5,
+        "objectives": 33,
+        "qualified": 24,
+        "reaction_ms": 180,
+        "score": 1785,
+        "series": 4,
+        "trials": 64,
+        "turns": 629,
+        "wins": 34
+      },
+      "start_seed": 85629500
+    },
+    {
+      "candidate": {
+        "blocked": 0,
+        "deaths": 34,
+        "gems": 0,
+        "goals": 48,
+        "kills": 35,
+        "objectives": 48,
+        "qualified": 39,
+        "reaction_ms": 180,
+        "score": 3826,
+        "series": 14,
+        "trials": 64,
+        "turns": 477,
+        "wins": 44
+      },
+      "case": "chute_sem_gol",
+      "latency_ms": 180,
+      "name": "elprimo",
+      "reference": {
+        "blocked": 0,
+        "deaths": 33,
+        "gems": 0,
+        "goals": 48,
+        "kills": 33,
+        "objectives": 48,
+        "qualified": 39,
+        "reaction_ms": 180,
+        "score": 3826,
+        "series": 14,
+        "trials": 64,
+        "turns": 482,
+        "wins": 44
+      },
+      "start_seed": 85629500
+    }
+  ],
+  "paired_comparisons": 384,
+  "promotion": {
+    "approved": false,
+    "reason": "Darryl perdeu dois gols próprios e uma partida válida no conjunto geral reservado."
+  },
+  "tuning": {
+    "extra_goal_lanes": 0,
+    "lead_ms": 0,
+    "quick_margin": 0,
+    "retreat_percent": 28,
+    "route_ms": 720
+  },
+  "usb_observation_before_reload": {
+    "comparison": "Amostras de partidas normais, sem pareamento.",
+    "with_training": {
+      "median_fps": 58.9,
+      "median_gesture_p95_ms": 255,
+      "samples": 120
+    },
+    "without_training": {
+      "median_fps": 58.9,
+      "median_gesture_p95_ms": 261,
+      "samples": 75
+    }
+  }
+}

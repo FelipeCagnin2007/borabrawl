@@ -2554,6 +2554,8 @@ class Play:
         walls = [*data.get("line_of_sight_wall", data["wall"]), *pitch_walls]
         data["projectile_walls"] = walls
         previous = getattr(self, "adaptive_ball", None)
+        tuning = getattr(previous, "circuit_tuning", None)
+        extra_lanes = tuning is not None and tuning.extra_goal_lanes
         now = getattr(phone_frame, "timestamp", current_time)
         motion = previous.vision.recent_enemy_motion(now) if previous is not None else ()
         recent_shot = (previous is not None
@@ -2570,6 +2572,7 @@ class Play:
             enemy_motion=motion,
             projectile_clear=lambda start, end: not BallControl._projectile_blocked(self, start, end, walls),
             movement_clear=lambda start, end: not self.walls_block_swept_circle(start, end, 12, data["ball_walls"]),
+            wide_shot_clear=(lambda start, end: not self.walls_block_swept_circle(start, end, 18, walls)) if extra_lanes else None,
             can_super_kick=bool(previous and previous.can_plan_super_kick(self, phone_frame)),
             recent_shot=recent_shot,
         )

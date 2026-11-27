@@ -16,7 +16,7 @@ from circuit_arena import Arena, simulate_match as simulate_reactive
 from circuit_campaign import CircuitCampaign, SLOTS, engine_revision, reports
 from circuit_episodes import ACTION_SIZE, KINDS, OBSERVATION_SIZE, EpisodeRecorder
 from circuit_field import active_policy, automatic_trial, promote_candidate, rollback
-from circuit_policy import DEFAULT, effective, revision, save_json
+from circuit_policy import DEFAULT, effective, matches_tuning, revision, save_json
 from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, HEIST, KNOCKOUT, TRIO, ZONE, qualifying_failure
 from circuit_simulator import simulate_match
 from circuit_api import CircuitApi
@@ -44,6 +44,14 @@ def simulated_score(score):
 
 
 class CircuitTests(unittest.TestCase):
+    def test_goal_angle_tuning_is_isolated_to_ball_and_reads_older_evidence(self):
+        previous = asdict(DEFAULT)
+        del previous["extra_goal_lanes"]
+        settings = {"shared": {"extra_goal_lanes": 1}, "modes": {}, "kits": {}, "pairs": {}}
+        self.assertEqual(effective(settings, BALL, "darryl").extra_goal_lanes, 1)
+        self.assertFalse(matches_tuning(effective(settings, BALL, "darryl"), previous))
+        self.assertTrue(matches_tuning(effective(settings, KNOCKOUT, "darryl"), previous))
+
     def test_roster_modes_and_only_matching_variants(self):
         self.assertEqual(len(SLOTS), 21)
         self.assertEqual(SLOTS[0], MatchSlot("darryl", BALL))
@@ -282,6 +290,44 @@ class CircuitTests(unittest.TestCase):
         self.assertFalse(rotation._tap_play(SLOTS[0], object(), False))
         rotation.campaign.begin.assert_not_called()
         rotation.controller.press.assert_not_called()
+
+    def test_normal_matchmaking_reserves_the_circuit_attempt_and_uses_play(self):
+        rotation = object.__new__(UsbRotation)
+        rotation.circuit = True
+        rotation.runtime = SimpleNamespace(circuit_room=None)
+        rotation.controller = Mock(brawler_power_level=9, game_build="70.888")
+        rotation.controller.press.return_value = True
+        rotation.campaign = Mock()
+        rotation.worker = SimpleNamespace(lobby_automator=SimpleNamespace(last_verified_skin=None))
+        rotation.lobby_trophies = (SLOTS[0].brawler, 320)
+        rotation.circuit_tuning = DEFAULT
+        slot, event = SLOTS[0], object()
+        self.assertTrue(rotation._tap_play(slot, event, False))
+        rotation.campaign.begin.assert_called_once_with(slot, event, None, loadout={"power": 9, "game": "70.888"},
+                                                        tuning=DEFAULT, trophies=320)
+        rotation.campaign.sent.assert_called_once()
+        rotation.controller.press.assert_called_once_with("proceed")
+
+    def test_circuit_plays_verified_brawlers_while_other_names_are_pending(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            campaign = CircuitCampaign(MatchReview(root / "matches.jsonl"), game_build="70.888",
+                                       venue="samsung-usb-matchmaking", policy_path=root / "policy.json")
+            campaign.set_roster(("edgar", "carl"))
+            self.assertEqual(campaign.choose(EVENTS), MatchSlot("edgar", BALL))
+            self.assertEqual(campaign.choose(EVENTS, excluded_names=("edgar",)), MatchSlot("carl", TRIO))
+            self.assertIn("darryl", campaign.progress()["missing_brawlers"])
+            self.assertEqual(campaign.progress()["total"], 21)
+
+    def test_circuit_keeps_playing_a_different_event_during_review(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            campaign = CircuitCampaign(MatchReview(root / "matches.jsonl"), game_build="70.888",
+                                       venue="samsung-usb-matchmaking", policy_path=root / "policy.json")
+            campaign.active = SLOTS[0]
+            campaign.defer_review(campaign.active)
+            self.assertEqual(campaign.choose({BALL, TRIO}, respect_review=True), SLOTS[3])
+            self.assertEqual(campaign.choose({BALL}, respect_review=True), SLOTS[1])
 
     def test_automatic_trial_alternates_comparable_arms_and_keeps_old_evidence(self):
         slot, unaffected = SLOTS[:2]

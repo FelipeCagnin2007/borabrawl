@@ -276,7 +276,8 @@ def main():
     parser.add_argument("--state-dir", type=Path)
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--validation", action="store_true", help="Avaliação anterior de Fute-Brawl e Combate Triplo")
-    profiles.add_argument("--circuit", action="store_true", help="Circuito de três brawlers por evento e treino offline")
+    profiles.add_argument("--circuit", action="store_true", help="Circuito no Samsung com simulação em paralelo")
+    parser.add_argument("--training-only", action="store_true", help="Executa somente a simulação do circuito")
     parser.add_argument("--authorized-venue", default=os.environ.get("BORABRAWL_CIRCUIT_VENUE"),
                         help="Identificador esperado no manifesto da sala autorizada")
     parser.add_argument("--authorized-room", type=Path, default=os.environ.get("BORABRAWL_CIRCUIT_ROOM"),
@@ -284,6 +285,8 @@ def main():
     args = parser.parse_args()
     if not args.serial:
         parser.error("informe o serial USB do Samsung com --serial ou BORABRAWL_ADB_SERIAL")
+    if args.training_only and not args.circuit:
+        parser.error("--training-only requer --circuit")
     state_dir = args.state_dir
     if state_dir is None:
         state_dir = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")) / "borabrawl"
@@ -299,17 +302,19 @@ def main():
     from .session import Session
 
     room = None
-    if args.circuit and args.authorized_room:
+    if args.circuit and not args.training_only and args.authorized_room:
         from circuit_venue import CircuitVenue
 
         try:
             room = CircuitVenue.load(args.authorized_room.expanduser(), name=args.authorized_venue)
         except (OSError, ValueError):
             LOG.warning("Manifesto da sala de teste inválido. O circuito seguirá em treino offline.")
-    elif args.circuit and args.authorized_venue:
+    elif args.circuit and not args.training_only and args.authorized_venue:
         LOG.warning("Configure o manifesto da sala de teste para habilitar partidas no circuito.")
     controller = UsbController(args.serial, package=room.package if room else None)
-    session = Session(controller, validation=args.validation, circuit=args.circuit, circuit_room=room)
+    matchmaking = args.circuit and not (args.training_only or args.authorized_room or args.authorized_venue)
+    session = Session(controller, validation=args.validation, circuit=args.circuit, circuit_room=room,
+                      circuit_matchmaking=matchmaking)
     exit_status = 0
     try:
         asyncio.run(serve(session, args.port))

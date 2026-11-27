@@ -255,7 +255,8 @@ class UsbRotation:
     def _tap_play(self, slot, event, replay):
         if replay and not self.stage.is_play_again_button_visually_available(self.controller.capture_frame().raw):
             return False
-        if self.circuit and not self.runtime.circuit_room.verified(self.controller, replay=replay):
+        room = getattr(self.runtime, "circuit_room", None) if self.circuit else None
+        if room is not None and not room.verified(self.controller, replay=replay):
             if not replay:
                 self.publish(notice="Aguardando confirmar a sala de teste no Samsung.")
             return False
@@ -377,7 +378,8 @@ class UsbRotation:
                 return True
             self._record_unconfirmed("O lobby voltou antes de confirmar o resultado.")
             self.schedule.in_flight = None
-        if self.circuit and not self.runtime.circuit_room.verified(self.controller):
+        room = getattr(self.runtime, "circuit_room", None) if self.circuit else None
+        if room is not None and not room.verified(self.controller):
             self.try_after = now + 8
             self.publish(notice="Aguardando confirmar a sala de teste no Samsung.")
             return False
@@ -407,6 +409,11 @@ class UsbRotation:
         if slot is None:
             if self.circuit and self.campaign.trial:
                 self.publish(notice="Amostra do ensaio controlado concluída.")
+            elif self.circuit and self.campaign.progress()["done"] < len(self.campaign.results):
+                self.publish(notice="Conferindo os brawlers que ainda faltam no circuito.")
+                self._rescan_validation_roster()
+                self.try_after = time.monotonic() + 30
+                return False
             else:
                 self.publish(notice="Sequências concluídas." if self.validating else "Metas da fila concluídas.")
             self.runtime.request_stop()

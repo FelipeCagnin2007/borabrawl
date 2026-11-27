@@ -100,8 +100,12 @@ def _field_calibration(history, focus, model):
     return {"ready": max(errors.values()) <= .25, "samples": len(reserve), "maps": len(maps), "errors": errors}
 
 
-def _combination_candidates(reference, evaluate, baseline, *, seed):
-    if len(STEPS) < 2:
+def _steps(mode):
+    return {name: bounds for name, bounds in STEPS.items() if mode == BALL or name != "extra_goal_lanes"}
+
+
+def _combination_candidates(reference, evaluate, baseline, *, seed, steps):
+    if len(steps) < 2:
         return [], False
     try:
         import optuna
@@ -114,7 +118,7 @@ def _combination_candidates(reference, evaluate, baseline, *, seed):
 
     def score(trial):
         proposed = {}
-        for name, (low, high, step) in STEPS.items():
+        for name, (low, high, step) in steps.items():
             current = getattr(reference, name)
             choices = tuple(value for value in range(current - 2 * step, current + 2 * step + 1, step)
                             if low <= value <= high)
@@ -183,7 +187,8 @@ def _run(state, *, samples, history):
     confirmation_batches = _confirmation_batches(confirmation_start, samples, frame_delay)
     focus_key = f"{focus.mode}/{focus.brawler}"
     reasons = review["by_pair"].get(focus_key, {})
-    scenario = max((key for key in reasons if key in SEARCH_CASES), key=reasons.get, default=None)
+    recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=reasons.get, reverse=True)
+    scenario = recurring[index % min(len(recurring), 3)] if recurring else None
     calibrations = {} if arena_changed else previous.get("calibrations", {})
     rival_policy = active_policy(state) if calibrations.get(focus_key, {}).get("ready") else None
 
@@ -202,7 +207,8 @@ def _run(state, *, samples, history):
     base_training = evaluate(focus, reference, search_seeds)
     candidates = []
     report_candidates = []
-    for name, (low, high, step) in STEPS.items():
+    steps = _steps(focus.mode)
+    for name, (low, high, step) in steps.items():
         for value in (getattr(reference, name) + delta * step for delta in (-2, -1, 1, 2)):
             if low <= value <= high:
                 metrics = evaluate(focus, replace(reference, **{name: value}), search_seeds)
@@ -211,7 +217,7 @@ def _run(state, *, samples, history):
                     candidates.append((metrics["score"], {name: value}))
     stagnation = {} if arena_changed else previous.get("stagnation", {})
     extra_options, used_optuna = (_combination_candidates(reference, lambda tuning: evaluate(focus, tuning, search_seeds),
-                                                          base_training, seed=index)
+                                                          base_training, seed=index, steps=steps)
                                   if stagnation.get(focus_key, 0) >= 3 else ([], False))
     candidates.extend(extra_options)
     accepted = None
@@ -342,7 +348,7 @@ def _run_extra_cycle(state, extra, *, samples):
     approved = None
     update = base_holdout
     base_confirmation = approved_confirmation = None
-    for parameter, (low, high, step) in STEPS.items():
+    for parameter, (low, high, step) in _steps(mode).items():
         for value in (getattr(tuning, parameter) - step, getattr(tuning, parameter) + step):
             if not low <= value <= high:
                 continue

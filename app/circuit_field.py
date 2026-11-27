@@ -1,12 +1,11 @@
 """Keep simulated candidates out of certification until a controlled comparison passes."""
 
 from collections import defaultdict
-from dataclasses import asdict
 import fcntl
 import re
 from statistics import median
 
-from circuit_policy import SEED_POLICY, effective, load_policy, read_json, revision, save_json
+from circuit_policy import SEED_POLICY, effective, load_policy, matches_tuning, read_json, revision, save_json
 from circuit_rules import BALL, BOUNTY, CIRCUIT, GEMS, KNOCKOUT, SERIES_LENGTH, TRIO, qualifying_failure, series_complete
 from gameplay_review import read_records, won
 
@@ -59,9 +58,9 @@ def _matched_rows(rows, slot, candidate, before, after):
                    revision(row.get("loadout")), trophies // 100 if type(trophies) is int else None)
         if not all(tickets[:4]) or not row.get("loadout"):
             continue
-        if trial.get("group") == "reference" and row.get("tuning") == asdict(before):
+        if trial.get("group") == "reference" and matches_tuning(before, row.get("tuning")):
             reference[tickets].append(row)
-        elif trial.get("group") == "candidate" and row.get("tuning") == asdict(after):
+        elif trial.get("group") == "candidate" and matches_tuning(after, row.get("tuning")):
             trials[tickets].append(row)
     return [(base, other) for key, baseline in reference.items() for base, other in zip(baseline, trials[key])]
 

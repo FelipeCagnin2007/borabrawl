@@ -89,7 +89,7 @@ function renderTraining(circuit) {
   const checkpoint = training.monitor?.at
     ? `Última checagem às ${new Date(training.monitor.at * 1000).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}.` : '';
   ui['circuit-training-note'].textContent = [change, speed, extras, checkpoint, ...impact, ...lobbyBenchmark,
-    !circuit.venue_ready && 'Validação em partidas aguardando ambiente autorizado.']
+    !circuit.venue_ready && 'Modo de treino offline.']
     .filter(Boolean).join(' ');
   ui['circuit-training-pairs'].replaceChildren(...training.results.map(result => {
     const row = document.createElement('li');

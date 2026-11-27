@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from brawl_ball_catalog import load_catalog
 from circuit_field import TRIAL_SAMPLES, active_policy, automatic_trial, candidate_policy, read_trial
-from circuit_policy import Tuning, effective, read_json, revision, save_json, validate_overrides
+from circuit_policy import Tuning, effective, matches_tuning, read_json, revision, save_json, validate_overrides
 from circuit_rules import CIRCUIT, EVENTS, SERIES_LENGTH, qualifying_failure, series_complete
 from gameplay_review import MatchSlot, read_records, won
 
@@ -75,7 +75,7 @@ def reports(rows, *, game=None, venue=None, engine=None, policy=None):
             streak.clear()
             continue
         result["qualifying"] += 1
-        if policy is not None and row.get("tuning") != asdict(effective(policy, slot.mode, slot.brawler)):
+        if policy is not None and not matches_tuning(effective(policy, slot.mode, slot.brawler), row.get("tuning")):
             result["failure"] = "Série de uma calibração anterior"
             streak.clear()
             continue
@@ -134,6 +134,7 @@ class CircuitCampaign:
         self.active = None
         self.pending = read_json(self.path)
         self.review_due = None
+        self.missing = set()
         self.deferred = read_json(self.deferred_path, {})
         self.unavailable = set()
         self._refresh()
@@ -177,15 +178,22 @@ class CircuitCampaign:
             if not self.trial.get("automatic") and self.trial_attempts() >= TRIAL_SAMPLES:
                 return None
             mode, brawler = self.trial["slot"].split("/")
-            return MatchSlot(brawler, mode) if mode in available_modes and brawler not in excluded_names else None
-        pending = [slot for slot in SLOTS if self.results[slot]["best"] < SERIES_LENGTH]
-        for slot in ([self.active] if self.active in pending else []) + pending:
+            return MatchSlot(brawler, mode) if mode in available_modes and brawler not in excluded_names and brawler not in self.missing else None
+        pending = [slot for slot in SLOTS if self.results[slot]["best"] < SERIES_LENGTH and slot.brawler not in self.missing]
+        now = time.time()
+        active_review = (respect_review and self.active and
+                         now < self.deferred.get(f"{self.active.mode}/{self.active.brawler}", 0))
+        if active_review:
+            pending.sort(key=lambda slot: (slot.mode == self.active.mode, self.results[slot]["matches"]))
+        elif self.active in pending:
+            pending.remove(self.active)
+            pending.insert(0, self.active)
+        for slot in pending:
             if slot.mode in available_modes:
-                if respect_review and time.time() < self.deferred.get(f"{slot.mode}/{slot.brawler}", 0):
+                if respect_review and now < self.deferred.get(f"{slot.mode}/{slot.brawler}", 0):
                     continue
-                # A shaky lobby read must never skip the next selected brawler in this event.
                 if slot.brawler in excluded_names:
-                    return None
+                    continue
                 return slot
         return None
 
@@ -195,6 +203,7 @@ class CircuitCampaign:
 
     def progress(self):
         progress = progress_payload(self.results, self.active, self.unavailable)
+        progress["missing_brawlers"] = sorted(self.missing)
         if self.trial:
             progress["controlled_trial"] = {**self.trial, "attempts": self.trial_attempts(), "target": TRIAL_SAMPLES}
         return progress
@@ -250,7 +259,8 @@ class CircuitCampaign:
         self.active = slot
         self._refresh()
         progress = self.results[slot]
-        if entry.get("started") is True and not entry.get("trial") and progress["best"] < SERIES_LENGTH:
+        if (entry.get("started") is True and not entry.get("trial")
+                and progress["best"] < SERIES_LENGTH and progress["current"] == 0):
             from circuit_review import diagnose
 
             latest = [row for row in self.review.rows if row.get("mode") == slot.mode and row.get("brawler") == slot.brawler

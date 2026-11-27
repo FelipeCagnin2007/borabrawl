@@ -655,6 +655,29 @@ class BallPlan:
     aim_origin: tuple[float, float] | None = None
 
 
+def goal_kick_targets(goal, span, origin, *, extra=False):
+    reach = min(82, span / 2 - 14)
+    angles = (-0.25, 0.25, -0.65, 0.65) if extra else (0, -0.5, 0.5, -0.78, 0.78, -1, 1)
+    for fraction in angles:
+        x = goal[0] + reach * fraction
+        # A close cross-goal kick has to cross the mouth instead of skimming the front of the boards.
+        shallow = abs(origin[0] - x) >= 110 and origin[1] - goal[1] < 105
+        yield x, max(30, goal[1] - 12) if shallow else goal[1]
+
+
+def goal_shot_value(player, goal, target, opponent_gap, teammate_gap):
+    return (min(75, opponent_gap) - abs(target[0] - goal[0]) * 0.14 - math.dist(player, target) * 0.035
+            - max(0, 47 - teammate_gap) * 0.65)
+
+
+def choose_goal_shot(targets, extra_targets, score, wide_shot_clear):
+    shots = [(value, target) for target in targets if (value := score(target)) is not None]
+    if not shots and wide_shot_clear is not None:
+        shots = [(value, target) for target in extra_targets
+                 if wide_shot_clear(target) and (value := score(target)) is not None]
+    return max(shots, key=lambda shot: shot[0])[1] if shots else None
+
+
 def safer_position(player, teammates, enemies, clear, walk):
     """Choose a reachable spot with cover, distance and room around teammates."""
     nearby = [enemy for enemy in enemies if math.dist(player, enemy) < 300]
@@ -735,7 +758,7 @@ class BrawlBallStrategy:
 
     def decide(self, frame, player, teammates, enemies, path_clear, now, *,
                attacks_over_walls=False, coordinate_shape=None, enemy_motion=(), projectile_clear=None,
-               movement_clear=None, can_super_kick=False, recent_shot=False):
+               movement_clear=None, can_super_kick=False, recent_shot=False, wide_shot_clear=None):
         height, width = coordinate_shape or frame.shape[:2]
         view = frame if frame.shape[:2] == (HEIGHT, WIDTH) else cv2.resize(
             frame, (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR
@@ -1037,31 +1060,35 @@ class BrawlBallStrategy:
             if now - self._last_kick_at >= 0.85:
                 maximum_reach = _SUPER_KICK_REACH if can_super_kick else _NORMAL_KICK_REACH
                 if goal and 28 < player[1] - goal[1] <= maximum_reach:
-                    reach = min(82, goal_span / 2 - 14)
                     origin = ball_origin or player
+                    targets = tuple(goal_kick_targets(goal, goal_span, origin))
+                    extra_targets = tuple(goal_kick_targets(goal, goal_span, origin, extra=True))
 
-                    def goal_target(fraction):
-                        x = goal[0] + reach * fraction
-                        # A long cross-goal kick needs depth beyond the front of the boards.
-                        shallow = abs(origin[0] - x) >= 110 and origin[1] - goal[1] < 105
-                        return x, max(30, goal[1] - 12) if shallow else goal[1]
-
-                    targets = [goal_target(fraction) for fraction in (0, -0.5, 0.5, -0.78, 0.78, -1, 1)]
                     def teammate_clearance(target):
                         return min((_point_distance_to_path(ally, player, target)
                                     for ally in teammates), default=90)
 
-                    def shot_value(target):
-                        return (min(75, goal_clearance(target)) - abs(target[0] - goal[0]) * 0.14
-                                - math.dist(player, target) * 0.035
-                                - max(0, 47 - teammate_clearance(target)) * 0.65)
+                    def wide_shot(target):
+                        return (wide_shot_clear(from_view(player), from_view(target))
+                                and (ball_origin is None or wide_shot_clear(aim_origin, from_view(target))))
 
-                    shots = [target for target in targets if math.dist(player, target) <= _NORMAL_KICK_REACH
-                             and math.dist(origin, target) <= _NORMAL_KICK_REACH
-                             and shot_path(player, target, ball_origin)
-                             and min(goal_clearance(target), goal_clearance(target, origin)) >= 29]
-                    if shots:
-                        target = max(shots, key=shot_value)
+                    def shot_score(target, *, long=False):
+                        distance = math.dist(player, target)
+                        limit = _SUPER_KICK_REACH if long else _NORMAL_KICK_REACH
+                        if (distance > limit or long and distance <= _NORMAL_KICK_REACH
+                                or math.dist(origin, target) > limit or not shot_path(player, target, ball_origin)):
+                            return None
+                        delay = 0.235 if long else 0.16
+                        opponent = goal_clearance(target, delay=delay)
+                        friendly = teammate_clearance(target)
+                        if (min(opponent, goal_clearance(target, origin, delay=delay)) < (40 if long else 29)
+                                or long and friendly < 38):
+                            return None
+                        return goal_shot_value(player, goal, target, goal_clearance(target) if long else opponent, friendly)
+
+                    wide = wide_shot if wide_shot_clear is not None else None
+                    target = choose_goal_shot(targets, extra_targets, shot_score, wide)
+                    if target is not None:
                         distance = math.dist(player, target)
                         if distance > 189 and closest_threat >= 165 and (self.health or 0) >= 0.72:
                             approach = tuple(start + (end - start) * (1 - 158 / distance)
@@ -1072,15 +1099,8 @@ class BrawlBallStrategy:
                         return BallPlan("Chute ao gol", from_view(target), holding=True, kick=True, objective="goal",
                                         aim_origin=aim_origin)
                     if can_super_kick:
-                        long_shots = [target for target in targets
-                                      if _NORMAL_KICK_REACH < math.dist(player, target) <= _SUPER_KICK_REACH
-                                      and math.dist(origin, target) <= _SUPER_KICK_REACH
-                                      and shot_path(player, target, ball_origin)
-                                      and min(goal_clearance(target, delay=0.235),
-                                              goal_clearance(target, origin, delay=0.235)) >= 40
-                                      and teammate_clearance(target) >= 38]
-                        if long_shots:
-                            target = max(long_shots, key=shot_value)
+                        target = choose_goal_shot(targets, extra_targets, lambda point: shot_score(point, long=True), wide)
+                        if target is not None:
                             return BallPlan("Chute longo ao gol com o Super", from_view(target),
                                             holding=True, kick=True, objective="goal", super_kick=True,
                                             aim_origin=aim_origin)

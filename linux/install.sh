@@ -91,7 +91,7 @@ chmod 644 "$unit_dir/borabrawl.service"
 
 cat > "$unit_dir/borabrawl-circuit.service" <<EOF
 [Unit]
-Description=Circuito Top 3 e treino offline do BoraBrawl
+Description=Circuito Top 3 no Samsung e treino em paralelo do BoraBrawl
 
 [Service]
 Type=notify

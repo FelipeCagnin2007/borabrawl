@@ -1,6 +1,6 @@
 # Circuito Top 3 no Linux
 
-`bora-brawl circuito` inicia o painel e o treino em `http://127.0.0.1:8765`. No Mac, abra o mesmo túnel `ssh -NT borabrawl-web`. `chega-brawl` encerra a sessão. O perfil usa o diretório `circuit-top3` sob `${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl`. O painel informa o progresso comprovado e a situação do simulador. A live requer acionamento explícito.
+`bora-brawl circuito` usa a fila normal do Brawl Stars no Samsung, com o simulador em paralelo e o painel em `http://127.0.0.1:8765`. No Mac, abra o mesmo túnel `ssh -NT borabrawl-web`. `chega-brawl` encerra a sessão. O perfil usa o diretório `circuit-top3` sob `${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl`. O painel informa o progresso comprovado e a situação do simulador. A live requer acionamento explícito.
 
 ## Elenco e critérios
 
@@ -14,11 +14,11 @@
 | Caça-Estrelas | Najia, 8-Bit, Carl | Vitória, abate próprio e zero mortes em cada partida |
 | Roubo | Jessie, 8-Bit, Carl | Vitória em cada partida |
 
-O circuito continua com **Jogar de novo** enquanto o mesmo par estiver pendente e a sala aparecer também no resultado. A troca de evento preserva as séries parciais por par. Abaixo de 10%, a fila termina a partida e fecha no lobby para recarregar. Com 80% e uma leitura de bateria válida, o perfil autorizado retoma. O modo USB confirma silêncio do aparelho e display físico apagado ou brilho mínimo. O serviço recupera a captura e a fila após uma desconexão ou reinício.
+O circuito continua com **Jogar de novo** enquanto o mesmo par estiver pendente. A troca de evento preserva as séries parciais por par. Abaixo de 10%, a fila termina a partida e fecha no lobby para recarregar. Com 80% e uma leitura de bateria válida, o circuito retoma. O modo USB confirma silêncio do aparelho e display físico apagado ou brilho mínimo. O serviço recupera a captura e a fila após uma desconexão ou reinício.
 
-## Sala de teste e dados do jogo
+## Sala de teste opcional e dados do jogo
 
-A [política de jogo limpo da Supercell](https://supercell.com/en/safe-and-fair-play/) inclui automação de gameplay entre softwares proibidos em seu serviço. Para uma sessão com autorização específica para testes automatizados, configure no `circuit.env` o caminho absoluto `BORABRAWL_CIRCUIT_ROOM` para o manifesto local da sala. `BORABRAWL_CIRCUIT_VENUE` pode fixar o identificador esperado. O manifesto usa a estrutura abaixo, preenchida com os dados do ambiente autorizado.
+Quando o circuito for usado numa sala de teste específica, configure no `circuit.env` o caminho absoluto `BORABRAWL_CIRCUIT_ROOM` para o manifesto local da sala. `BORABRAWL_CIRCUIT_VENUE` pode fixar seu identificador. Use `--training-only` no serviço para executar somente a simulação. As partidas na fila normal usam o contexto `samsung-usb-matchmaking` na evidência. O manifesto da sala opcional usa esta estrutura.
 
 ```json
 {
@@ -30,7 +30,7 @@ A [política de jogo limpo da Supercell](https://supercell.com/en/safe-and-fair-
 }
 ```
 
-As regiões usam coordenadas normalizadas `[x0, y0, x1, y1]` da captura. O campo `result` é opcional. Sem seu marcador o circuito sai do resultado e confirma a sala no lobby antes da próxima partida. Antes de cada lançamento o processo verifica o app em primeiro plano, a versão e o marcador em um quadro USB recente. Durante a espera pelo ambiente, o serviço executa as duas filas de treino e monitora a bateria.
+As regiões usam coordenadas normalizadas `[x0, y0, x1, y1]` da captura. O campo `result` é opcional. Sem seu marcador o circuito sai do resultado e confirma a sala no lobby antes da próxima partida. Com um manifesto configurado, o processo verifica o app em primeiro plano, a versão e o marcador antes de cada lançamento.
 
 O catálogo público fornece nomes de skins PT/EN e mapas. O cache atualiza de uma geração consistente no lobby. Com a API oficial autenticada, o circuito cruza elenco, rotação e o resultado que corresponde unicamente à tentativa. Gols, coleta, apoio e estatísticas individuais dependem das evidências capturadas. Configurações e credenciais da conta ficam locais.
 
@@ -40,9 +40,9 @@ O serviço executa um simulador por vez, com prioridade baixa e afinidade de um 
 
 O replay reprocessa decisões gravadas e a arena reativa testa a sequência de efeitos. A arena usa geometria sintética, alcances dos kits, objetivos, arbustos como ocultação e paredes como bloqueio. Aliados e rivais reagem à posse e à pressão. Quatro equipes, gás e cubos entram nos cenários de Trio. Supers, gadgets e hipercarga usam efeitos aproximados do kit. A separação entre percepção, política e ação segue a referência [brawlstarsRL](https://github.com/jjeong-11/brawlstarsRL). As aproximações de rota e controle de espaço no Fute-Brawl também usam hipóteses observadas no [Mundial 2026, entre 5h44m30s e 5h46m](https://www.youtube.com/watch?v=CEEFBI6bI5w&t=20670s).
 
-O ciclo compara candidatos de mira, rota, tiro rápido e recuo. Após três ciclos sem ganho no mesmo par, o Optuna também combina parâmetros. As duas condições de latência usam 64 cenários reservados por par alterado. O relatório discrimina vitórias, partidas válidas, séries, contribuição, mortes, paredes, inversões e p95. Ajustes compartilhados passam pelos 21 pares, e os escopos menores cobrem evento, evento e kit, ou evento e brawler. Falhas recorrentes pedem revisão do par e priorizam cenários de treino. O *self-play* usa uma referência congelada após verificar a diferença entre o modelo e o conjunto reservado de partidas do Samsung.
+O ciclo compara candidatos de mira, rota, tiro rápido e recuo. No Fute-Brawl, também testa ângulos extras quando os chutes usuais estão bloqueados. A arena usa paredes próximas ao gol e estima interceptações nesse teste. Após três ciclos sem ganho no mesmo par, o Optuna também combina parâmetros. As duas condições de latência usam 64 cenários reservados por par alterado. O relatório discrimina vitórias, partidas válidas, séries, contribuição, mortes, paredes, inversões e p95. Ajustes compartilhados passam pelos pares afetados, e os escopos menores cobrem evento, evento e kit, ou evento e brawler. Cada partida pode alimentar mais de um cenário de treino. O *self-play* usa uma referência congelada após verificar a diferença entre o modelo e o conjunto reservado de partidas do Samsung.
 
-O treino reavalia um ajuste sobre a política vigente no Samsung e gera uma oferta apenas quando essa combinação passa. O controlador alterna braços de um ensaio no lobby autorizado e exige seis partidas comparáveis por versão e par afetado. Os ensaios ficam fora da certificação. Uma promoção guarda a política anterior e exige melhora mensurável sem regressão. A política fica fixa ao longo da série. Uma promoção de calibração invalida somente a certificação dos pares cujos parâmetros efetivos mudaram. Toda promoção, rejeição e possibilidade de reversão fica registrada em `data/circuit`.
+O treino reavalia um ajuste sobre a política vigente no Samsung e gera uma oferta após a validação. O controlador alterna as versões na fila do Samsung, com seis partidas comparáveis por versão e par afetado. Os ensaios ficam fora da certificação. Uma promoção guarda a política anterior e exige melhora mensurável sem regressão. A política fica fixa ao longo da série. Uma promoção de calibração invalida somente a certificação dos pares cujos parâmetros efetivos mudaram. Toda promoção, rejeição e possibilidade de reversão fica registrada em `data/circuit`.
 
 ```bash
 python -m tools.train_circuit --state-dir "$circuit_state/data/circuit" --cycles 1
@@ -57,7 +57,9 @@ Execute as ferramentas acima a partir de `app`, com o Python instalado pelo Bora
 
 ```bash
 python -m tools.export_circuit_episodes --synthetic \
-  --dataset borabrawl/circuit-top3-reactive-v2 --directory "$circuit_state/minari"
+  --dataset borabrawl/circuit-top3-reactive-v4 --directory "$circuit_state/minari"
 ```
 
-O monitor salva o estado a cada 30 minutos e nas transições de partida, bateria e conclusão. O painel expõe os 21 pares e o serviço gera `data/circuit/certification.json` quando as séries são comprovadas. O treino pausa se o estado detalhado atingir 2 GiB ou o disco livre cair abaixo de 5 GiB. Replays e episódios usam retenção local limitada. O repositório guarda código, configuração, testes e checkpoints desidentificados. O [checkpoint da arena reativa](circuit-reactive-checkpoint.json) registra as sementes reservadas, as regressões encontradas e o ensaio USB. O [checkpoint offline inicial](circuit-training-checkpoint.json) mantém as sementes da simulação anterior.
+O monitor salva o estado a cada 30 minutos e nas transições de partida, bateria e conclusão. O painel expõe os 21 pares e o serviço gera `data/circuit/certification.json` quando as séries são comprovadas. O treino pausa se o estado detalhado atingir 2 GiB ou o disco livre cair abaixo de 5 GiB. Replays e episódios usam retenção local limitada. O repositório guarda código, configuração, testes e checkpoints desidentificados. A rodada de Fute-Brawl com ângulos extras registrou 384 comparações pareadas e as medições de captura do Samsung. [Comparação dos ângulos de chute](circuit-goal-lanes-checkpoint.json).
+
+Os relatórios anteriores preservam as sementes reservadas e o ensaio USB de lobby. [Arena reativa](circuit-reactive-checkpoint.json), [simulação inicial](circuit-training-checkpoint.json).

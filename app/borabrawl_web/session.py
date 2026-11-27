@@ -51,7 +51,8 @@ class GameRun:
     """The existing match loop uses this control in place of the Tk window."""
 
     def __init__(self, controller, queue, available, preferred_mode="brawl-ball", *, validation=False,
-                 resume_charge=False, circuit_room=None, circuit_training=None, battery_allows_launch=None):
+                 resume_charge=False, circuit_room=None, circuit_venue=None, circuit_training=None,
+                 battery_allows_launch=None):
         self.controller = controller
         self.queue = queue
         self.available = available
@@ -69,7 +70,7 @@ class GameRun:
         self.validation = validation
         self.resume_charge = resume_charge
         self.circuit_room = circuit_room
-        self.circuit_venue = circuit_room.name if circuit_room else None
+        self.circuit_venue = circuit_venue
         self.circuit_training = circuit_training
         self.circuit_state = circuit_training.path if circuit_training else None
         self.battery_allows_launch = battery_allows_launch
@@ -218,6 +219,7 @@ class GameRun:
         return True
 
     def scan_validation_roster(self, lobby=None):
+        from circuit_rules import CIRCUIT, SELECTED
         from lobby_automation import LobbyAutomation, RosterReadError
 
         lobby = lobby or LobbyAutomation(self.controller, self)
@@ -225,22 +227,21 @@ class GameRun:
         lobby.selection_progress = lambda notice: setattr(self, "gameplay", {**self.gameplay, "notice": notice})
         lobby.selecting_brawler = True
         previous = self._verified_roster if self._roster_epoch == self.manual_epoch else ()
+        options = {"required": SELECTED} if self.circuit_venue else {}
         try:
             try:
-                roster = lobby.scan_owned_brawlers(previous=previous)
+                roster = lobby.scan_owned_brawlers(previous=previous, **options)
             except RosterReadError as error:
                 if self.should_stop() or self.should_pause() or self.finishing_for_battery:
                     raise
                 LOG.warning("Repetindo a conferência do elenco: %s", error)
-                roster = lobby.scan_owned_brawlers(previous=previous)
+                roster = lobby.scan_owned_brawlers(previous=previous, **options)
         finally:
             lobby.selecting_brawler = False
             lobby.selection_progress = previous_reporter
         verified_roster = roster
         saved = {normalize_brawler_name(row["brawler"]): row for row in self.queue}
         if self.circuit_venue:
-            from circuit_rules import CIRCUIT, SELECTED
-
             roster = tuple(name for name in SELECTED if name in roster)
             criteria = CIRCUIT
         else:
@@ -250,7 +251,7 @@ class GameRun:
         save_queue_data(queue)
         player = getattr(lobby, "inventory_player", "")
         write_state_json(resolve_project_path("data/validation_roster.json"),
-                         {"brawlers": list(roster), "game_build": self.controller.game_build, "criteria": criteria,
+                         {"brawlers": list(verified_roster), "game_build": self.controller.game_build, "criteria": criteria,
                           "player": player if isinstance(player, str) else ""})
         self.queue = queue
         self._verified_roster, self._roster_epoch = verified_roster, self.manual_epoch
@@ -293,7 +294,8 @@ class GameRun:
 
 
 class Session:
-    def __init__(self, controller, *, live_service=None, validation=False, circuit=False, circuit_room=None):
+    def __init__(self, controller, *, live_service=None, validation=False, circuit=False, circuit_room=None,
+                 circuit_matchmaking=False):
         self.controller = controller
         self.available = threading.Event()
         self.closing = threading.Event()
@@ -303,17 +305,19 @@ class Session:
         self._detail = "Procurando o Samsung pela USB."
         self._game_opened = False
         self._silenced = False
-        self._standby = bool(circuit and not circuit_room)
+        self.circuit_venue = circuit_room.name if circuit_room else "samsung-usb-matchmaking" if circuit_matchmaking else None
+        self._standby = bool(circuit and not self.circuit_venue)
         self._battery = None
         self._battery_read_at = None
         self._next_battery_at = 0.0
+        self._capture_sample = None
+        self._capture_fps = None
         self._shutdown = None
         self._shutdown_state = ""
         self._live_service = live_service if live_service is not None else LiveService()
         self.circuit, self.circuit_room = circuit, circuit_room
-        self.circuit_venue = circuit_room.name if circuit_room else None
         self.validation = validation or circuit
-        self._circuit_start = bool(circuit and circuit_room)
+        self._circuit_start = bool(circuit and self.circuit_venue)
         self.circuit_training = None
         self._charge_path = Path(resolve_project_path("data/validation_charge.json"))
         self._charge_wait = self.validation and self._charge_path.is_file()
@@ -338,8 +342,8 @@ class Session:
             if self._saved_validation["done"] == self._saved_validation["total"]:
                 self._standby, self._circuit_start = True, False
                 self._detail = "Todas as séries do circuito foram confirmadas."
-            elif not circuit_room:
-                self._detail = "Treino offline ativo. A validação em partidas aguarda um ambiente autorizado."
+            elif not self.circuit_venue:
+                self._detail = "Circuito em modo de treino offline."
         elif validation:
             from validation_campaign import saved_progress
 
@@ -479,17 +483,31 @@ class Session:
         if self.circuit_training is not None:
             run = self.run
             playing = bool(run and run.phase == "running" and run.game_state == "match")
-            metrics = (read_metrics(self.metrics) or {}) if playing else {}
             sample = (run.gameplay.get("reaction_live") or {}) if playing else {}
+            fresh_capture = self._sample_capture_rate(now)
             validation = (run.gameplay.get("validation") if run else None) or self._saved_validation
             completed = validation["done"] == validation["total"] and (not run or run.phase == "stopped")
-            self.circuit_training.tick(playing=playing, fps=metrics.get("feed_fps"), p95=sample.get("p95"),
-                                       connected=self.available.is_set(), complete=completed)
+            self.circuit_training.tick(playing=playing, fps=self._capture_fps, p95=sample.get("p95"),
+                                       connected=self.available.is_set() and fresh_capture, complete=completed)
             self.circuit_training.checkpoint(phone=self._phone, battery=self._battery.percent if self._battery else None,
                                              phase="complete" if completed else run.phase if run else "standby",
                                              validation=validation, venue=bool(self.circuit_venue),
                                              last_match=run.gameplay.get("last_attempt") if run else None,
                                              note=run.gameplay.get("notice") or self._detail if run else self._detail)
+
+    def _sample_capture_rate(self, now):
+        frame = self.controller.latest()
+        if not frame or frame.game is None:
+            self._capture_sample = self._capture_fps = None
+            return False
+        sample = self._capture_sample
+        if sample is None or sample[0] != frame.geometry:
+            self._capture_sample = (frame.geometry, frame.number, now)
+            self._capture_fps = None
+        elif now - sample[2] >= .8:
+            self._capture_fps = (frame.number - sample[1]) / (now - sample[2])
+            self._capture_sample = (frame.geometry, frame.number, now)
+        return time.time() - frame.timestamp <= 1.0
 
     def _circuit_can_queue(self):
         sample, read_at = self._battery, self._battery_read_at
@@ -657,6 +675,7 @@ class Session:
                 "ips": metrics.get("ips"),
                 "game_state": format_state_label(self.run.game_state) if self.run and self.run.game_state else None,
                 "feed_fps": metrics.get("feed_fps"),
+                "capture_fps": self._capture_fps,
                 "match_intent": (metrics.get("session") or {}).get("match_intent", ""),
                 "ball_strategy": (metrics.get("session") or {}).get("ball_strategy", ""),
                 "gameplay": gameplay,
@@ -774,7 +793,7 @@ class Session:
         if self.validation and self.run:
             self._saved_validation = self.run.gameplay.get("validation", self._saved_validation)
         delete_metrics(self.metrics)
-        circuit = (dict(circuit_room=self.circuit_room, circuit_training=self.circuit_training,
+        circuit = (dict(circuit_room=self.circuit_room, circuit_venue=self.circuit_venue, circuit_training=self.circuit_training,
                         battery_allows_launch=self._circuit_can_queue) if self.circuit else {})
         self.run = GameRun(self.controller, queue, self.available, setup["mode"],
                            validation=self.validation, resume_charge=resume_charge, **circuit)
@@ -787,7 +806,7 @@ class Session:
             if action == "start":
                 self._require_stopped()
                 if self.circuit and not self.circuit_venue:
-                    raise Conflict("O treino está disponível. Partidas exigem um ambiente autorizado.")
+                    raise Conflict("O circuito está em modo de treino offline.")
                 if self._shutdown is not None:
                     raise Conflict("Aguarde o encerramento da live por bateria baixa.")
                 if self.validation:

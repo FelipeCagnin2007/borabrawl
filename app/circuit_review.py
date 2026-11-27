@@ -8,36 +8,43 @@ from circuit_rules import BALL, CIRCUIT, GEMS, qualifying_failure
 from gameplay_review import read_records
 
 
-def diagnose(row):
+def diagnoses(row):
     mode = row.get("mode")
     if row.get("started") is False:
-        return ("lobby", "lancamento_sem_partida")
+        return [("lobby", "lancamento_sem_partida")]
     reason = qualifying_failure(mode, row)
     if row.get("confirmed") is not True or "inconclusiv" in reason:
-        return ("leitura", "evidencia_incompleta")
+        return [("leitura", "evidencia_incompleta")]
     combat = row.get("combat") or {}
     powers = row.get("powers") or {}
     supers = row.get("supers") or {}
     latency = (row.get("gesture_ms") or {}).get("p95")
+    issues = []
     if type(latency) is int and latency > 300:
-        return ("gesto", "latencia_alta")
+        issues.append(("gesto", "latencia_alta"))
     if combat.get("route_changes", 0) >= 3:
-        return ("movimentacao", "rota_repetida")
+        issues.append(("movimentacao", "rota_repetida"))
     if combat.get("shots_held_for_wall", 0) >= 4:
-        return ("movimentacao", "linha_bloqueada")
+        issues.append(("movimentacao", "linha_bloqueada"))
     if mode == BALL and combat.get("possessions") and row.get("own_goals") == 0:
-        return ("decisao", "posse_sem_gol")
+        issues.append(("decisao", "posse_sem_gol"))
+        if combat.get("ball_goal"):
+            issues.append(("decisao", "chute_sem_gol"))
     if supers.get("charges", 0) >= 2 and not supers.get("consumed"):
-        return ("decisao", "super_sem_uso")
+        issues.append(("decisao", "super_sem_uso"))
     if powers.get("gadget_ready", 0) >= 1 and powers.get("gadget_unconfirmed", 0) >= 1 and not powers.get("gadget_consumed"):
-        return ("decisao", "gadget_sem_uso")
+        issues.append(("decisao", "gadget_sem_uso"))
     if (row.get("statistics") or {}).get("deaths") or row.get("respawns_seen"):
-        return ("decisao", "morte")
+        issues.append(("decisao", "morte"))
     if mode == GEMS and row.get("own_gems_collected") == 0:
-        return ("decisao", "coleta_ausente")
+        issues.append(("decisao", "coleta_ausente"))
     if reason:
-        return ("resultado", reason)
-    return None
+        issues.append(("resultado", reason))
+    return issues
+
+
+def diagnose(row):
+    return next(iter(diagnoses(row)), None)
 
 
 def _percentile(values, fraction):
@@ -54,11 +61,12 @@ def review_device(history, *, limit=55):
     for row in rows:
         if row.get("confirmed") is True and row.get("started") is True:
             confirmed += 1
-        if cause := diagnose(row):
+        if issues := diagnoses(row):
             pair = f"{row['mode']}/{row['brawler']}"
-            failures[cause[1]] += 1
+            causes = [cause for _, cause in issues]
+            failures.update(causes)
             pairs[pair] += 1
-            by_pair.setdefault(pair, Counter())[cause[1]] += 1
+            by_pair.setdefault(pair, Counter()).update(causes)
         for percentile, values in delays.items():
             value = (row.get("gesture_ms") or {}).get(percentile)
             if type(value) is int and value >= 0:
