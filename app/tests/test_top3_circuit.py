@@ -25,7 +25,7 @@ from borabrawl_web.circuit_training import CircuitTraining
 from gameplay_review import MatchReview, MatchSlot, read_records, result_matches
 from tools.train_circuit import extra_cycle, run_cycle
 from showdown_trio import _supported_finish
-from usb_events import _is_mode
+from usb_events import _is_mode, _new_trophy_card
 from usb_rotation import UsbRotation
 
 
@@ -60,6 +60,19 @@ class CircuitTests(unittest.TestCase):
         self.assertTrue(_is_mode("Zona Estratégica", ZONE))
         self.assertFalse(_is_mode("Nocaute 5v5", KNOCKOUT))
         self.assertFalse(result_matches(HEIST, "1st"))
+
+    def test_only_reveals_full_yellow_event_cards_in_the_active_trophy_tab(self):
+        frame = np.zeros((456, 960, 3), dtype=np.uint8)
+        tab = (430, 434)
+        candidate = (441, 173)
+        label = {"text": "NOVO!", "box": {"center": candidate}}
+        frame[135:214, 380:501] = (253, 209, 32)
+        self.assertIsNone(_new_trophy_card(frame, tab, [label]))
+        frame[431:437, 405:452] = (252, 203, 39)
+        self.assertEqual(_new_trophy_card(frame, tab, [label]), candidate)
+        frame[135:214, 380:501] = 0
+        frame[168:177, 419:464] = (253, 209, 32)
+        self.assertIsNone(_new_trophy_card(frame, tab, [label]))
 
     def test_individual_evidence_and_both_modes_that_only_require_winning(self):
         by_mode = dict((mode, MatchSlot(spec.brawlers[0], mode)) for mode, spec in EVENTS.items())

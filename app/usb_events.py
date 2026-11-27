@@ -67,6 +67,30 @@ def _trophy_tab(frame):
     return None
 
 
+def _new_trophy_card(frame, tab, labels):
+    if tab is None:
+        return None
+    height, width = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_RGB2HSV)
+
+    def yellow(center, width_ratio, height_ratio):
+        x, y = map(round, center)
+        w, h = round(width * width_ratio), round(height * height_ratio)
+        crop = hsv[max(0, y - h):y + h, max(0, x - w):x + w]
+        return cv2.inRange(crop, (15, 105, 155), (40, 255, 255)).mean() / 255 if crop.size else 0
+
+    if yellow(tab, .034, .019) < .07:
+        return None
+    for item in labels:
+        center = item["box"]["center"]
+        token = _text(item["text"])
+        new = token in {"NEW", "NUEVO"} or token.startswith("NOVO") and len(token) <= 5
+        # The reveal banner fills the card. A small NEW badge elsewhere does not.
+        if new and item.get("confidence", 1) >= .25 and yellow(center, .041, .059) >= .48:
+            return center
+    return None
+
+
 class EventMenu:
     def __init__(self, controller, interrupted):
         self.controller = controller
@@ -98,7 +122,7 @@ class EventMenu:
             if not self._wait(0.58):
                 return None
         grouped = False
-        for page in range(7):
+        for page in range(10):
             if self.interrupted():
                 return None
             frame = self.controller.screenshot()
@@ -130,6 +154,11 @@ class EventMenu:
                     if self._wait(0.64):
                         continue
                     return None
+            if not grouped and (unopened := _new_trophy_card(frame, tab, entries)) is not None:
+                self.controller.click(*unopened)
+                if self._wait(0.58):
+                    continue
+                return None
             if grouped:
                 if not self._wait():
                     return None
@@ -139,7 +168,7 @@ class EventMenu:
             known_card = any(_is_mode(item["text"], candidate) for item in labels for candidate in _LABELS)
             if tab is None and not heading and not known_card:
                 break
-            if page < 6:
+            if page < 9:
                 # Keep adjacent cards in view even if the carousel coasts after release.
                 self.controller.swipe(width * 0.72, height * 0.50, width * 0.38, height * 0.50, duration=0.42)
                 if not self._wait():
