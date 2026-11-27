@@ -22,6 +22,9 @@ def diagnoses(row):
     supers = row.get("supers") or {}
     latency = (row.get("gesture_ms") or {}).get("p95")
     issues = []
+    area = row.get("area_hazard") or {}
+    if area.get("deaths", 0) or area.get("exposure_ms", 0) >= 750:
+        issues.append(("movimentação", "dano_em_area"))
     if type(latency) is int and latency > 300:
         issues.append(("gesto", "latencia_alta"))
     if combat.get("route_changes", 0) >= 3:

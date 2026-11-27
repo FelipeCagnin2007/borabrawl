@@ -19,7 +19,7 @@ SLOTS = tuple(MatchSlot(name, mode) for mode, spec in EVENTS.items() for name in
 @lru_cache(maxsize=1)
 def engine_revision():
     root = Path(__file__).parent
-    files = ("circuit_rules.py", "circuit_objectives.py", "brawl_ball_control.py", "brawl_ball.py",
+    files = ("circuit_rules.py", "circuit_objectives.py", "circuit_hazards.py", "brawl_ball_control.py", "brawl_ball.py",
              "brawl_ball_combat.py", "showdown_trio.py", "brawler_tactics.py", "phone_goals.py",
              "stage_manager.py", "play.py", "circuit_vision.py", "phone_powers.py")
     from hashlib import sha256
@@ -79,7 +79,7 @@ def reports(rows, *, game=None, venue=None, engine=None, policy=None):
             result["failure"] = "Série de uma calibração anterior"
             streak.clear()
             continue
-        compatibility = (row.get("strategy"), row.get("loadout"), row.get("game_build"), row.get("venue"))
+        compatibility = (row.get("engine"), row.get("strategy"), row.get("loadout"), row.get("game_build"), row.get("venue"))
         if streak and streak[-1]["compatibility"] != compatibility:
             streak.clear()
         streak.append({"compatibility": compatibility, "row": row})
@@ -100,7 +100,8 @@ def reports(rows, *, game=None, venue=None, engine=None, policy=None):
 
 def _proof(row):
     fields = ("attempt_id", "completed_at", "map", "mode", "brawler", "strategy", "result", "own_goals",
-              "own_gems_collected", "gem_support", "statistics", "respawns_seen", "evidence", "loadout")
+              "own_gems_collected", "gem_support", "statistics", "respawns_seen", "evidence", "loadout",
+              "engine", "policy_version", "game_build", "venue")
     return {key: row[key] for key in fields if key in row}
 
 
@@ -116,16 +117,34 @@ def progress_payload(results, active=None, unavailable=()):
                       for slot in SLOTS]}
 
 
+def _round_reports(rows, *, venue, engine, policy, training_round, game=None):
+    if training_round:
+        rows = [row for row in rows if row.get("training_round") in (None, training_round)]
+    active = reports(rows, game=game, venue=venue, engine=engine, policy=policy)
+    if not training_round:
+        return active
+    completed = reports(rows, venue=venue)
+    for slot, previous in completed.items():
+        if previous["best"] == SERIES_LENGTH and active[slot]["best"] != SERIES_LENGTH:
+            active[slot].update(best=SERIES_LENGTH, current=SERIES_LENGTH, streak=[], failure="",
+                                proof=previous["proof"], matches=previous["matches"], wins=previous["wins"],
+                                qualifying=previous["qualifying"])
+    return active
+
+
 def saved_circuit_progress(history, venue=None, state=None):
     policy = active_policy(Path(state)) if state is not None else None
-    return progress_payload(reports(read_records(history), venue=venue, engine=engine_revision(), policy=policy))
+    round_id = read_json(Path(state) / "round.json", {}).get("id") if state is not None else None
+    return progress_payload(_round_reports(read_records(history), venue=venue, engine=engine_revision(),
+                                           policy=policy, training_round=round_id))
 
 
 class CircuitCampaign:
-    def __init__(self, review, *, game_build, venue, policy_path):
+    def __init__(self, review, *, game_build, venue, policy_path, training_round=None):
         self.review, self.game_build, self.venue = review, game_build, venue
         self.session_key = uuid4().hex
         self.policy_path = Path(policy_path)
+        self.training_round = training_round
         self.trial = self.trial_policy = None
         self._set_trial(read_trial(self.policy_path.parent))
         self.path = review.path.with_name("circuit_attempt.json")
@@ -151,8 +170,8 @@ class CircuitCampaign:
                     break
 
     def _refresh(self):
-        self.results = reports(self.review.rows, game=self.game_build, venue=self.venue, engine=self.engine,
-                               policy=active_policy(self.policy_path.parent))
+        self.results = _round_reports(self.review.rows, game=self.game_build, venue=self.venue, engine=self.engine,
+                                      policy=active_policy(self.policy_path.parent), training_round=self.training_round)
 
     def _set_trial(self, trial):
         self.trial, self.trial_policy = trial, None
@@ -160,7 +179,11 @@ class CircuitCampaign:
             root = self.policy_path.parent
             self.trial_policy = candidate_policy(root, trial["candidate"]) if trial["group"] == "candidate" else active_policy(root)
 
-    def refresh_trial(self, available_modes):
+    def refresh_trial(self, available_modes, *, allowed=True):
+        if not allowed:
+            self._set_trial(None)
+            self._refresh()
+            return None
         root = self.policy_path.parent
         manual = read_trial(root)
         if manual:
@@ -232,7 +255,7 @@ class CircuitCampaign:
                         "map_id": event.map_id, "validation": True, "game_build": self.game_build, "venue": self.venue,
                         "engine": self.engine, "strategy": revision([self.engine, asdict(tuning)]),
                         "tuning": asdict(tuning), "loadout": loadout, "skin": skin, "launch": "reserved",
-                        "started_trophies": trophies, "session": self.session_key}
+                        "started_trophies": trophies, "session": self.session_key, "training_round": self.training_round}
         if self.trial:
             self.pending["trial"] = self.trial
         save_json(self.path, self.pending)
@@ -279,7 +302,8 @@ class CircuitCampaign:
         if self.active in self.results and self.results[self.active]["current"] == 1:
             self.review.append({"attempt_id": uuid4().hex, "circuit": CIRCUIT, "boundary": True, "source": "device",
                                 "mode": self.active.mode, "brawler": self.active.brawler, "engine": self.engine,
-                                "game_build": self.game_build, "venue": self.venue, "completed_at": time.time()})
+                                "game_build": self.game_build, "venue": self.venue, "completed_at": time.time(),
+                                "training_round": self.training_round})
             self._refresh()
 
     def set_roster(self, names):

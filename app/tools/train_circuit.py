@@ -42,6 +42,8 @@ def _metrics(outcomes, mode=None):
             "qualified": sum(item.qualified for item in outcomes), "score": sum(item.score for item in outcomes),
             "series": consecutive, "objectives": objectives,
             "deaths": sum(item.deaths for item in outcomes), "blocked": sum(item.blocked for item in outcomes),
+            "area_exposure_ms": sum(getattr(item, "area_exposure_ms", 0) for item in outcomes),
+            "area_deaths": sum(getattr(item, "area_deaths", 0) for item in outcomes),
             "turns": sum(item.turns for item in outcomes), "reaction_ms": latencies[math.ceil(len(latencies) * .95) - 1],
             "goals": sum(item.goals for item in outcomes), "gems": sum(item.gems for item in outcomes),
             "kills": sum(item.kills for item in outcomes)}
@@ -68,7 +70,13 @@ def _regression(reference, candidate):
             or candidate["qualified"] < reference["qualified"] or candidate["wins"] < reference["wins"]
             or candidate["score"] < reference["score"] or candidate["deaths"] > reference["deaths"]
             or candidate["blocked"] > reference["blocked"] or candidate["turns"] > reference["turns"]
+            or candidate.get("area_deaths", 0) > reference.get("area_deaths", 0)
             or candidate["reaction_ms"] > reference["reaction_ms"])
+
+
+def _gain(reference, candidate):
+    return (candidate["score"] - reference["score"],
+            reference.get("area_exposure_ms", 0) - candidate.get("area_exposure_ms", 0))
 
 
 def _confirmation_batches(start, samples, frame_delay_ms):
@@ -184,7 +192,7 @@ def _field_offer(state, accepted, focus, evaluate, batches):
         if any(_regression(row["reference"], row["candidate"]) for row in comparison):
             return None
         checks[f"{slot.mode}/{slot.brawler}"] = comparison
-    if not any(row["candidate"]["score"] > row["reference"]["score"]
+    if not any(_gain(row["reference"], row["candidate"]) > (0, 0)
                for row in checks[f"{focus.mode}/{focus.brawler}"]):
         return None
     version = revision(candidate)
@@ -259,7 +267,7 @@ def _run(state, *, samples, history, pool=None):
             if low <= value <= high:
                 metrics = evaluate(focus, replace(reference, **{name: value}), search_seeds)
                 report_candidates.append({"parameter": name, "value": value, "search_score": metrics["score"]})
-                if metrics["score"] > base_training["score"] and not _regression(base_training, metrics):
+                if _gain(base_training, metrics) > (0, 0) and not _regression(base_training, metrics):
                     candidates.append((metrics["score"], {name: value}))
     stagnation = {} if arena_changed else previous.get("stagnation", {})
     extra_options, used_optuna = (_combination_candidates(reference, lambda tuning: evaluate(focus, tuning, search_seeds),
@@ -287,7 +295,7 @@ def _run(state, *, samples, history, pool=None):
             attempt = {**detail, "scope": kind, "regressions": failed,
                        "holdout_delta": proposed[focus]["score"] - baseline[focus]["score"]}
             report_candidates.append(attempt)
-            if failed or proposed[focus]["score"] <= baseline[focus]["score"]:
+            if failed or _gain(baseline[focus], proposed[focus]) <= (0, 0):
                 continue
             confirmation = {}
             confirmation_failed = []
@@ -301,9 +309,11 @@ def _run(state, *, samples, history, pool=None):
                 if any(_regression(check["baseline"], check["candidate"]) for check in checks):
                     confirmation_failed.append(key)
             checked_focus = confirmation[f"{focus.mode}/{focus.brawler}"]
-            delta = sum(check["candidate"]["score"] - check["baseline"]["score"] for check in checked_focus)
-            attempt.update(confirmation_delta=delta, confirmation_regressions=confirmation_failed)
-            if confirmation_failed or delta <= 0:
+            gains = [_gain(check["baseline"], check["candidate"]) for check in checked_focus]
+            delta, area_saved = (sum(values) for values in zip(*gains))
+            attempt.update(confirmation_delta=delta, confirmation_area_saved_ms=area_saved,
+                           confirmation_regressions=confirmation_failed)
+            if confirmation_failed or (delta, area_saved) <= (0, 0):
                 continue
             accepted = {**detail, "scope": kind, "previous": revision(policy),
                         "baseline": {f"{slot.mode}/{slot.brawler}": baseline[slot] for slot in SLOTS},
@@ -423,17 +433,18 @@ def _search_pair(mode, name, tuning, seeds, heldout, confirmation_batches, *, fr
     candidates.extend(replace(tuning, **changes) for _, changes in combinations)
     for candidate in candidates:
         compare = evaluate(candidate, seeds)
-        if compare["score"] <= baseline["score"] or _regression(baseline, compare):
+        if _gain(baseline, compare) <= (0, 0) or _regression(baseline, compare):
             continue
         potential = evaluate(candidate, heldout)
-        if potential["score"] <= update["score"] or _regression(base_holdout, potential):
+        if _gain(update, potential) <= (0, 0) or _regression(base_holdout, potential):
             continue
         if base_confirmation is None:
             base_confirmation = [evaluate(tuning, batch, delay) for batch, delay in confirmation_batches]
         confirmed = [evaluate(candidate, batch, delay) for batch, delay in confirmation_batches]
         comparisons = tuple(zip(base_confirmation, confirmed))
+        gains = [_gain(base, new) for base, new in comparisons]
         if (any(_regression(base, new) for base, new in comparisons)
-                or sum(new["score"] - base["score"] for base, new in comparisons) <= 0):
+                or tuple(sum(values) for values in zip(*gains)) <= (0, 0)):
             continue
         approved, update, approved_confirmation = candidate, potential, confirmed
     return {"baseline": base_holdout, "candidate": update, "promoted": asdict(approved) if approved else None,

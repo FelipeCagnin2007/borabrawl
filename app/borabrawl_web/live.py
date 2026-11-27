@@ -369,7 +369,13 @@ def main():
             if args.profile not in PROFILES:
                 parser.error("Use o perfil 720p ou 480p.")
             if WORKER_READY_FD not in os.environ:
-                return supervise_encoder([sys.executable, "-B", "-u", "-m", "borabrawl_web.live", *sys.argv[1:]])
+                import fcntl
+                from .operations import LIVE_LOCK
+
+                args.state_dir.mkdir(parents=True, exist_ok=True)
+                with (args.state_dir / LIVE_LOCK).open("a", encoding="utf-8") as lock:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+                    return supervise_encoder([sys.executable, "-B", "-u", "-m", "borabrawl_web.live", *sys.argv[1:]])
             asyncio.run(run(load_key(args.key_file), args.port, phone, args.profile, args.state_dir / "logs/live_health.json"))
     except (LiveError, LiveAudioError) as error:
         LOG.error("%s", error)

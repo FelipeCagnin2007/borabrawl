@@ -28,6 +28,9 @@ const lobbyNames = {
   phone_dialog: 'Resolver diálogo', result_to_lobby: 'Voltar ao lobby', result_to_play: 'Do resultado ao próximo Jogar',
   resource_reward: 'Recompensa',
   reward_unlock: 'Desbloqueio', trophy_reward: 'Recompensa de troféus', daily_star_drop: 'Starr Drop diário',
+  brawler_route: 'Escolha por busca ou grade', grid_settled: 'Abertura e rolagem da grade',
+  star_drop: 'Starr Drop', nova_star_drop: 'Starr Nova', phone_login_error: 'Falha de login',
+  phone_connecting: 'Reconectando ao jogo', brawler_selection: 'Seleção de brawler', event_selection: 'Seleção de evento',
 };
 let status = {};
 let setup = {};
@@ -686,7 +689,36 @@ function renderTraining() {
     + ' · sem treino ' + value(impact.without_training?.samples || 0);
 }
 
+function renderBotHealth(health) {
+  ui['bot-health'].hidden = !health;
+  if (!health) return;
+  const incident = health.incident;
+  const action = health.last_action;
+  const backup = health.backup || {};
+  const stages = {blocked: 'Aguardando recuperação', reopening: 'Reabrindo o jogo', recovered: 'Recuperado'};
+  const backupLabels = {waiting_live: 'Aguardando fim da live', storage: 'Aguardando espaço',
+    retry: 'Nova tentativa pendente', published: 'Publicado', up_to_date: 'Atualizado'};
+  const telegramLabels = {ready: 'Pareado', retry: 'Envio pendente', unpaired: 'Aguardando pareamento'};
+  displayMetrics(ui['bot-health-metrics'], [
+    ['Recuperação', stages[incident?.phase] || (health.screen ? 'Verificando tela' : 'Em espera')],
+    ['Tela observada', lobbyNames[health.screen] || health.screen || '—'],
+    ['Sem avanço', health.screen ? value(health.seconds, ' s') : '—'],
+    ['Tentativas locais', value(health.retries)],
+    ['Telegram', telegramLabels[health.telegram] || '—'],
+    ['Backup diário', backupLabels[backup.state] || 'Aguardando'],
+  ]);
+  ui['bot-health-note'].textContent = [incident?.detail,
+    action ? 'Última ação confirmada · ' + (lobbyNames[action.action] || action.action) + ' · ' + value(action.seconds, ' s') : '',
+    backup.confirmed_at ? 'GitHub · ' + datetime.format(new Date(backup.confirmed_at * 1000)) : ''].filter(Boolean).join(' · ');
+  const history = (health.recent || []).slice().reverse();
+  ui['bot-health-history'].hidden = !history.length;
+  ui['bot-health-incidents'].replaceChildren(...history.map(row =>
+    node('li', [datetime.format(new Date(row.at * 1000)), '#' + row.id,
+      stages[row.phase] || row.phase, lobbyNames[row.screen] || row.screen, row.detail].filter(Boolean).join(' · '))));
+}
+
 function renderStatus() {
+  renderBotHealth(status.lobby_health);
   const ready = online && status.phone === 'ready';
   const game = status.gameplay || {};
   const live = status.live || {};
@@ -770,7 +802,14 @@ async function refreshPerformance() {
       ['Abates / mortes', summary.stat_matches ? value(summary.kills) + ' / ' + value(summary.deaths) : '—'],
       ['Super / acessório / hiper', [summary.supers, summary.gadgets, summary.hypercharges].map(count => value(count)).join(' / ')],
       ['Gesto p95', value(summary.reaction_ms, ' ms')],
+      ['Exposição a áreas', summary.area_samples ? value(summary.area_exposure_ms / 1000, ' s') : '—'],
+      ['Saída de áreas p95', value(summary.area_escape_p95, ' ms')],
     ]);
+    const areaPairs = (data.pairs || []).filter(item => item.area_samples);
+    ui['area-report'].hidden = !areaPairs.length;
+    ui['area-rows'].replaceChildren(...areaPairs.map(item =>
+      tableRow(characterLabel(item.brawler, item.mode), value(item.area_samples),
+        value(item.area_exposure_ms / 1000, ' s'), value(item.area_deaths), value(item.area_escape_p95, ' ms'))));
     ui['performance-empty'].hidden = !!data.recent.length;
     ui['results-table'].hidden = !data.recent.length;
     const expanded = new Set([...ui['performance-rows'].querySelectorAll('details[open]')].map(item => item.dataset.match));
@@ -796,7 +835,8 @@ async function refreshPerformance() {
     ui['lobby-empty'].hidden = !!data.lobby.length;
     ui['lobby-table'].hidden = !data.lobby.length;
     ui['lobby-rows'].replaceChildren(...data.lobby.map(item => tableRow(lobbyNames[item.action] || item.action,
-      item.confirmed + ' / ' + item.samples, value(item.seconds_p95, ' s'))));
+      item.confirmed + ' / ' + item.samples + (item.unavailable ? ' · ' + item.unavailable + ' fora da rotação' : ''),
+      value(item.seconds_p95, ' s'))));
   } catch (error) {
     if (request === performanceRequest && activeTab === 'performance') feedback(error.message, true);
   }

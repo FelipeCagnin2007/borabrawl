@@ -12,7 +12,8 @@ KINDS = {name: index for index, name in enumerate((
 ))}
 INFO_DEFAULTS = {"latency_ms": -1, "health_delta": 0, "score_delta": 0, "ammo_delta": 0,
                  "enemy_health_delta": 0, "executed": -1, "frame_id": -1, "elapsed_ms": 0,
-                 "line_blocked": 0, "confidence": 0}
+                 "line_blocked": 0, "confidence": 0, "area_dx": 0., "area_dy": 0., "area_radius": 0.,
+                 "area_confidence": 0., "area_count": 0, "area_inside": 0, "area_escape": 0}
 
 
 def observation(view):
@@ -41,7 +42,7 @@ class EpisodeRecorder:
         self.frames = []
 
     def sample(self, view, decision, timestamp, *, sent, movement, latency, executed=None, frame_id=-1,
-               line_blocked=False):
+               line_blocked=False, hazards=(), area_step=False):
         if len(self.frames) >= self.limit or timestamp <= self.last or not sent and timestamp - self.last < .22:
             return
         self.last = timestamp
@@ -56,6 +57,13 @@ class EpisodeRecorder:
         info = {"latency_ms": max(-1, int(latency)), "executed": KINDS.get(executed or decision.action, 0) if sent else -1,
                 "frame_id": frame_id, "elapsed_ms": round((timestamp - self.started) * 1000),
                 "line_blocked": int(line_blocked), "confidence": confidence(state)}
+        area = min(hazards, key=lambda zone: math.dist((x, y), zone.center) - zone.radius, default=None)
+        info.update(area_count=len(hazards), area_escape=int(area_step), area_dx=0., area_dy=0., area_radius=0.,
+                    area_confidence=0., area_inside=0)
+        if area is not None:
+            info.update(area_dx=(area.center[0] - x) / 960, area_dy=(area.center[1] - y) / 456,
+                        area_radius=area.radius / 960, area_confidence=area.confidence,
+                        area_inside=int(math.dist((x, y), area.center) < area.radius))
         self.frames.append((state, vector, info))
 
     def payload(self, metadata, *, won=False, confirmed=False):

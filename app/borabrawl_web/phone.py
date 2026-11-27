@@ -261,6 +261,12 @@ class UsbController(WindowController):
             if "mResumedActivity:" in line or "topResumedActivity=" in line
         )
 
+    def game_process_exists(self):
+        # Foreground loss can be a popup or a system transition. pidof only
+        # authorizes reopening an app that has actually exited.
+        result = self._shell("pidof", self.brawl_stars_package, timeout=3)
+        return any(part.isdecimal() for part in result.split())
+
     def is_game_visible(self):
         try:
             focus = self._shell("dumpsys", "window", "displays", timeout=2)

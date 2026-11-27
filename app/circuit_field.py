@@ -75,8 +75,12 @@ def _metrics(rows, mode):
     contributions = sum((row.get(objective) or 0) if objective else
                         ((row.get("statistics") or {}).get("eliminations") or 0) if mode in {TRIO, BOUNTY, KNOCKOUT} else 0
                         for row in rows)
+    area = [row["area_hazard"] for row in rows if isinstance(row.get("area_hazard"), dict)]
     return {"matches": len(rows), "qualified": sum(valid), "series": series, "objective": contributions,
             "wins": sum(won(mode, row["result"]) for row in rows),
+            "area_samples": len(area), "area_encounters": sum(item.get("encounters", 0) for item in area),
+            "area_exposure_ms": sum(item.get("exposure_ms", 0) for item in area),
+            "area_deaths": sum(item.get("deaths", 0) for item in area),
             "deaths": sum(max(row.get("respawns_seen") or 0, (row.get("statistics") or {}).get("deaths") or 0) for row in rows),
             "gesture_p95": median(latency) if len(latency) == len(rows) and latency else None}
 
@@ -97,12 +101,18 @@ def compare_candidate(state, history, candidate, *, samples=TRIAL_SAMPLES, conte
         baseline = _metrics([pair[0] for pair in matches], slot.mode)
         trial = _metrics([pair[1] for pair in matches], slot.mode)
         outcomes = ("qualified", "wins", "series", "objective")
+        comparable_area = len(matches) >= samples and baseline["area_samples"] == trial["area_samples"] == len(matches)
         passed = (len(matches) >= samples and baseline["gesture_p95"] is not None and trial["gesture_p95"] is not None
                   and trial["gesture_p95"] <= baseline["gesture_p95"] and trial["deaths"] <= baseline["deaths"]
+                  and (not comparable_area or trial["area_deaths"] <= baseline["area_deaths"])
                   and all(trial[key] >= baseline[key] for key in outcomes))
         checks.append({"mode": slot.mode, "brawler": slot.brawler, "reference": baseline, "candidate": trial, "passed": passed})
-    improved = any(check["passed"] and any(check["candidate"][key] > check["reference"][key]
-                   for key in ("qualified", "wins", "series", "objective")) for check in checks)
+    improved = any(check["passed"] and (
+        any(check["candidate"][key] > check["reference"][key] for key in ("qualified", "wins", "series", "objective"))
+        or check["reference"]["area_samples"] == check["candidate"]["area_samples"] == check["reference"]["matches"]
+        and check["reference"]["area_encounters"] >= 5
+        and check["candidate"]["area_exposure_ms"] < .85 * check["reference"]["area_exposure_ms"])
+        for check in checks)
     return {"candidate": candidate, "baseline": revision(before), "passed": improved and all(c["passed"] for c in checks),
             "checks": checks, "context": context}
 
@@ -123,12 +133,15 @@ def promote_candidate(state, history, candidate, *, context=None):
 
 def automatic_trial(state, history, progress, available, context):
     """Choose the next comparable trial arm at a verified lobby."""
+    from circuit_arena import ARENA_VERSION
+
     baseline = active_policy(state)
     baseline_id = revision(baseline)
     progress_by_key = {f"{slot.mode}/{slot.brawler}": report for slot, report in progress.items()}
     active_file = state / "automatic_trial.json"
     active = read_json(active_file, {})
-    if active.get("baseline") != baseline_id:
+    offer = read_json(state / "field_offers" / f"{active.get('version', '')}.json", {}) if active else {}
+    if active.get("baseline") != baseline_id or offer.get("arena") not in (None, ARENA_VERSION):
         active = {}
     if not active:
         offers = sorted((state / "field_offers").glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
@@ -137,7 +150,8 @@ def automatic_trial(state, history, progress, available, context):
             focus = offer.get("focus", {})
             key = f"{focus.get('mode')}/{focus.get('brawler')}"
             report = progress_by_key.get(key, {})
-            if (offer.get("baseline") == baseline_id and focus.get("mode") in available and
+            if (offer.get("baseline") == baseline_id and offer.get("arena") in (None, ARENA_VERSION)
+                    and focus.get("mode") in available and
                     (report.get("current") == 2 or report.get("matches", 0) >= 5 and report.get("current") == 0)
                     and re.fullmatch(r"[a-f0-9]{20}", str(offer.get("version", "")))
                     and not (state / "field_checks" / f"{offer['version']}.json").is_file()):

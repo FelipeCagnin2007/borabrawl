@@ -2,11 +2,28 @@
 set -euo pipefail
 
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/borabrawl"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/borabrawl"
 key_file="$config_dir/youtube-stream-key"
 live=false
 panel_service=borabrawl.service
 
-if [[ $# -eq 2 && $1 == live && $2 == configurar ]]; then
+if [[ $# -eq 2 && $1 == alertas && ( $2 == configurar || $2 == testar ) ]]; then
+    if [[ $2 == configurar && ! -t 0 ]]; then
+        echo 'Abra uma sessão de terminal para parear o Telegram.' >&2
+        exit 2
+    fi
+    app_dir=$(systemctl --user show borabrawl-operations.service -p WorkingDirectory --value)
+    if [[ ! -d "$app_dir" ]]; then
+        echo 'Instale os serviços atualizados do BoraBrawl.' >&2
+        exit 2
+    fi
+    umask 077
+    cd -- "$app_dir"
+    action=test
+    if [[ $2 == configurar ]]; then action=pair; fi
+    exec "$data_dir/venv/bin/python" -B -m borabrawl_web.operations --state-dir "$state_dir" --config-dir "$config_dir" "$action"
+elif [[ $# -eq 2 && $1 == live && $2 == configurar ]]; then
     if [[ ! -t 0 ]]; then
         echo 'Abra uma sessão SSH de terminal para colar a chave com a entrada oculta.' >&2
         exit 2
@@ -35,7 +52,7 @@ elif [[ $# -eq 1 && $1 == live ]]; then
 elif [[ $# -eq 1 && $1 == circuito ]]; then
     panel_service=borabrawl-circuit.service
 elif [[ $# -ne 0 ]]; then
-    echo 'Uso: bora-brawl [circuito | live [configurar]]' >&2
+    echo 'Uso: bora-brawl [circuito | live [configurar] | alertas configurar|testar]' >&2
     exit 2
 fi
 

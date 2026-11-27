@@ -15,6 +15,7 @@ from brawl_ball_catalog import load_catalog
 from brawl_ball_combat import HEAL_WITH_ATTACK, _at_distance, _danger, _effective_hp, decide
 from brawl_ball_vision import CombatVision, has_respawn_countdown
 from brawler_tactics import tactics_for
+from circuit_hazards import AreaExit, AreaExposure, AreaVision
 from circuit_rules import GEMS, TEAM_MODES
 from gameplay_review import BALL, TRIO
 from phone_goals import GoalObserver
@@ -75,6 +76,10 @@ class BallControl:
         self.circuit_tuning = None
         self.circuit_vision = None
         self.circuit_episode = None
+        self.areas = AreaVision()
+        self.area_exit = AreaExit()
+        self.area_exposure = AreaExposure()
+        self.hazard_step = False
 
     def configure_match(self, mode, policy, brawler, *, tuning=None):
         if self.vision.catalog.get(brawler) is None:
@@ -136,6 +141,9 @@ class BallControl:
         self.last_possession_at = float("-inf")
         self.goal_shot = None
         self.super_charge.interrupt()
+        self.areas.reset()
+        self.area_exit.reset()
+        self.hazard_step = False
 
     def update_state(self, play, phone_frame, state, brawler, config):
         if phone_frame is None or self.frame_seen == phone_frame.number:
@@ -165,6 +173,7 @@ class BallControl:
             self.reason = ""
             self.super_charge = SuperCharge()
             self.counts.clear()
+            self.area_exposure = AreaExposure()
             self.examples.clear()
             self.input_ages.clear()
             self.last_objective = ""
@@ -194,6 +203,7 @@ class BallControl:
         now = phone_frame.timestamp
         if visible and self.death_pending and not self.death_counted and now - self.last_death >= 3.0:
             self.deaths += 1
+            self.area_exposure.death(now)
             self.last_death = now
             self.death_counted = True
             self._example("respawn", phone_frame)
@@ -369,10 +379,33 @@ class BallControl:
         if self.policy != "reference":
             action = self._check_progress(action, position, now, tile, path_clear,
                                           relative_move=relative_move or action.relative_move)
+        self.hazard_step = False
+        if tuning is not None:
+            # Fighter and movement coordinates use the normalized Android
+            # frame, which can have a different height from the raw capture.
+            areas = self.areas.observe(phone_frame.game, view, tile, now, offset=self.vision.field_offset)
+            touching = any(math.dist(position, zone.center) < zone.radius for zone in areas)
+            self.area_exposure.observe(now, touching, view.own.fraction)
+            if areas:
+                height, width = phone_frame.game.shape[:2]
+
+                def walk(origin, target):
+                    return (.06 * width < target[0] < .94 * width and .13 * height < target[1] < .86 * height
+                            and path_clear(origin, target))
+
+                action, self.hazard_step = self.area_exit.choose(action, position, areas, tile, walk, now,
+                                                                tuning.hazard_margin,
+                                                                can_fight=(view.own.fraction or 0) >= .45)
+                self.scene_geometry["hazards"] = [asdict(zone) for zone in areas]
+                if self.hazard_step:
+                    self._example("area-escape", phone_frame, target=action.move, reason=action.reason)
+            else:
+                self.area_exit.reset()
+        self.reason = action.reason
         hypercharge = self.powers.ready("hypercharge")
         if hypercharge:
             self._example("hypercharge_ready", phone_frame)
-        if self.charge_at is None and not (ball and ball.holding):
+        if self.charge_at is None and not self.hazard_step and not (ball and ball.holding):
             gadget = self.powers.ready("gadget")
             if action.action == "super" and not (ball and ball.defensive):
                 self.power_intent = hypercharge
@@ -525,6 +558,8 @@ class BallControl:
             movement = play.adaptive_ball_movement(origin, action.move, data)
             if movement is not None:
                 play.do_movement(movement)
+                if self.hazard_step:
+                    self.area_exposure.moved(time.time())
         target = action.target or origin
         distance = math.dist(origin, target)
         aim_origin = action.aim_origin or origin
@@ -623,7 +658,7 @@ class BallControl:
                                         movement=movement is not None,
                                         latency=self.input_ages[-1] if executed else -1, executed=executed,
                                         frame_id=self.last_phone_frame.number if self.last_phone_frame else -1,
-                                        line_blocked=blocked)
+                                        line_blocked=blocked, hazards=self.areas.areas, area_step=self.hazard_step)
         return movement
 
     def send_super(self, play, action, now, *, angle=0.0, strength=1.0, tap=True, settle_aim=False):
@@ -680,6 +715,7 @@ class BallControl:
         latency = sorted(self.input_ages)
         review = {
             "combat": dict(self.counts), "supers": dict(self.super_charge.counts),
+            "area_hazard": dict(self.area_exposure.counts),
             "powers": dict(self.powers.counts), "equipped_gadget": self.powers.equipped_gadget,
             "respawns_seen": self.deaths, "last_visible_score": last_score,
             "catalog": self.vision.catalog.version,

@@ -18,6 +18,7 @@ class Tuning:
     quick_margin: int = 0
     retreat_percent: int = 28
     extra_goal_lanes: int = 0
+    hazard_margin: int = 28
 
 
 STEPS = {
@@ -26,6 +27,7 @@ STEPS = {
     "quick_margin": (-12, 12, 4),
     "retreat_percent": (20, 40, 4),
     "extra_goal_lanes": (0, 1, 1),
+    "hazard_margin": (12, 52, 8),
 }
 DEFAULT = Tuning()
 SEED_POLICY = Path(__file__).resolve().parent / "cfg" / "circuit_top3_policy.json"

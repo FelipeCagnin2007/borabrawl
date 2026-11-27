@@ -11,6 +11,10 @@ Abra com `bora-brawl`. No Mac, execute `ssh -NT borabrawl-web` e acesse `http://
 
 Em **Treinamento → Plano de treino**, escolha **Personalizado**, adicione até cinco brawlers verificados da conta por evento e clique em **Salvar plano**. A arena percorre os pares em rodízio. Salvar durante o treino troca a seleção no próximo ciclo. Se o treino estiver parado, **Iniciar treino** retoma o plano salvo. A conclusão das séries do Samsung e o ciclo do Ubuntu são independentes. Os resultados do plano personalizado ficam na arena e entram na exportação do checkpoint.
 
+**Saúde do bot** mostra a tela observada, tentativas de recuperação, incidentes e estado do backup. O Samsung usa transições confirmadas para ajustar a escolha do brawler e o tempo de espera por telas. Quando uma tela conhecida fica parada, tenta interagir localmente. A reabertura exige duas tentativas locais, 60 segundos sem avanço e confirmação de que a partida terminou. O vídeo da live usa a tela de espera enquanto o jogo volta ao lobby. O circuito preserva as certificações da rodada com a versão de cada prova.
+
+Para receber incidentes no Telegram, crie um bot no [BotFather](https://t.me/BotFather) e, no terminal do Ubuntu, execute `bora-brawl alertas configurar`. Cole o token no prompt oculto e envie o comando exibido no chat privado. Use `bora-brawl alertas testar` para enviar uma mensagem de teste. O pareamento fica na configuração privada do Ubuntu. O painel registra ocorrências mesmo durante falha de entrega.
+
 O painel serve uma cópia local dos ícones retornados pela BrawlAPI. Para atualizar as imagens, execute `python -B -m tools.refresh_panel_icons` em `app` com o Python do BoraBrawl. [Catálogo da BrawlAPI](https://brawlapi.com/icons).
 
 O estado fica em `~/.local/state/borabrawl/circuit-top3` por padrão. Rodadas anteriores ficam no diretório irmão `archives`. O arquivo `data/circuit/round.json` identifica a rodada. O treinador salva políticas e relatórios por versão em `data/circuit`. A promoção no Samsung exige ao menos 20 resultados por versão em condições comparáveis. O ensaio inicial de seis pares pode reprovar uma candidata com regressão acentuada.
@@ -28,6 +32,8 @@ python -B -m tools.export_circuit_checkpoint export \
 ```
 
 O índice aponta para os arquivos da rodada e registra o SHA-256 de cada pacote. O exportador conserva amostras já publicadas mesmo quando saem da janela de retenção local. Publique a atualização de `app/training_checkpoints` na `main` de `FelipeCagnin2007/borabrawl`.
+
+O timer `borabrawl-operations.timer` publica diariamente a partir das 04:00 UTC, na primeira janela disponível fora da live. Ele cria um checkout separado, usa push fast-forward e só inclui `app/training_checkpoints`. A autorização GitHub disponível no Ubuntu precisa aceitar push na `main`. Confira a data e a situação no painel.
 
 Para recuperar os dados em um diretório vazio, escolha o pacote no índice e use `python -B -m tools.export_circuit_checkpoint restore --bundle CAMINHO_DO_PACOTE --output DIRETÓRIO_VAZIO`. Isso extrai a rodada para inspeção ou para o exportador Minari. A política usada no Samsung continua passando pela validação de campo.
 
@@ -48,3 +54,5 @@ O teste de colisão produziu o mesmo resultado em 50 mil segmentos. A rotina ant
 Na amostra em partidas no Samsung, um worker produziu 57,7 FPS de mediana em sete janelas, com 246 ms de gesto p95. O controle coletou 58,8 FPS e 246 ms em 26 janelas. O padrão durante o jogo permanece em um worker, com redução automática sob pressão.
 
 O PettingZoo expõe a arena por `make_parallel_env`. A execução automática com políticas de rivais usa o critério de calibração em sessões reservadas no treinador. O exportador `tools.export_circuit_episodes` gera um conjunto Minari local com os episódios da rodada.
+
+O desvio de dano em área combina contorno, cor, movimento do cenário e persistência. O painel mostra exposição e tempo de saída observados. Mortes próximas a uma área são uma indicação para revisão da cena. O ensaio de políticas novas roda fora da live. O simulador pode continuar em paralelo com prioridade baixa.

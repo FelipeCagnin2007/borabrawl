@@ -294,8 +294,7 @@ def _image_to_png_bytes(screenshot: Any) -> bytes | None:
 
 
 async def async_send_message(chat_id: int | str, text: str, token: str | None = None) -> bool:
-    settings = load_telegram_settings()
-    token = token or settings.get("bot_token", "")
+    token = token or load_telegram_settings().get("bot_token", "")
     if not token:
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -310,7 +309,7 @@ async def async_send_message(chat_id: int | str, text: str, token: str | None = 
             async with session.post(url, json=payload, timeout=15) as response:
                 sent = response.status == 200
     except Exception as exc:
-        print(f"Telegram message failed: {exc}")
+        print(f"Telegram message failed: {type(exc).__name__}")
         return False
     finally:
         await drain_aiohttp_transports()

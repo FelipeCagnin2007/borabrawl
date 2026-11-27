@@ -164,5 +164,36 @@ TimeoutStartSec=40
 TimeoutStopSec=18
 EOF
 chmod 644 "$unit_dir/borabrawl-live.service"
+
+cat > "$unit_dir/borabrawl-operations.service" <<EOF
+[Unit]
+Description=Alertas e backup do BoraBrawl
+
+[Service]
+Type=oneshot
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -m borabrawl_web.operations --state-dir $(unit_path "$state_dir") --config-dir $(unit_path "$config_dir") --repo $(unit_path "$repo") tick
+Nice=12
+CPUWeight=10
+IOWeight=10
+UMask=0077
+TimeoutStartSec=160
+EOF
+chmod 644 "$unit_dir/borabrawl-operations.service"
+
+cat > "$unit_dir/borabrawl-operations.timer" <<'EOF'
+[Unit]
+Description=Verifica alertas e backups do BoraBrawl
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+chmod 644 "$unit_dir/borabrawl-operations.timer"
 systemctl --user daemon-reload
+systemctl --user enable --now borabrawl-operations.timer
 echo 'BoraBrawl instalado. Use bora-brawl para iniciar e chega-brawl para encerrar.'

@@ -171,6 +171,11 @@ main { padding-bottom: 48px; }
 .side { display: grid; gap: 16px; align-content: start; }
 
 #training-plan-section { margin-top: 16px; }
+.health-card { margin-top: 16px; }
+.health-card details, .area-report { margin-top: 12px; }
+.health-card .muted { margin-top: 9px; }
+.health-card ul { padding-inline-start: 21px; margin-block: 8px 0; font-size: .87rem; }
+.health-card li + li { margin-top: 5px; }
 .training-builder { display: grid; gap: 12px; }
 .training-picker {
   display: grid;

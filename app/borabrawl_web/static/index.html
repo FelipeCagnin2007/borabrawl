@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#eff1f5">
   <title>BoraBrawl</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png">
-  <link rel="stylesheet" href="/static/panel.css?v=latte-5">
-  <script type="module" src="/static/panel.js?v=latte-5"></script>
+  <link rel="stylesheet" href="/static/panel.css?v=latte-6">
+  <script type="module" src="/static/panel.js?v=latte-6"></script>
 </head>
 <body>
   <header class="masthead">
@@ -133,6 +133,15 @@
           </section>
         </div>
       </div>
+      <section class="surface health-card" id="bot-health" aria-labelledby="bot-health-title" hidden>
+        <header class="section-head"><h3 id="bot-health-title">Saúde do bot</h3></header>
+        <dl id="bot-health-metrics" class="metrics"></dl>
+        <p id="bot-health-note" class="muted"></p>
+        <details id="bot-health-history" hidden>
+          <summary>Ocorrências recentes</summary>
+          <ul id="bot-health-incidents"></ul>
+        </details>
+      </section>
     </section>
     <section id="training" role="tabpanel" aria-labelledby="tab-training" hidden>
       <section class="surface">
@@ -230,6 +239,15 @@
           <button>Filtrar</button>
         </form>
         <dl id="performance-metrics" class="metrics"></dl>
+        <details id="area-report" class="area-report" hidden>
+          <summary>Dano em área por brawler</summary>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Brawler e evento</th><th>Partidas</th><th>Exposição</th><th>Mortes próximas a áreas</th><th>Saída p95</th></tr></thead>
+              <tbody id="area-rows"></tbody>
+            </table>
+          </div>
+        </details>
       </section>
       <div class="training-grid">
         <section class="surface">

@@ -994,10 +994,14 @@ class LobbyAutomation:
         return False
 
     def _wait_for_grid_settle(self, stable_frames=1, delay=None, diff_threshold=6.5, timeout=None):
+        started = time.monotonic()
+        learning = getattr(getattr(self, "runtime_control", None), "lobby_learning", None)
         if delay is None:
             delay = self._timing("grid_settle_delay", 0.06)
         if timeout is None:
             timeout = self._timing("grid_settle_timeout", 0.45)
+            if learning is not None:
+                timeout = learning.wait("grid_settled", timeout, minimum=.21)
         previous = None
         previous_frame = None
         stable = 0
@@ -1018,11 +1022,15 @@ class LobbyAutomation:
                 if diff <= diff_threshold:
                     stable += 1
                     if stable >= stable_frames:
+                        if learning is not None:
+                            learning.record("grid_settled", started, True)
                         return
                 else:
                     stable = 0
             previous = crop
             time.sleep(delay)
+        if learning is not None and not self._interrupted():
+            learning.record("grid_settled", started, False)
 
     def _scroll_brawler_grid(self, wr, hr, direction="down"):
         scroll_x = int(getattr(type(self.window_controller), "brawler_grid_scroll_x", 320) * wr)
@@ -1295,9 +1303,22 @@ class LobbyAutomation:
                 if not phone:
                     self.press_back()
                 return False
-            if phone and self._search_phone_brawler(brawler):
-                return True
-            return self._select_brawler_on_open_grid(brawler)
+            learning = getattr(getattr(self, "runtime_control", None), "lobby_learning", None)
+            if not phone:
+                return self._select_brawler_on_open_grid(brawler)
+            routes = (("grid", self._select_brawler_on_open_grid), ("search", self._search_phone_brawler))
+            if learning is None or learning.prefer_grid() is not True:
+                routes = routes[::-1]
+            for route, select in routes:
+                if self._interrupted():
+                    return False
+                started = time.monotonic()
+                selected = select(brawler)
+                if learning is not None:
+                    learning.record("brawler_route", started, selected, route=route)
+                if selected:
+                    return True
+            return False
         finally:
             if phone:
                 self._selection_deadline = None
@@ -1354,10 +1375,16 @@ class LobbyAutomation:
                     reconnect(state)
                 return True
             if state in PHONE_CONNECTION_STATES and reconnect is not None:
-                reconnect(state)
-                reconnecting = True
-                # The loading artwork can outlast the regular lobby timeout.
-                deadline = time.monotonic() + max(timeout, 90)
+                managed = self.runtime_control
+                if getattr(managed, "lobby_recovery", None) is not None:
+                    decision = managed.lobby_action(state)
+                    reconnect(state, local_retry=decision == "handle")
+                else:
+                    reconnect(state)
+                if not reconnecting:
+                    reconnecting = True
+                    # Loading can outlast the regular timeout. Extend once.
+                    deadline = time.monotonic() + max(timeout, 112)
             elif state == "phone_dialog":
                 self._dismiss_phone_dialog(self.window_controller.screenshot())
             elif (close_grid and (not reconnecting or state in drops | {

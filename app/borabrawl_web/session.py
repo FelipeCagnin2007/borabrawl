@@ -55,7 +55,8 @@ class GameRun:
 
     def __init__(self, controller, queue, available, preferred_mode="brawl-ball", *, validation=False,
                  resume_charge=False, circuit_room=None, circuit_venue=None, circuit_training=None,
-                 battery_allows_launch=None, gameplay_plan=None, training_state=None, training_round=None):
+                 battery_allows_launch=None, gameplay_plan=None, training_state=None, training_round=None,
+                 field_trials_allowed=None):
         self.controller = controller
         self.queue = queue
         self.available = available
@@ -81,11 +82,15 @@ class GameRun:
         self.training_state = training_state
         self.training_round = training_round
         self.training_session = uuid4().hex
+        self.field_trials_allowed = field_trials_allowed
         self.lobby_learning = None
+        self.lobby_recovery = None
         if training_state is not None:
             from lobby_learning import LobbyLearning
+            from lobby_recovery import LobbyRecovery
 
             self.lobby_learning = LobbyLearning(training_state)
+            self.lobby_recovery = LobbyRecovery(training_state)
         self.manual_epoch = 0
         self._verified_roster = ()
         self._roster_epoch = None
@@ -94,6 +99,7 @@ class GameRun:
         self._connection_retry_at = 0.0
         self._connection_backoff = 15.0
         self._relaunch_capture_until = 0.0
+        self._missing_game_checks = 0
         self.thread = threading.Thread(target=self._play, name="borabrawl-engine", daemon=True)
 
     @property
@@ -188,9 +194,56 @@ class GameRun:
 
     @property
     def waiting_for_relaunch_video(self):
-        return time.monotonic() < self._relaunch_capture_until
+        return bool(self.lobby_recovery and self.lobby_recovery.cover) or time.monotonic() < self._relaunch_capture_until
 
-    def recover_game_connection(self, state, *, pending_until=0.0):
+    def lobby_action(self, state, *, pending=False):
+        recovery = self.lobby_recovery
+        if recovery is None:
+            return "pass"
+        now = time.monotonic()
+        can_observe_lobby = state == "lobby" and (recovery.cover or recovery.blocked)
+        safe = (self.available.is_set() and (not pending or can_observe_lobby)
+                and not self.should_pause() and not self.should_stop()
+                and not self.stopping_at_lobby and not self.finishing_for_battery)
+        frame = self.controller.latest()
+        action = recovery.tick(state, frame_id=frame.number if frame else None, image=frame.game if frame else None,
+                               fresh=frame is not None and 0 <= time.time() - frame.timestamp <= .85, safe=safe, now=now)
+        if action == "restart":
+            try:
+                if not self.controller.is_game_visible() or not self.controller.restart_brawl_stars():
+                    recovery.relaunch_failed(now)
+            except (AdbError, OSError, RuntimeError):
+                recovery.relaunch_failed(now)
+            self.controller.release_movement()
+            return "hold"
+        if action == "back":
+            self.controller.android_back()
+            return "hold"
+        return action
+
+    def note_missing_game(self):
+        recovery = self.lobby_recovery
+        if (recovery is None or recovery.cover or recovery.blocked
+                or self.should_pause() or self.should_stop() or self.stopping_at_lobby
+                or self.finishing_for_battery or not self.available.is_set()):
+            return
+        try:
+            if self.controller.is_locked() or self.controller.game_process_exists():
+                self._missing_game_checks = 0
+                return
+            self._missing_game_checks += 1
+            if self._missing_game_checks < 2:
+                return
+            self._missing_game_checks = 0
+            now = time.monotonic()
+            if recovery.prepare_open_after_exit(now):
+                if not self.controller.start_brawl_stars_app():
+                    recovery.relaunch_failed(now)
+        except (AdbError, OSError, RuntimeError):
+            if recovery.cover and not recovery.blocked:
+                recovery.relaunch_failed(time.monotonic())
+
+    def recover_game_connection(self, state, *, pending_until=0.0, local_retry=False):
         from state_finder import PHONE_CONNECTION_STATES
 
         if state not in PHONE_CONNECTION_STATES:
@@ -206,7 +259,11 @@ class GameRun:
         now = time.monotonic()
         if self._connection_since is None:
             self._connection_since = now
-        deadline = self._connection_since + (10 if login_error else 90)
+        if self.lobby_recovery is not None and not (login_error and local_retry and not pending_until):
+            if pending_until and now >= pending_until and now - self._connection_since >= 45:
+                self.lobby_recovery.unresolved_connection(state, now, now - self._connection_since)
+            return True
+        deadline = now if self.lobby_recovery is not None else self._connection_since + (10 if login_error else 90)
         if (now < max(self._connection_retry_at, deadline, 0 if login_error else pending_until)
                 or self.should_stop() or self.should_pause() or self.finishing_for_battery):
             return True
@@ -222,7 +279,7 @@ class GameRun:
                 button = get_phone_login_retry_button(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)) if frame is not None else None
                 if button is not None and self.controller.click(*button):
                     LOG.info("Botão de reconexão do Brawl Stars acionado.")
-            else:
+            elif self.lobby_recovery is None:
                 self._relaunch_capture_until = now + 30.0
                 if self.controller.restart_brawl_stars():
                     LOG.info("Brawl Stars reaberto após a tela de reconexão ficar parada.")
@@ -291,6 +348,8 @@ class GameRun:
                 if not self.controller.is_brawl_stars_running() and not self.controller.open_game():
                     raise RuntimeError("Desbloqueie o Samsung para abrir o Brawl Stars.")
             self.controller.game_build = self.controller.read_game_build()
+            if self.lobby_learning is not None:
+                self.lobby_learning.bind(self.controller.game_build, self.controller.width, self.controller.height)
             if self.circuit_room is not None and self.controller.game_build != self.circuit_room.build:
                 raise RuntimeError("A versão do jogo não corresponde à sala de teste configurada.")
             for _ in range(60):
@@ -490,6 +549,7 @@ class Session:
         if self.closing.is_set():
             return
         now = time.monotonic()
+        self._refresh_live_state(now)
         if now >= self._next_battery_at:
             self._next_battery_at = now + BATTERY_INTERVAL
             sample = self.controller.read_battery()
@@ -696,11 +756,28 @@ class Session:
                             self._shutdown_state = "ended"
                             self._shutdown = None
 
-    def status(self):
-        if self.dashboard and time.monotonic() - self._live_checked_at >= 3:
-            self._live_checked_at = time.monotonic()
+    def _refresh_live_state(self, now):
+        if self.dashboard and now - self._live_checked_at >= 3:
+            self._live_checked_at = now
             encoder = self._live_service.inspect()
             self._encoder_status = encoder[0] if encoder else "unavailable"
+
+    def _operations_status(self):
+        if not self.dashboard:
+            return None
+        state = self.circuit_training.path.parent.parent.parent
+        config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "borabrawl"
+        backup = read_json(state / "backup-status.json", {})
+        alerts = read_json(state / "alert-status.json", {})
+        recovery = getattr(self.run, "lobby_recovery", None)
+        learning = getattr(self.run, "lobby_learning", None)
+        health = recovery.status() if recovery else {"recent": read_json(self.circuit_training.path / "lobby_incidents.json", [])[-8:]}
+        return {**health, "last_action": learning.last_confirmed if learning else None,
+                "telegram": alerts.get("state", "ready") if (config / "telegram.json").is_file() else "unpaired",
+                "backup": {key: backup.get(key) for key in ("state", "commit", "confirmed_at")}}
+
+    def status(self):
+        self._refresh_live_state(time.monotonic())
         with self._lock:
             phase = self.run.phase if self.run else "stopped"
             metrics = (read_metrics(self.metrics) or {}) if phase in {"running", "paused"} else {}
@@ -731,6 +808,7 @@ class Session:
                 "match_intent": (metrics.get("session") or {}).get("match_intent", ""),
                 "ball_strategy": (metrics.get("session") or {}).get("ball_strategy", ""),
                 "gameplay": gameplay,
+                "lobby_health": self._operations_status(),
                 "circuit": circuit,
                 "live": live,
                 "profile": self._profile,
@@ -903,7 +981,7 @@ class Session:
                 circuit_venue=self.circuit_venue if is_circuit else None,
                 circuit_training=self.circuit_training if is_circuit else None, battery_allows_launch=self._circuit_can_queue,
                 gameplay_plan=plan, training_state=self.circuit_training.path,
-                training_round=self.circuit_training.round["id"])
+                training_round=self.circuit_training.round["id"], field_trials_allowed=self._field_trials_allowed)
             self.run.start()
             return
         if self.validation and self.run:
@@ -914,6 +992,10 @@ class Session:
         self.run = GameRun(self.controller, queue, self.available, setup["mode"],
                            validation=self.validation, resume_charge=resume_charge, **circuit)
         self.run.start()
+
+    def _field_trials_allowed(self):
+        state = self._live_service.inspect()
+        return state is not None and state[0] == "inactive" and not self._charge_wait and not self.closing.is_set()
 
     def command(self, action):
         with self._lock:

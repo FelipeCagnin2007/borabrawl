@@ -42,6 +42,8 @@ class Outcome:
     blocked: int
     turns: int
     reaction_ms: int
+    area_exposure_ms: int = 0
+    area_deaths: int = 0
 
     @property
     def score(self):

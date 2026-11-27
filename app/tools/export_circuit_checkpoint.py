@@ -31,7 +31,7 @@ EPISODE_METADATA = (
     "statistics_confirmed", "session", "training_round",
 )
 MATCH_FIELDS = (
-    "attempt_id", "mode", "brawler", "catalog", "circuit", "combat", "combat_mode", "completed_at", "confirmed",
+    "attempt_id", "mode", "brawler", "catalog", "circuit", "combat", "area_hazard", "combat_mode", "completed_at", "confirmed",
     "engine", "equipped_gadget", "evidence", "game_build", "gem_support", "gems_confirmed", "gesture_ms", "goal_id",
     "goal_source", "last_visible_score", "launch", "loadout", "map", "map_id", "own_gems_collected", "own_goals",
     "policy", "policy_version", "power", "powers", "respawns_seen", "result", "revision", "seconds", "session",

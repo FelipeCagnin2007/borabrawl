@@ -40,6 +40,9 @@ class UsbRotation:
         self.stage.post_match_action = "lobby"
         self.stage.managed_result_exit = True
         self.stage.states["lobby"] = self.launch_next
+        for screen in ("star_drop_regular", "star_drop_angelic", "star_drop_demonic", "star_drop_starr_nova"):
+            if screen in self.stage.states:
+                self.stage.states[screen] = self.stage.handle_star_drop
         self.event_menu = EventMenu(self.controller, self.interrupted, learning=getattr(runtime, "lobby_learning", None))
         self.campaign = (ValidationCampaign(self.review, self.schedule.order, game_build=self.controller.game_build,
                                             quality=True, resume_charge=runtime.resume_charge)
@@ -50,7 +53,8 @@ class UsbRotation:
 
             self.circuit_api = CircuitApi(runtime.circuit_state / "official_api.json")
             self.campaign = CircuitCampaign(self.review, game_build=self.controller.game_build,
-                                            venue=runtime.circuit_venue, policy_path=runtime.circuit_state / "policy.json")
+                                            venue=runtime.circuit_venue, policy_path=runtime.circuit_state / "policy.json",
+                                            training_round=self.round)
             self.campaign.set_roster(self.schedule.order)
         self.queue_attempt_path = self.review.path.with_name("queue_attempt.json")
         self.queue_attempt = None
@@ -106,7 +110,7 @@ class UsbRotation:
                 write_state_json(self.queue_attempt_path, self.queue_attempt)
         if self.validating and adaptive.shot_at >= frame.timestamp:
             adaptive._example("attack", frame)
-        if not adaptive.scene_geometry:
+        if not adaptive.scene_geometry or getattr(adaptive, "hazard_step", False):
             return
         sight = adaptive.scene_geometry.get("sight", ())
         ball = adaptive.last_ball
@@ -221,7 +225,8 @@ class UsbRotation:
             return current
         event = self.event_menu.select_any(modes, current)
         if self.state is not None:
-            self.runtime.lobby_learning.record("event", now, event is not None)
+            reason = "fora da rotação" if self.event_menu.unavailable else "seleção inconclusiva" if not event else None
+            self.runtime.lobby_learning.record("event", now, event is not None, outcome=reason)
         if self.interrupted():
             return None
         now = time.monotonic()
@@ -470,7 +475,8 @@ class UsbRotation:
             self._rescan_validation_roster()
         if self.circuit:
             available = {mode for mode in self.schedule.modes if now >= self.mode_retry.get(mode, 0)}
-            study = self.campaign.refresh_trial(available)
+            trials_allowed = getattr(self.runtime, "field_trials_allowed", None)
+            study = self.campaign.refresh_trial(available, allowed=trials_allowed is None or trials_allowed())
             if study:
                 self.publish(field_check=study)
         rows = {normalize_brawler_name(row["brawler"]): row for row in self.stage.brawlers_pick_data}

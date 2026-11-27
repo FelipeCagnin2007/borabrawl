@@ -97,6 +97,12 @@ class EventMenu:
         self.interrupted = interrupted
         self.learning = learning
         self.unavailable = set()
+        self.known_menu = None
+
+    def is_stalled_menu(self, frame):
+        if self.known_menu is None or frame is None:
+            return False
+        return cv2.absdiff(self.known_menu, cv2.resize(frame, (32, 18))).mean() <= 9
 
     def _wait(self, seconds=0.42):
         deadline = time.monotonic() + seconds
@@ -112,7 +118,7 @@ class EventMenu:
             return self._wait(seconds)
         started = time.monotonic()
         initial = cv2.resize(image, (32, 18))
-        early = started + self.learning.event_wait(min(.42, seconds - .08))
+        early = started + self.learning.event_wait(min(.28, seconds - .08))
         deadline = started + seconds
         previous = None
         while not self.interrupted() and time.monotonic() < deadline:
@@ -137,6 +143,7 @@ class EventMenu:
     def select_any(self, modes, current=None):
         """Search the trophy carousel once and accept a mode verified in the lobby."""
         self.unavailable.clear()
+        self.known_menu = None
         modes = tuple(dict.fromkeys(modes))
         if not modes:
             return None
@@ -163,6 +170,7 @@ class EventMenu:
         previous_page = None
         same_page = 0
         verified_menu = False
+        last_clicked = None
         for page in range(pages):
             if self.interrupted():
                 return None
@@ -200,12 +208,22 @@ class EventMenu:
             if exact is not None:
                 x, y = exact["box"]["center"]
                 if 0.08 * height <= y <= 0.94 * height:
+                    self.known_menu = cv2.resize(frame, (32, 18))
+                    if last_clicked is not None and cv2.absdiff(last_clicked, self.known_menu).mean() <= 3:
+                        self._wait(.18)
+                        continue
+                    last_clicked = self.known_menu
                     self.controller.click(x, y)
                     if self._transition(frame, 0.64):
                         previous_page = None
                         continue
                     return None
             if not grouped and (unopened := _new_trophy_card(frame, tab, entries)) is not None:
+                self.known_menu = cv2.resize(frame, (32, 18))
+                if last_clicked is not None and cv2.absdiff(last_clicked, self.known_menu).mean() <= 3:
+                    self._wait(.18)
+                    continue
+                last_clicked = self.known_menu
                 self.controller.click(*unopened)
                 if self._transition(frame, 0.58):
                     previous_page = None
@@ -221,6 +239,7 @@ class EventMenu:
             verified_menu = verified_menu or tab is not None or heading or known_card
             if not verified_menu:
                 break
+            self.known_menu = cv2.resize(frame, (32, 18))
             if page < pages - 1:
                 # Keep adjacent cards in view even if the carousel coasts after release.
                 self.controller.swipe(width * 0.72, height * 0.50, width * 0.38, height * 0.50, duration=0.32)
@@ -234,6 +253,8 @@ class EventMenu:
             if not self._transition(frame, .58):
                 return None
             final = self._visible_event()
+        if final is not None:
+            self.known_menu = None
         if final and final.mode in search:
             return final
         if verified_menu:

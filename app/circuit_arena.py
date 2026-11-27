@@ -9,6 +9,7 @@ from brawl_ball_catalog import at_power, load_catalog
 from brawl_ball_combat import Decision, decide
 from brawl_ball_vision import CombatFrame, Fighter
 from circuit_episodes import ACTION_SIZE, KINDS, OBSERVATION_SIZE, observation
+from circuit_hazards import Area, AreaExit, GROUND_EFFECTS
 from circuit_objectives import Objective, team_decision
 from circuit_rules import BALL, BOUNTY, GEMS, HEIST, KNOCKOUT, TRIO, ZONE, qualifying_failure
 from circuit_simulator import Outcome, TILE, _clear, _geometry, _walk
@@ -16,7 +17,7 @@ from phone_powers import gadget_use
 from showdown_trio import decide_trio
 
 
-ARENA_VERSION = "reactive-4"
+ARENA_VERSION = "reactive-5"
 STEP_SECONDS = .46
 CENTER = (480, 230)
 RED_GOAL, BLUE_GOAL = (480, 70), (480, 390)
@@ -26,7 +27,7 @@ RIVALS = ("colt", "shelly", "ash", "carl", "8bit", "barley", "frank", "poco", "e
 SPAWNS = ((480, 345), (480, 106), (250, 222), (710, 231))
 ACTION_NAMES = tuple(KINDS)
 SEARCH_CASES = {"posse_sem_gol", "chute_sem_gol", "linha_bloqueada", "rota_repetida", "morte", "super_sem_uso",
-                "gadget_sem_uso", "coleta_ausente", "latencia_alta"}
+                "gadget_sem_uso", "coleta_ausente", "latencia_alta", "dano_em_area"}
 
 
 @dataclass
@@ -114,6 +115,9 @@ class Arena:
         self.zones = ((471, 230),) if self.layout % 2 else ((401, 209), (558, 252))
         self.kills = self.deaths = self.goals = self.gems = self.support = self.blocked = self.turns = 0
         self.reactions = []
+        self.ground = []
+        self.area_exits = {}
+        self.area_exposure_ms = self.area_deaths = 0
         self.previous_heading = None
         self.route = None
         self.done = False
@@ -143,6 +147,8 @@ class Arena:
         elif case == "morte":
             self.hero.hp *= .42
             enemy.position, enemy.charge = (self.hero.position[0] + 46, self.hero.position[1] - 57), 1.0
+        elif case == "dano_em_area":
+            self.ground.append((enemy, Area(self.hero.position, TILE * 1.5), self.tick + 5, self.hero.maximum * .15))
         elif case in {"super_sem_uso", "gadget_sem_uso"}:
             self.hero.charge = 1
             if case == "gadget_sem_uso" and self.hero.profile.gadgets:
@@ -247,7 +253,7 @@ class Arena:
             action = decide(view, plan, TILE, self.projectile, self.passable,
                             retreat_percent=tuning.retreat_percent, **timing)
             if plan.holding or plan.defensive:
-                return action
+                return self._avoid_area(actor, action, tuning)
         elif self.mode == TRIO:
             escape = CENTER if math.dist(actor.position, CENTER) > self.gas_radius() - 30 else None
             action = decide_trio(view, TILE, self.projectile, self.passable,
@@ -257,6 +263,9 @@ class Arena:
             own_safe, enemy_safe = ((BLUE_GOAL, RED_GOAL) if actor.side == 0 else (RED_GOAL, BLUE_GOAL))
             objective = Objective(tuple(self.pickups), self.zones, own_safe, enemy_safe, view.score, view.seconds, actor.gems)
             action = team_decision(self.mode, view, objective, TILE, self.projectile, self.passable, tuning=tuning, **timing)
+        action = self._avoid_area(actor, action, tuning)
+        if action.reason == "Saindo de dano em área":
+            return action
         if action.action == "super" and actor.level >= 11 and actor.profile.hypercharge and actor.hyper_meter >= 1:
             return replace(action, action="hypercharge", target=actor.position)
         if actor.gadget and self.tick >= actor.gadget_at and gadget_use(
@@ -264,6 +273,21 @@ class Arena:
             target = min(view.enemies, key=lambda rival: math.dist(actor.position, rival.position)).position
             return replace(action, action="gadget", target=target)
         return action
+
+    def hazards(self, actor):
+        return tuple(area for owner, area, ends, _ in self.ground if owner.side != actor.side and self.tick < ends)
+
+    def _avoid_area(self, actor, action, tuning):
+        areas = self.hazards(actor)
+        key = id(actor)
+        if not areas:
+            self.area_exits.pop(key, None)
+            return action
+        if key not in self.area_exits:
+            self.area_exits[key] = AreaExit()
+        return self.area_exits[key].choose(action, actor.position, areas, TILE, self.passable,
+                                           self.tick * STEP_SECONDS, tuning.hazard_margin,
+                                           can_fight=actor.hp >= actor.maximum * .45)[0]
 
     def _rival(self, actor):
         enemies = [other for other in self.actors if other.hp > 0 and other.side != actor.side]
@@ -381,6 +405,11 @@ class Arena:
             elif decision.target_is_box and self.mode == HEIST:
                 self.safes[1 - actor.side] = max(0, self.safes[1 - actor.side] -
                                                  ability.per_hit(actor.level, distance, 8400, 8400) * ability.impacts * .52)
+            elif (ground := GROUND_EFFECTS.get((actor.profile.name.casefold(), is_super))) is not None:
+                radius, seconds = ground
+                damage = ability.per_hit(actor.level, distance, 7200, 7200) * .48 * (1 + actor.cubes / 10)
+                self.ground.append((actor, Area(target, radius * TILE), self.tick + math.ceil(seconds / STEP_SECONDS),
+                                    damage))
             elif ability.heal or ability.utility or ability.aim == "self":
                 for other in self.actors:
                     if other.side == actor.side and other.hp > 0 and math.dist(other.position, target) < TILE * 1.8:
@@ -544,6 +573,7 @@ class Arena:
             actor.ammo = min(actor.profile.ammo, actor.ammo + STEP_SECONDS / max(.46, actor.profile.reload or 1.5))
             if self.tick - actor.last_hit >= 4:
                 actor.hp = min(actor.maximum, actor.hp + actor.maximum * .047)
+        self._tick_ground()
         self._objectives()
         self.tick += 1
         latency = self.delay - 29 if sent == "quick_shot" else self.delay
@@ -551,6 +581,29 @@ class Arena:
             self.reactions.append(latency)
         return {"executed": sent, "line_blocked": blocked, "movement": previous != self.hero.position,
                 "latency_ms": latency if sent else -1}
+
+    def _tick_ground(self):
+        self.ground = [entry for entry in self.ground if entry[2] > self.tick]
+        if not self.ground:
+            return
+        exposed = False
+        for actor in self.actors:
+            hits = {}
+            for owner, area, _, damage in self.ground:
+                if actor.hp > 0 and owner.side != actor.side and math.dist(area.center, actor.position) < area.radius:
+                    previous = hits.get(id(owner))
+                    if previous is None or damage > previous[1]:
+                        hits[id(owner)] = owner, damage
+            if hits and actor is self.hero:
+                exposed = True
+            for owner, damage in hits.values():
+                self._damage(actor, damage, owner)
+                if actor.hp <= 0:
+                    self.area_deaths += actor is self.hero
+                    break
+                owner.charge = min(1.35, owner.charge + .08)
+        if exposed:
+            self.area_exposure_ms += round(STEP_SECONDS * 1000)
 
     def outcome(self):
         if self.mode == TRIO:
@@ -570,7 +623,7 @@ class Arena:
         latencies = sorted(self.reactions)
         p95 = latencies[math.ceil(len(latencies) * .95) - 1] if latencies else self.delay
         return Outcome(won, not qualifying_failure(self.mode, row), self.kills, self.deaths, self.goals, self.gems,
-                       contribution, self.blocked, self.turns, p95)
+                       contribution, self.blocked, self.turns, p95, self.area_exposure_ms, self.area_deaths)
 
 
 def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=None, heldout=False, rival_tuning=None,
@@ -588,11 +641,13 @@ def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=
     while not arena.done:
         action = arena.decision() if arena.hero.hp > 0 else Decision("Fora da rodada")
         view = arena.view() if recorder is not None else None
+        hazards = arena.hazards(arena.hero) if recorder is not None else ()
         info = teams.policy_step(action, rival_tuning) if teams is not None else arena.step(action)
         if recorder is not None:
             recorder.sample(view, action, (arena.tick - 1) * STEP_SECONDS, sent=bool(info["executed"]),
                             movement=info["movement"], latency=info["latency_ms"], executed=info["executed"],
-                            frame_id=arena.tick, line_blocked=info["line_blocked"])
+                            frame_id=arena.tick, line_blocked=info["line_blocked"], hazards=hazards,
+                            area_step=action.reason == "Saindo de dano em área")
     if recorder is not None:
         recorder.sample(arena.view(), Decision("Fim do episódio"), arena.tick * STEP_SECONDS,
                         sent=False, movement=False, latency=-1, frame_id=arena.tick + 1)

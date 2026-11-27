@@ -152,6 +152,10 @@ class Panel:
         try:
             while not ws.closed:
                 available = self.session.available.is_set()
+                run = getattr(self.session, "run", None)
+                covered = game_only and getattr(run, "waiting_for_relaunch_video", False) is True
+                if covered:
+                    available = False
                 if game_only and (not available or clock() >= next_focus_check):
                     try:
                         visible = available and await asyncio.to_thread(self.session.controller.is_game_visible)

@@ -53,6 +53,7 @@ def _p95(values):
 def _summary(rows):
     verified = [row for row in rows if row["confirmed"]]
     stats = [row["statistics"] for row in verified if row["statistics"] is not None]
+    area = [row["area_hazard"] for row in verified if isinstance(row.get("area_hazard"), dict)]
     streaks = defaultdict(int)
     best = 0
     for row in rows:
@@ -68,6 +69,9 @@ def _summary(rows):
             "trophy_matches": sum(type(row["trophy_delta"]) is int for row in verified),
             "supers": _metric(verified, "supers"), "gadgets": _metric(verified, "gadgets"),
             "hypercharges": _metric(verified, "hypercharges"),
+            "area_samples": len(area), "area_encounters": _metric(area, "encounters"),
+            "area_exposure_ms": _metric(area, "exposure_ms"), "area_deaths": _metric(area, "deaths"),
+            "area_escape_p95": _p95(ms for item in area for ms in item.get("escape_ms", [])),
             "reaction_ms": _p95(row["reaction_ms"] for row in verified)}
 
 
@@ -110,6 +114,7 @@ def performance(query):
                 "qualified": row.get("circuit") == CIRCUIT and not qualifying_failure(row["mode"], row),
                 "goals": row.get("own_goals"), "gems": row.get("own_gems_collected"),
                 "statistics": row.get("statistics") if row.get("statistics_confirmed") is True else None,
+                "area_hazard": row.get("area_hazard"),
                 "reaction_ms": (row.get("gesture_ms") or {}).get("p95"),
                 "supers": (row.get("supers") or {}).get("consumed", 0), "gadgets": powers.get("gadget_consumed", 0),
                 "hypercharges": powers.get("hypercharge_consumed", 0)}
@@ -123,6 +128,7 @@ def performance(query):
                           for path in sorted(folder.glob("*.jpg")) if SCENE_NAME.fullmatch(path.name)]
     lobby = read_json(root / "data/circuit/lobby_timings.json", {})
     lobby_report = [{"action": key, "samples": len(rows), "confirmed": sum(row["confirmed"] for row in rows),
+                     "unavailable": sum(row.get("outcome") == "fora da rotação" for row in rows),
                      "seconds_p95": _p95(row["seconds"] for row in rows if row["confirmed"])}
                     for key, rows in sorted(lobby.items())]
     return {"source": "Samsung", "rounds": list(roots), "round": name, "filters": {key: sorted(values)

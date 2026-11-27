@@ -665,7 +665,12 @@ def pyla_main(data, *, managed=None):
                 on_queue_file_changed(self.Stage_manager)
             else:
                 pending_until = self.rotation.launch_at + 225 if self.rotation.in_flight else 0.0
-                if managed.recover_game_connection(state, pending_until=pending_until):
+                unsettled = (self.rotation.in_flight is not None or self.rotation.queue_attempt is not None
+                             or bool(getattr(self.rotation.campaign, "pending", None)))
+                recovery = managed.lobby_action(state, pending=unsettled)
+                if recovery == "hold":
+                    return
+                if managed.recover_game_connection(state, pending_until=pending_until, local_retry=recovery == "handle"):
                     self.window_controller.release_movement()
                     if managed.finishing_for_battery and time.monotonic() >= pending_until:
                         self.rotation.reserve_battery("O jogo perdeu a conexão antes de confirmar o último resultado.")
@@ -788,7 +793,7 @@ def pyla_main(data, *, managed=None):
             return state
 
         def handle_stuck_recovery(self, state):
-            if managed is not None and managed.finishing_for_battery:
+            if managed is not None:
                 return False
             if self.rotation is not None and state == "lobby":
                 # The verified rotation owns the Play button on Android.
@@ -823,12 +828,18 @@ def pyla_main(data, *, managed=None):
                 runtime_log.log_info("recovery", "Idle disconnect detected; pressed Reload.")
 
         def manage_time_tasks(self, frame):
+            if managed is not None:
+                self.Time_management.thresholds["state_check"] = (
+                    1.5 if self.guarded_state in {"match", "match_intro", "match_making"} else .55
+                )
             if self.Time_management.state_check():
                 screenshot_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                 allow_panel_escape = (
                     is_in_brawl_pass(screenshot_bgr) or is_in_star_road(screenshot_bgr)
                 )
                 detected_state = self.protect_usb_match_state(get_state(frame))
+                if detected_state is None and self.rotation is not None and self.rotation.event_menu.is_stalled_menu(frame):
+                    detected_state = "event_selection"
                 previous_state = self.guarded_state
                 state = self.apply_state_context_guard(
                     detected_state,
@@ -855,10 +866,12 @@ def pyla_main(data, *, managed=None):
                             self.Stage_manager.active_match_brawler = active
                 if state is not None:
                     self.handle_detected_state(state)
+                elif self.rotation is not None:
+                    managed.lobby_action(None, pending=self.rotation.in_flight is not None)
                 if state == "lobby":
                     self.match_launch_pending = self.rotation is None or self.rotation.in_flight is not None
                 self.handle_stuck_recovery(state)
-            if (self.Time_management.no_detections_check() and self.guarded_state not in PHONE_CONNECTION_STATES
+            if (managed is None and self.Time_management.no_detections_check() and self.guarded_state not in PHONE_CONNECTION_STATES
                     and (managed is None or not managed.finishing_for_battery)):
                 now = time.time()
                 for key, value in self.Play.time_since_detections.items():
@@ -1323,7 +1336,11 @@ def pyla_main(data, *, managed=None):
                     s_time = now
                     c = 0
 
-                self.check_and_handle_brawl_stars_crash()
+                if managed is None:
+                    self.check_and_handle_brawl_stars_crash()
+                elif now - self.time_since_checked_if_brawl_stars_crashed > self.check_if_brawl_stars_crashed_timer:
+                    self.time_since_checked_if_brawl_stars_crashed = now
+                    managed.note_missing_game()
                 adaptive = getattr(self.Play, "adaptive_ball", None)
                 phone_frame = None
                 try:
@@ -1347,7 +1364,7 @@ def pyla_main(data, *, managed=None):
                         self.window_controller.release_movement()
                         emit_recovery_event("stale_feed", f"age={stale_age:.1f}s")
                         if stale_age > 30:
-                            if not self.window_controller.reconnect_scrcpy():
+                            if not self.window_controller.reconnect_scrcpy() and managed is None:
                                 self.restart_brawl_stars()
                         else:
                             if self.sleep_interruptible(1) == "stop":
@@ -1356,7 +1373,8 @@ def pyla_main(data, *, managed=None):
                     continue
 
                 self.record_feed_fps()
-                self._maybe_check_idle(frame)
+                if managed is None:
+                    self._maybe_check_idle(frame)
                 frame_id = phone_frame.number if phone_frame else self.window_controller.get_latest_frame_id()
                 if frame_id == self.last_processed_frame_id:
                     if (adaptive is None or adaptive.mode != "active") and self.should_replay_duplicate_frame(last_ft):
