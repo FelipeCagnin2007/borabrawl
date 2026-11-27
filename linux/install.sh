@@ -11,12 +11,16 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 venv="$data_dir/venv"
 audio_helper="$data_dir/live-audio.jar"
+services_only=false
+if [[ ${1:-} == --services-only ]]; then
+    services_only=true
+    shift
+fi
 
 if [[ $# -gt 1 ]]; then
-    echo 'Uso: linux/install.sh [serial-usb]' >&2
+    echo 'Uso: linux/install.sh [--services-only] [serial-usb]' >&2
     exit 2
 fi
-command -v uv >/dev/null
 if [[ ! -x /usr/bin/adb ]]; then
     echo 'Instale o pacote adb do Ubuntu para habilitar a conexão USB.' >&2
     exit 1
@@ -39,19 +43,24 @@ if [[ ! "$serial" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
 fi
 
 mkdir -p -- "$bin_dir" "$config_dir" "$data_dir" "$state_dir" "$unit_dir"
-if [[ ! -x "$venv/bin/python" ]]; then
-    uv venv --python 3.12 "$venv"
+if $services_only; then
+    "$venv/bin/python" -B -c 'import adbutils, aiohttp, cv2, optuna'
+else
+    command -v uv >/dev/null
+    if [[ ! -x "$venv/bin/python" ]]; then
+        uv venv --python 3.12 "$venv"
+    fi
+    uv pip install --python "$venv/bin/python" --index https://download.pytorch.org/whl/cpu \
+        'torch==2.9.1+cpu' 'torchvision==0.24.1+cpu'
+    uv pip install --python "$venv/bin/python" --requirement "$here/requirements.txt" \
+        --requirement "$here/requirements-training.txt"
+    "$venv/bin/python" -B -c 'import easyocr; easyocr.Reader(["en"], gpu=False, verbose=False)'
 fi
-uv pip install --python "$venv/bin/python" --index https://download.pytorch.org/whl/cpu \
-    'torch==2.9.1+cpu' 'torchvision==0.24.1+cpu'
-uv pip install --python "$venv/bin/python" --requirement "$here/requirements.txt" \
-    --requirement "$here/requirements-training.txt"
-"$venv/bin/python" -B -c 'import easyocr; easyocr.Reader(["en"], gpu=False, verbose=False)'
 
 android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 android_jar=$(printf '%s\n' "$android_sdk"/platforms/android-*/android.jar | sort -V | tail -n 1)
 d8=$(printf '%s\n' "$android_sdk"/build-tools/*/d8 | sort -V | tail -n 1)
-if command -v javac >/dev/null && [[ -x "$d8" && -f "$android_jar" ]]; then
+if ! $services_only && command -v javac >/dev/null && [[ -x "$d8" && -f "$android_jar" ]]; then
     audio_build=$(mktemp -d "$data_dir/.live-audio.XXXXXX")
     trap 'rm -rf -- "$audio_build"' EXIT
     javac --release 11 -cp "$android_jar" -d "$audio_build" "$here/LiveAudio.java"
@@ -74,11 +83,12 @@ unit_path() {
 cat > "$unit_dir/borabrawl.service" <<EOF
 [Unit]
 Description=BoraBrawl com painel web e Android USB
+Conflicts=borabrawl-circuit.service
 
 [Service]
 Type=notify
 WorkingDirectory=${repo//%/%%}/app
-ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --state-dir $(unit_path "$state_dir")
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --dashboard --state-dir $(unit_path "$state_dir/circuit-top3")
 EnvironmentFile=${config_dir//%/%%}/device.env
 Environment=OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 BORABRAWL_ONNX_THREADS=4
 UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
@@ -91,12 +101,14 @@ chmod 644 "$unit_dir/borabrawl.service"
 
 cat > "$unit_dir/borabrawl-circuit.service" <<EOF
 [Unit]
-Description=Circuito Top 3 no Samsung e treino em paralelo do BoraBrawl
+Description=Circuito Top 3 do BoraBrawl no Samsung
+Conflicts=borabrawl.service
+Wants=borabrawl-training.service
 
 [Service]
 Type=notify
 WorkingDirectory=${repo//%/%%}/app
-ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --circuit --state-dir $(unit_path "$state_dir/circuit-top3")
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --dashboard --circuit --state-dir $(unit_path "$state_dir/circuit-top3")
 Restart=on-failure
 RestartSec=5
 EnvironmentFile=${config_dir//%/%%}/device.env
@@ -109,6 +121,29 @@ TimeoutStartSec=25
 TimeoutStopSec=30
 EOF
 chmod 644 "$unit_dir/borabrawl-circuit.service"
+
+cat > "$unit_dir/borabrawl-training.service" <<EOF
+[Unit]
+Description=Treinador offline do BoraBrawl
+
+[Service]
+Type=simple
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web.trainer --state-dir $(unit_path "$state_dir/circuit-top3")
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+Nice=6
+CPUWeight=15
+IOWeight=20
+MemoryHigh=1800M
+MemoryMax=2500M
+UMask=0077
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=8
+EOF
+chmod 644 "$unit_dir/borabrawl-training.service"
 
 cat > "$unit_dir/borabrawl-live.service" <<EOF
 [Unit]

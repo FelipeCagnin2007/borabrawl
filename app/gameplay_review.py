@@ -60,11 +60,19 @@ def queue_progress(row, records, mode):
         return int(row.get(row.get("type", "trophies"), 0)), 0
     records = [item for item in records if item.get("goal_id") == goal and item["mode"] == mode]
     if kind == "wins":
-        return sum(bool(item.get("confirmed")) and won(mode, item.get("result")) for item in records), 0
+        return row.get("legacy_progress", 0) + sum(
+            bool(item.get("confirmed")) and won(mode, item.get("result")) for item in records), 0
+    if kind == "win-streak":
+        streak = 0
+        for item in records:
+            if item.get("trophy_adjusts") or item.get("started") is False:
+                continue
+            streak = streak + 1 if item.get("confirmed") and won(mode, item.get("result")) else 0
+        return streak, 0
     corrections = trophy_adjustments(records)
-    balance, unchecked = 0, 0
+    balance, unchecked = row.get("legacy_progress", 0), 0
     for item in records:
-        if item.get("trophy_adjusts"):
+        if item.get("trophy_adjusts") or item.get("started") is False:
             continue
         if item.get("attempt_id") in corrections:
             balance += corrections[item["attempt_id"]]

@@ -92,9 +92,10 @@ def _new_trophy_card(frame, tab, labels):
 
 
 class EventMenu:
-    def __init__(self, controller, interrupted):
+    def __init__(self, controller, interrupted, *, learning=None):
         self.controller = controller
         self.interrupted = interrupted
+        self.learning = learning
 
     def _wait(self, seconds=0.42):
         deadline = time.monotonic() + seconds
@@ -105,6 +106,30 @@ class EventMenu:
     def _visible_event(self):
         return lobby_event(self.controller.screenshot())
 
+    def _transition(self, image, seconds):
+        if self.learning is None or image is None:
+            return self._wait(seconds)
+        started = time.monotonic()
+        initial = cv2.resize(image, (32, 18))
+        early = started + self.learning.event_wait(min(.42, seconds - .08))
+        deadline = started + seconds
+        previous = None
+        while not self.interrupted() and time.monotonic() < deadline:
+            frame = self.controller.latest()
+            if frame is not None and frame.timestamp >= time.time() - (time.monotonic() - started):
+                pixels = cv2.resize(frame.raw, (32, 18))
+                changed = cv2.absdiff(initial, pixels).mean() >= 8
+                if (changed and previous is not None and frame.number != previous[0]
+                        and cv2.absdiff(previous[1], pixels).mean() < 4 and time.monotonic() >= early):
+                    self.learning.record("event_transition", started, True)
+                    return True
+                previous = frame.number, pixels
+            time.sleep(.05)
+        if not self.interrupted():
+            self.learning.record("event_transition", started, False)
+            return True
+        return False
+
     def select(self, mode, current=None):
         current = current or self._visible_event()
         if current and current.mode == mode:
@@ -114,12 +139,13 @@ class EventMenu:
             return None
         height, width = frame.shape[:2]
         self.controller.click(width * 0.64, height * 0.90)
-        if not self._wait(0.58):
+        if not self._transition(frame, 0.58):
             return None
-        tab = _trophy_tab(self.controller.screenshot())
+        menu = self.controller.screenshot()
+        tab = _trophy_tab(menu)
         if tab is not None and not self.interrupted():
             self.controller.click(*tab)
-            if not self._wait(0.58):
+            if not self._transition(menu, 0.58):
                 return None
         grouped = False
         for page in range(10):
@@ -151,12 +177,12 @@ class EventMenu:
                 x, y = exact["box"]["center"]
                 if 0.08 * height <= y <= 0.94 * height:
                     self.controller.click(x, y)
-                    if self._wait(0.64):
+                    if self._transition(frame, 0.64):
                         continue
                     return None
             if not grouped and (unopened := _new_trophy_card(frame, tab, entries)) is not None:
                 self.controller.click(*unopened)
-                if self._wait(0.58):
+                if self._transition(frame, 0.58):
                     continue
                 return None
             if grouped:

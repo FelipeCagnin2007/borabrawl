@@ -658,6 +658,8 @@ def pyla_main(data, *, managed=None):
                 return
             self.set_latest_state(state)
             self.guarded_state = state
+            if managed is not None and getattr(managed, "lobby_learning", None) is not None:
+                managed.lobby_learning.observe(state)
             runtime_log.log_info("state", format_state_label(state))
             if self.rotation is None:
                 on_queue_file_changed(self.Stage_manager)

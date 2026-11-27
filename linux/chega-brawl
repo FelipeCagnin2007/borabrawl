@@ -21,6 +21,9 @@ for panel_service in borabrawl-circuit.service borabrawl.service; do
         exit 1
     fi
 done
+if [[ $(systemctl --user show borabrawl-training.service -p LoadState --value 2>/dev/null || true) == loaded ]]; then
+    systemctl --user stop borabrawl-training.service
+fi
 if ! $live_stopped; then
     echo 'O jogo fechou, mas houve uma falha ao parar o encoder. Veja journalctl --user -u borabrawl-live.service -n 30.' >&2
     exit 1

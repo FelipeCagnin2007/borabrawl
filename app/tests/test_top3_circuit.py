@@ -213,12 +213,15 @@ class CircuitTests(unittest.TestCase):
             save_json(state / "versions" / f"{identity}.json", candidate)
             self.assertFalse(promote_candidate(state, history, identity)["passed"])
             review = MatchReview(history)
-            for number in range(6):
+            for number in range(20):
                 for group, settings in (("reference", baseline), ("candidate", candidate)):
                     review.append(record(slot, f"{group}-{number}", trial={"group": group, "candidate": identity},
                                          tuning=asdict(effective(settings, slot.mode, slot.brawler)),
+                                         own_goals=int(group == "candidate"),
                                          map_id=42, gesture_ms={"p95": 245 if group == "reference" else 217}))
-            self.assertEqual(len(read_records(history)), 12)
+                if number == 5:
+                    self.assertFalse(promote_candidate(state, history, identity)["passed"])
+            self.assertEqual(len(read_records(history)), 40)
             self.assertTrue(promote_candidate(state, history, identity)["passed"])
             self.assertEqual(active_policy(state), candidate)
             rollback(state, revision(baseline))
@@ -400,13 +403,14 @@ class CircuitTests(unittest.TestCase):
             progress = reports(review.rows, policy=baseline)
             progress[slot].update(matches=5, current=0, best=0)
             context = {"venue": "test-venue", "engine": engine_revision(), "game_build": "test"}
-            for index in range(12):
+            for index in range(40):
                 trial, result = automatic_trial(state, history, progress, {slot.mode}, context)
                 group = "candidate" if index % 2 else "reference"
                 self.assertIsNone(result)
                 self.assertEqual(trial["group"], group)
                 settings = proposed if group == "candidate" else baseline
                 review.append(record(slot, f"trial-{index}", trial=trial, map_id=81,
+                                     own_goals=int(group == "candidate"),
                                      tuning=asdict(effective(settings, slot.mode, slot.brawler)),
                                      gesture_ms={"p95": 160 if group == "candidate" else 180}))
             trial, result = automatic_trial(state, history, progress, {slot.mode}, context)

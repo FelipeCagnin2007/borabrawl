@@ -3,86 +3,178 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>BoraBrawl</title>
-  <link rel="stylesheet" href="/static/panel.css?v=circuit">
-  <script type="module" src="/static/panel.js?v=reactive-circuit"></script>
+  <link rel="stylesheet" href="/static/panel.css?v=mocha-1">
+  <script type="module" src="/static/panel.js?v=mocha-1"></script>
 </head>
 <body>
-  <main class="page">
-    <header class="top">
-      <h1>Bora<span>Brawl</span></h1>
-      <div class="system-state">
-        <span class="connection"><span class="light" id="usb-light"></span><span id="usb-label">Conectando ao Samsung</span></span>
-        <span class="battery"><span id="battery">Bateria indisponível</span><progress id="charge-meter" max="100" aria-label="Bateria do Samsung" hidden></progress></span>
-        <span id="display-state" hidden></span>
-        <span class="mute" id="mute" hidden>Silêncio total</span>
-      </div>
-    </header>
-
-    <div class="workspace">
-      <section class="live" aria-labelledby="screen-title">
-        <header class="section-head">
-          <h2 id="screen-title">Tela do Samsung</h2>
-          <span id="screen-mode">Aguardando vídeo</span>
-        </header>
-        <div class="device">
-          <div id="viewport" class="viewport">
-            <canvas id="screen" aria-label="Imagem ao vivo do Samsung" hidden></canvas>
-            <p class="screen-message" id="screen-message">Aguardando o vídeo pela USB.</p>
-          </div>
-        </div>
-        <div class="transport">
-          <div class="run-state">
-            <span class="light" id="run-light"></span>
-            <strong id="phase">Parado</strong>
-            <span id="ips" hidden></span>
-          </div>
-          <div class="actions">
-            <button id="open-game" class="secondary" hidden>Abrir jogo</button>
-            <button id="stop" class="secondary" disabled>Parar</button>
-            <button id="pause" class="secondary" disabled>Pausar</button>
-            <button id="start" class="primary" disabled>Iniciar</button>
-          </div>
-        </div>
-        <p class="feedback" id="match-intent" hidden></p>
-        <p class="feedback" id="match-progress" hidden></p>
-        <button class="secondary" id="continue-review" hidden>Retomar após revisão</button>
-        <details class="validation-progress" id="validation-progress" hidden>
-          <summary>Sequências por brawler</summary>
-          <ul id="validation-pairs"></ul>
-        </details>
-        <details class="validation-progress" id="circuit-training" hidden>
-          <summary id="circuit-training-summary">Treino offline</summary>
-          <p class="feedback" id="circuit-training-note"></p>
-          <ul id="circuit-training-pairs"></ul>
-        </details>
-        <p class="feedback" id="stream-health" hidden></p>
-        <p class="feedback" id="battery-shutdown" role="status" hidden></p>
-        <p class="feedback" id="feedback" role="status"></p>
-      </section>
-
-      <section class="setup" aria-labelledby="setup-title">
-        <header class="section-head">
-          <h2 id="setup-title">Fila de partidas</h2>
-          <button id="save" class="text-button" disabled>Salvar</button>
-        </header>
-        <div class="fields">
-          <label for="mode">Evento da fila</label>
-          <select id="mode" disabled></select>
-          <p class="mode-hint" id="mode-hint"></p>
-        </div>
-        <div class="queue-area">
-          <h3>Brawlers</h3>
-          <p id="empty">Adicione um brawler para iniciar.</p>
-          <ol id="queue"></ol>
-          <form id="add" class="add-row">
-            <label class="sr-only" for="brawler">Brawler</label>
-            <select id="brawler" disabled required></select>
-            <button class="secondary" id="add-brawler" disabled>Adicionar</button>
-          </form>
-        </div>
-      </section>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <h1>BoraBrawl</h1>
+      <dl class="indicators">
+        <div><dt>Samsung</dt><dd id="usb-status">Conectando</dd></div>
+        <div><dt>Bateria</dt><dd id="battery-status">—</dd></div>
+        <div><dt>Automação</dt><dd id="bot-status">—</dd></div>
+        <div><dt>Live</dt><dd id="live-status">—</dd></div>
+      </dl>
     </div>
+  </header>
+  <main class="shell">
+    <nav class="tabs" role="tablist" aria-label="Painel BoraBrawl">
+      <button id="tab-gameplay" role="tab" aria-selected="true" aria-controls="gameplay">Gameplay</button>
+      <button id="tab-training" role="tab" aria-selected="false" aria-controls="training" tabindex="-1">Treinamento</button>
+      <button id="tab-performance" role="tab" aria-selected="false" aria-controls="performance" tabindex="-1">Desempenho</button>
+    </nav>
+    <p id="feedback" class="feedback" role="status" hidden></p>
+    <section id="gameplay" role="tabpanel" aria-labelledby="tab-gameplay">
+      <div class="gameplay-grid">
+        <section class="surface queue">
+          <header class="section-head">
+            <h2>Fila de partidas</h2>
+            <button id="save-queue" type="button" disabled>Salvar fila</button>
+          </header>
+          <div class="fields">
+            <label>Agenda<select id="schedule"><option value="single">Modo único</option><option value="rotation">Rodízio</option></select></label>
+            <label><span id="mode-label">Modo</span><select id="mode"></select></label>
+          </div>
+          <form id="add-goal" class="goal-form">
+            <label>Brawler<select id="brawler" required></select></label>
+            <label>Meta<select id="new-kind"><option value="win-streak">Vitórias consecutivas</option><option value="trophies-earned">Saldo de troféus</option></select></label>
+            <label class="target">Quantidade<input id="new-target" type="number" required min="1" max="100000" value="2"></label>
+            <button class="add-button">Adicionar</button>
+          </form>
+          <p id="roster-note" class="muted" hidden>A lista de desbloqueados será confirmada no Samsung.</p>
+          <div class="table-wrap" id="queue-wrap">
+            <table>
+              <thead><tr><th>Brawler / modo</th><th>Meta</th><th>Progresso</th><th><span class="sr-only">Ações</span></th></tr></thead>
+              <tbody id="queue-rows"></tbody>
+            </table>
+          </div>
+          <p id="queue-empty" class="empty">Adicione um brawler para começar.</p>
+          <div class="actions queue-actions">
+            <button id="start-queue" class="primary" disabled>Iniciar fila</button>
+            <button id="pause-bot" disabled>Pausar</button>
+            <button id="stop-bot" disabled>Parar no lobby</button>
+            <button id="start-circuit" disabled>Iniciar Circuito Top 3</button>
+          </div>
+          <p id="match-status" class="line muted" aria-live="polite"></p>
+        </section>
+        <div class="side">
+          <section class="surface">
+            <header class="section-head compact">
+              <h2>Vídeo do Samsung</h2>
+              <div class="actions">
+                <button id="show-video" aria-controls="video-viewport">Abrir vídeo</button>
+                <button id="minimize-video" aria-controls="video-viewport" hidden>Minimizar</button>
+                <button id="close-video" aria-controls="video-viewport" hidden>Fechar</button>
+              </div>
+            </header>
+            <div id="video-viewport" class="viewport" hidden>
+              <canvas id="video-canvas" width="960" height="540" aria-label="Imagem do Samsung"></canvas>
+              <p id="video-message" class="video-message">Aguardando a captura.</p>
+            </div>
+            <div class="device-line">
+              <p id="device-note" class="muted"></p>
+              <button id="open-game" hidden>Abrir jogo</button>
+            </div>
+          </section>
+          <section class="surface">
+            <header class="section-head compact"><h2>Live no YouTube</h2></header>
+            <p id="live-note" class="line muted"></p>
+            <div class="actions">
+              <button id="start-live" disabled>Iniciar live</button>
+              <button id="stop-live" disabled>Encerrar live</button>
+              <a href="https://studio.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube Studio ↗</a>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+    <section id="training" role="tabpanel" aria-labelledby="tab-training" hidden>
+      <section class="surface">
+        <header class="section-head">
+          <h2>Treino no Ubuntu</h2>
+          <div class="actions">
+            <button id="start-training" class="primary">Iniciar treino</button>
+            <button id="pause-training" disabled>Pausar treino</button>
+            <button id="stop-training" disabled>Encerrar treino</button>
+          </div>
+        </header>
+        <dl id="training-metrics" class="metrics"></dl>
+        <p id="training-note" class="line muted"></p>
+        <p id="training-extra" class="line muted" hidden></p>
+        <div id="versions-wrap" class="actions" hidden>
+          <label>Versão aprovada anterior<select id="policy-versions"></select></label>
+          <button id="rollback-training">Restaurar versão</button>
+        </div>
+      </section>
+      <div class="training-grid">
+        <section class="surface">
+          <header class="section-head"><h2>Circuito Top 3</h2><span id="circuit-count" class="muted"></span></header>
+          <div class="table-wrap">
+            <table><thead><tr><th>Evento / brawler</th><th>Série</th><th>Partidas</th><th>Última evidência</th></tr></thead>
+              <tbody id="circuit-rows"></tbody></table>
+          </div>
+        </section>
+        <div class="side">
+          <section class="surface">
+            <header class="section-head"><h2>Validação de versões</h2></header>
+            <div id="field-details" class="muted"></div>
+          </section>
+          <section class="surface">
+            <header class="section-head"><h2>Impacto no Samsung</h2></header>
+            <dl id="impact-metrics" class="metrics"></dl>
+            <p id="impact-note" class="muted"></p>
+          </section>
+          <details class="surface">
+            <summary>Resultados da arena</summary>
+            <div class="table-wrap">
+              <table><thead><tr><th>Evento / brawler</th><th>Vitórias</th><th>Amostra</th></tr></thead>
+                <tbody id="simulation-rows"></tbody></table>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section id="performance" role="tabpanel" aria-labelledby="tab-performance" hidden>
+      <section class="surface">
+        <header class="section-head"><h2>Partidas no Samsung</h2></header>
+        <form id="performance-filters" class="filters">
+          <label>Rodada<select name="round"><option value="current">Atual</option></select></label>
+          <label>Modo<select name="mode"><option value="">Todos</option></select></label>
+          <label>Brawler<select name="brawler"><option value="">Todos</option></select></label>
+          <label>Mapa<select name="map"><option value="">Todos</option></select></label>
+          <label>Versão<select name="version"><option value="">Todas</option></select></label>
+          <label>De<input type="date" name="from"></label>
+          <label>Até<input type="date" name="to"></label>
+          <button>Filtrar</button>
+        </form>
+        <dl id="performance-metrics" class="metrics"></dl>
+      </section>
+      <div class="training-grid">
+        <section class="surface">
+          <header class="section-head"><h2>Resultados recentes</h2></header>
+          <p id="performance-empty" class="empty">Aguardando partidas confirmadas.</p>
+          <div class="table-wrap">
+            <table id="results-table" hidden>
+              <thead><tr><th>Partida</th><th>Resultado</th><th>Troféus</th><th>Replay</th></tr></thead>
+              <tbody id="performance-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="surface lobby">
+          <header class="section-head"><h2>Interações no lobby</h2></header>
+          <p id="lobby-empty" class="empty">Aguardando transições observadas.</p>
+          <div class="table-wrap">
+            <table id="lobby-table" hidden>
+              <thead><tr><th>Ação</th><th>Confirmadas</th><th>Tempo p95</th></tr></thead>
+              <tbody id="lobby-rows"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
   </main>
 </body>
 </html>

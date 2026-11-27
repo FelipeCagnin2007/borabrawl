@@ -10,7 +10,8 @@ from circuit_rules import BALL, BOUNTY, CIRCUIT, GEMS, KNOCKOUT, SERIES_LENGTH, 
 from gameplay_review import read_records, won
 
 
-TRIAL_SAMPLES = 6
+CANARY_SAMPLES = 6
+TRIAL_SAMPLES = 20
 
 
 def active_policy(state):
@@ -100,9 +101,8 @@ def compare_candidate(state, history, candidate, *, samples=TRIAL_SAMPLES, conte
                   and trial["gesture_p95"] <= baseline["gesture_p95"] and trial["deaths"] <= baseline["deaths"]
                   and all(trial[key] >= baseline[key] for key in outcomes))
         checks.append({"mode": slot.mode, "brawler": slot.brawler, "reference": baseline, "candidate": trial, "passed": passed})
-    improved = any(check["passed"] and (
-        any(check["candidate"][key] > check["reference"][key] for key in ("qualified", "wins", "series", "objective"))
-        or check["candidate"]["gesture_p95"] < check["reference"]["gesture_p95"]) for check in checks)
+    improved = any(check["passed"] and any(check["candidate"][key] > check["reference"][key]
+                   for key in ("qualified", "wins", "series", "objective")) for check in checks)
     return {"candidate": candidate, "baseline": revision(before), "passed": improved and all(c["passed"] for c in checks),
             "checks": checks, "context": context}
 
@@ -138,7 +138,7 @@ def automatic_trial(state, history, progress, available, context):
             key = f"{focus.get('mode')}/{focus.get('brawler')}"
             report = progress_by_key.get(key, {})
             if (offer.get("baseline") == baseline_id and focus.get("mode") in available and
-                    report.get("matches", 0) >= 5 and report.get("current") == 0
+                    (report.get("current") == 2 or report.get("matches", 0) >= 5 and report.get("current") == 0)
                     and re.fullmatch(r"[a-f0-9]{20}", str(offer.get("version", "")))
                     and not (state / "field_checks" / f"{offer['version']}.json").is_file()):
                 active = {"version": offer["version"], "baseline": baseline_id}
@@ -156,10 +156,24 @@ def automatic_trial(state, history, progress, available, context):
             continue
         affected.append(progress_item)
         pairs = _matched_rows(rows, slot, version, before, after)
+        if len(pairs) >= CANARY_SAMPLES:
+            first = pairs[:CANARY_SAMPLES]
+            previous = _metrics([pair[0] for pair in first], slot.mode)
+            next_ = _metrics([pair[1] for pair in first], slot.mode)
+            slow = (previous["gesture_p95"] and next_["gesture_p95"]
+                    and next_["gesture_p95"] > 1.25 * previous["gesture_p95"])
+            unsafe = next_["deaths"] >= previous["deaths"] + 4 or next_["wins"] + 4 <= previous["wins"]
+            if slow or unsafe:
+                result = {"candidate": version, "baseline": baseline_id, "passed": False, "canary": True,
+                          "checks": [{"mode": slot.mode, "brawler": slot.brawler,
+                                      "reference": previous, "candidate": next_, "passed": False}]}
+                save_json(state / "field_checks" / f"{version}.json", result)
+                active_file.unlink(missing_ok=True)
+                return None, result
         if len(pairs) >= TRIAL_SAMPLES:
             continue
         waiting = True
-        if slot.mode not in available:
+        if slot.mode not in available or progress_item["current"] == 1:
             continue
         key = f"{slot.mode}/{slot.brawler}"
         samples = [row for row in rows if row.get("started") is True and (row.get("trial") or {}).get("candidate") == version

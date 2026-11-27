@@ -17,10 +17,12 @@ GIB = 1024 ** 3
 
 
 class CircuitTraining:
-    def __init__(self, path, history):
+    def __init__(self, path, history, *, persistent=False):
         self.path = Path(path)
         self.history = Path(history)
         self._process = None
+        self._persistent = persistent
+        self._workers = 0
         self._lock = threading.Lock()
         self._next_run = 0.0
         self._phase = "waiting"
@@ -54,16 +56,26 @@ class CircuitTraining:
             self._disk_check_at = now + 30
         return self._enough_disk
 
+    def _signal(self, process, sig):
+        try:
+            if self._persistent:
+                os.killpg(process.pid, sig)
+            else:
+                process.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
     def _stop_process(self):
         process, self._process = self._process, None
+        self._workers = 0
         if process is not None and process.poll() is None:
-            process.terminate()
-            if self._phase == "throttled":
-                process.send_signal(signal.SIGCONT)
+            self._signal(process, signal.SIGTERM)
+            if self._phase in {"paused", "throttled"}:
+                self._signal(process, signal.SIGCONT)
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                process.kill()
+                self._signal(process, signal.SIGKILL)
                 process.wait()
 
     def request(self, slot):
@@ -101,7 +113,7 @@ class CircuitTraining:
             elif phase != "complete":
                 self._complete = False
 
-    def tick(self, *, playing=False, fps=None, p95=None, connected=True, complete=False):
+    def tick(self, *, playing=False, fps=None, p95=None, connected=True, complete=False, paused=False, phone_busy=False):
         with self._lock:
             if self._closed:
                 return
@@ -109,30 +121,53 @@ class CircuitTraining:
                 self._stop_process()
                 self._phase = "complete" if complete else "storage"
                 return
+            if (playing and isinstance(fps, (int, float)) and fps > 0 and isinstance(p95, (int, float))):
+                active = self._process is not None and self._phase == "training" and not paused
+                group = self._device_samples["with_training" if active else "without_training"]
+                group.append((round(fps, 1), int(p95)))
+                del group[:-120]
+            if paused:
+                if self._process is not None and self._phase not in {"paused", "throttled"}:
+                    self._signal(self._process, signal.SIGSTOP)
+                self._phase = "paused"
+                return
+            if self._phase == "paused" and self._process is not None:
+                self._signal(self._process, signal.SIGCONT)
+                self._phase = "training"
             if self._process is not None and (exit_code := self._process.poll()) is not None:
                 self._process = None
+                self._workers = 0
                 self._phase = "waiting" if exit_code in {0, -15} else "error"
                 self._next_run = time.monotonic() + (18 if exit_code == 0 else 45)
             if playing:
                 active = self._process is not None and self._phase == "training"
-                group = self._device_samples["with_training" if active else "without_training"]
-                if isinstance(fps, (int, float)) and fps > 0 and isinstance(p95, (int, float)):
-                    group.append((round(fps, 1), int(p95)))
-                    del group[:-120]
                 low = not connected or isinstance(fps, (int, float)) and 0 < fps < 36 or isinstance(p95, (int, float)) and p95 > 300
+                baseline = self._device_samples["without_training"]
+                if active and len(baseline) >= 15 and isinstance(fps, (int, float)) and isinstance(p95, (int, float)):
+                    low |= fps < .95 * median(row[0] for row in baseline)
+                    low |= p95 > 1.10 * median(row[1] for row in baseline)
                 self._pressure = self._pressure + 1 if low else 0
             else:
                 self._pressure = 0
             if self._pressure >= 3:
                 self._paused_until = time.monotonic() + 12
                 if self._process is not None and self._phase != "throttled":
-                    self._process.send_signal(signal.SIGSTOP)
+                    self._signal(self._process, signal.SIGSTOP)
                     self._phase = "throttled"
             if self._phase == "throttled" and self._process is not None:
                 if not playing or time.monotonic() >= self._paused_until:
-                    self._process.send_signal(signal.SIGCONT)
+                    self._signal(self._process, signal.SIGCONT)
                     self._phase = "training"
                 return
+            workers = 1
+            if self._persistent:
+                benchmark = read_json(self.path / "worker_limits.json", {})
+                cap = 2 if playing else 1 if phone_busy else 3
+                limit = benchmark.get("playing" if playing else "idle", 1)
+                if type(limit) is int:
+                    workers = max(1, min(cap, limit))
+                if self._process is not None and self._workers != workers:
+                    self._stop_process()
             if self._process is not None or time.monotonic() < self._next_run:
                 return
             if playing and self._pressure >= 3:
@@ -141,7 +176,9 @@ class CircuitTraining:
             command = [sys.executable, "-B", "-m", "tools.train_circuit", "--state-dir", str(self.path),
                        "--history", str(self.history), "--samples", "8"]
             # Reserve the fourth window for the independent experimental queue.
-            if self._launches % 4 == 3:
+            if self._persistent:
+                command.extend(("--cycles", "0", "--queue", "mixed", "--workers", str(workers)))
+            elif self._launches % 4 == 3:
                 command.extend(("--queue", "extras"))
             try:
                 self._process = subprocess.Popen(command, env=env, start_new_session=True)
@@ -151,25 +188,34 @@ class CircuitTraining:
             else:
                 self._phase = "training"
                 self._launches += 1
+                self._workers = workers
+
+    def _runtime_status(self):
+        impact = {key: {"samples": len(rows), "fps": round(median(row[0] for row in rows), 1),
+                        "gesture_p95": round(median(row[1] for row in rows), 1)}
+                  for key, rows in self._device_samples.items() if rows}
+        return {"phase": self._phase, "workers": self._workers if self._phase == "training" else 0,
+                "device_impact": impact}
+
+    def runtime_status(self):
+        with self._lock:
+            return self._runtime_status()
 
     def status(self):
         with self._lock:
             saved = read_json(self.path / "training.json", {})
             accepted = saved.get("accepted") or {}
             extra = read_json(self.path / "extras" / "training.json", {})
-            impact = {key: {"samples": len(rows), "fps": round(median(row[0] for row in rows), 1),
-                            "gesture_p95": round(median(row[1] for row in rows), 1)}
-                      for key, rows in self._device_samples.items() if rows}
             extra_details = {key: extra[key] for key in ("cycle", "focus", "simulations_per_hour") if key in extra}
             if extra.get("simulations_per_wall_hour") is not None:
                 extra_details["simulations_per_hour"] = extra["simulations_per_wall_hour"]
-            return {"phase": self._phase, "cycle": saved.get("cycle", 0), "focus": saved.get("focus"),
+            return {**self._runtime_status(), "cycle": saved.get("cycle", 0), "focus": saved.get("focus"),
                     "accepted": {key: accepted[key] for key in ("scope", "parameter", "value", "changes") if key in accepted},
                     "policy": saved.get("policy"), "observed": saved.get("observed"), "results": saved.get("results", []),
+                    "replay_observations": saved.get("replay_observations"),
                     "arena": saved.get("arena"), "self_play": bool(saved.get("self_play")),
                     "field_offer": saved.get("field_offer"), "optimizer": saved.get("optimizer"),
                     "simulations_per_hour": saved.get("simulations_per_wall_hour", saved.get("simulations_per_hour")),
-                    "device_impact": impact,
                     "usb_benchmark": read_json(self.path / "usb_benchmark.json"),
                     "monitor": self._monitor.get("latest"),
                     "extras": extra_details}

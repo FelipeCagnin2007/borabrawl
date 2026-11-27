@@ -61,7 +61,11 @@ class Panel:
         app.router.add_get("/api/setup", self.get_setup)
         app.router.add_put("/api/setup", self.save_setup)
         app.router.add_post("/api/game/open", self.open_game)
-        app.router.add_post(r"/api/bot/{action:start|pause|resume|stop|stop-at-lobby|review-continue}", self.command)
+        app.router.add_post(r"/api/bot/{action:start|start-circuit|pause|resume|stop|stop-at-lobby|review-continue}", self.command)
+        app.router.add_post(r"/api/live/{action:start|stop}", self.live_command)
+        app.router.add_post(r"/api/training/{action:start|pause|resume|stop|rollback/[a-f0-9]+}", self.training_command)
+        app.router.add_get("/api/performance", self.performance)
+        app.router.add_get("/api/replay/{round}/{match}/{scene}", self.replay)
         app.router.add_get("/ws", self.websocket)
         app.on_shutdown.append(self.close_viewers)
         return app
@@ -90,6 +94,28 @@ class Panel:
     async def open_game(self, request):
         return await self.mutate(self.session.show_game, None)
 
+    async def live_command(self, request):
+        return await self.mutate(self.session.command_live, request.match_info["action"])
+
+    async def training_command(self, request):
+        return await self.mutate(self.session.command_training, request.match_info["action"])
+
+    async def performance(self, request):
+        from .performance import performance
+
+        try:
+            return web.json_response(await asyncio.to_thread(performance, request.query))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def replay(self, request):
+        from .performance import replay_scene
+
+        path = replay_scene(request.match_info["round"], request.match_info["match"], request.match_info["scene"])
+        if path is None:
+            raise web.HTTPNotFound()
+        return web.FileResponse(path)
+
     async def mutate(self, operation, arg):
         from .session import Conflict
 
@@ -99,6 +125,8 @@ class Panel:
             return web.json_response({"error": str(exc)}, status=409)
         except (ValueError, TypeError) as exc:
             return web.json_response({"error": str(exc) or "Dados inválidos."}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
 
     @staticmethod
     def encode_frame(frame):
@@ -107,7 +135,7 @@ class Panel:
         ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 78])
         return struct.pack(">IHH", frame.geometry, width, height) + jpg.tobytes() if ok else b""
 
-    async def send_frames(self, ws, *, game_only=False, timestamps=False):
+    async def send_frames(self, ws, *, game_only=False, timestamps=False, preview=False):
         last_id = 0
         game_visible = False
         next_focus_check = 0.0
@@ -139,7 +167,7 @@ class Panel:
                             payload = struct.pack(">4sd", b"BOR2", frame.timestamp) + payload
                         await asyncio.wait_for(ws.send_bytes(payload), timeout=2)
                     last_id = frame.number
-                interval = 1 / 30 if game_only else 1 / 6 if self._stream_readers else 0.1
+                interval = 1 / 30 if game_only else .4 if preview else 1 / 6 if self._stream_readers else 0.1
                 now = clock()
                 next_tick = max(next_tick + interval, now)
                 await asyncio.sleep(max(0, next_tick - now))
@@ -171,15 +199,16 @@ class Panel:
     async def websocket(self, request):
         game_only = request.query.get("source") == "game"
         timestamps = game_only and request.query.get("timestamps") == "1"
+        preview = not game_only and request.query.get("view") == "preview"
         ws = web.WebSocketResponse(heartbeat=4, max_msg_size=2048)
         await ws.prepare(request)
         self.viewers.add(ws)
         if game_only:
             self._stream_readers += 1
-        sender = asyncio.create_task(self.send_frames(ws, game_only=game_only, timestamps=timestamps))
+        sender = asyncio.create_task(self.send_frames(ws, game_only=game_only, timestamps=timestamps, preview=preview))
         try:
             async for message in ws:
-                if message.type == WSMsgType.TEXT and not game_only:
+                if message.type == WSMsgType.TEXT and not game_only and not preview:
                     await self.handle_touch(ws, message.data)
         finally:
             sender.cancel()
@@ -278,6 +307,7 @@ def main():
     profiles.add_argument("--validation", action="store_true", help="Avaliação anterior de Fute-Brawl e Combate Triplo")
     profiles.add_argument("--circuit", action="store_true", help="Circuito no Samsung com simulação em paralelo")
     parser.add_argument("--training-only", action="store_true", help="Executa somente a simulação do circuito")
+    parser.add_argument("--dashboard", action="store_true", help="Habilita os perfis editáveis e o treinador independente")
     parser.add_argument("--authorized-venue", default=os.environ.get("BORABRAWL_CIRCUIT_VENUE"),
                         help="Identificador esperado no manifesto da sala autorizada")
     parser.add_argument("--authorized-room", type=Path, default=os.environ.get("BORABRAWL_CIRCUIT_ROOM"),
@@ -312,9 +342,9 @@ def main():
     elif args.circuit and not args.training_only and args.authorized_venue:
         LOG.warning("Configure o manifesto da sala de teste para habilitar partidas no circuito.")
     controller = UsbController(args.serial, package=room.package if room else None)
-    matchmaking = args.circuit and not (args.training_only or args.authorized_room or args.authorized_venue)
+    matchmaking = (args.circuit or args.dashboard) and not (args.training_only or args.authorized_room or args.authorized_venue)
     session = Session(controller, validation=args.validation, circuit=args.circuit, circuit_room=room,
-                      circuit_matchmaking=matchmaking)
+                      circuit_matchmaking=matchmaking, dashboard=args.dashboard)
     exit_status = 0
     try:
         asyncio.run(serve(session, args.port))

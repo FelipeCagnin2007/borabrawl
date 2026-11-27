@@ -1,3 +1,4 @@
 minari[hdf5]>=0.5.1,<0.5.4
 numpy>=1.26,<2
 optuna>=4.6,<5
+pettingzoo>=1.25,<2

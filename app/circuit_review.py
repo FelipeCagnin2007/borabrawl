@@ -4,6 +4,8 @@ from collections import Counter
 import math
 from statistics import median
 
+from circuit_episodes import KINDS
+from circuit_policy import read_json
 from circuit_rules import BALL, CIRCUIT, GEMS, qualifying_failure
 from gameplay_review import read_records
 
@@ -52,9 +54,11 @@ def _percentile(values, fraction):
     return values[math.ceil(len(values) * fraction) - 1] if values else None
 
 
-def review_device(history, *, limit=55):
-    rows = [row for row in read_records(history) if row.get("source") == "device" and row.get("circuit") == CIRCUIT
-            and not row.get("boundary") and not row.get("reconciles_attempt")][-limit:] if history else []
+def review_device(history, *, limit=55, reserved_sessions=()):
+    rows = [row for row in read_records(history) if row.get("source") == "device"
+            and (row.get("circuit") == CIRCUIT or row.get("training_round"))
+            and not row.get("boundary") and not row.get("reconciles_attempt")
+            and not row.get("trophy_adjusts") and row.get("session") not in reserved_sessions][-limit:] if history else []
     delays = {"p50": [], "p95": []}
     failures, pairs, by_pair = Counter(), Counter(), {}
     confirmed = 0
@@ -76,3 +80,33 @@ def review_device(history, *, limit=55):
             "latency_samples": len(delays["p50"]),
             "latency_ms": round(median(delays["p50"])) if delays["p50"] else None,
             "latency_p95_ms": _percentile(delays["p95"], .75)}
+
+
+def review_replays(directory, *, mode, brawler, training_round, reserved_sessions=()):
+    recent = []
+    for path in directory.glob("*.json"):
+        try:
+            recent.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    count = blocked = attempts = 0
+    latencies = []
+    reserved = set(reserved_sessions)
+    attacks = {KINDS[kind] for kind in ("attack", "quick_shot", "charge", "stream", "super")}
+    for _, file in sorted(recent, reverse=True)[:32]:
+        episode = read_json(file, {})
+        meta = episode.get("metadata", {})
+        if (meta.get("source") != "device" or meta.get("mode") != mode or meta.get("brawler") != brawler
+                or meta.get("training_round") != training_round or meta.get("session") in reserved):
+            continue
+        count += 1
+        info = episode.get("infos", {})
+        for confidence, executed, latency, collision in zip(*(info.get(key, ()) for key in (
+                "confidence", "executed", "latency_ms", "line_blocked"))):
+            if confidence >= .75:
+                blocked += bool(collision)
+                if executed in attacks and 20 <= latency <= 650:
+                    attempts += 1
+                    latencies.append(latency)
+    return {"episodes": count, "confirmed_actions": attempts, "blocked": blocked,
+            "latency_p95_ms": _percentile(latencies, .95)}

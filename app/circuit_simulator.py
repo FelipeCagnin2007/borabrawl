@@ -56,20 +56,25 @@ def _walk(origin, target, length):
 
 
 def _clear(origin, target, walls, padding=0):
+    ox, oy = origin
+    tx, ty = target
+    dx, dy = tx - ox, ty - oy
+    near_x, far_x = (ox, tx) if dx >= 0 else (tx, ox)
+    near_y, far_y = (oy, ty) if dy >= 0 else (ty, oy)
     for x, y, w, h in walls:
+        left, right, top, bottom = x - padding, x + w + padding, y - padding, y + h + padding
+        if left > far_x or right < near_x or top > far_y or bottom < near_y:
+            continue
         lower, upper = 0.0, 1.0
-        for start, end, small, big in ((origin[0], target[0], x - padding, x + w + padding),
-                                       (origin[1], target[1], y - padding, y + h + padding)):
-            delta = end - start
-            if not delta:
-                if not small <= start <= big:
-                    break
-                continue
-            cross = sorted(((small - start) / delta, (big - start) / delta))
-            lower, upper = max(lower, cross[0]), min(upper, cross[1])
-            if lower > upper:
-                break
-        else:
+        if dx > 0:
+            lower, upper = max(lower, (left - ox) / dx), min(upper, (right - ox) / dx)
+        elif dx < 0:
+            lower, upper = max(lower, (right - ox) / dx), min(upper, (left - ox) / dx)
+        if dy > 0:
+            lower, upper = max(lower, (top - oy) / dy), min(upper, (bottom - oy) / dy)
+        elif dy < 0:
+            lower, upper = max(lower, (bottom - oy) / dy), min(upper, (top - oy) / dy)
+        if lower <= upper:
             return False
     return True
 

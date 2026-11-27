@@ -460,16 +460,25 @@ class BallControl:
         stalled = not relative_move and now - self.progress[2] >= 1.55
         if reversals >= 2 or stalled:
             self.progress = (goal, distance, now)
+            openings = []
             for side in (1, -1):
                 rx, ry = dx - 1.45 * dy * side, dy + 1.45 * dx * side
                 point = position[0] + tile * rx, position[1] + tile * ry
                 if 165 < point[0] < 795 and 49 < point[1] < 508 and path_clear(position, point):
-                    hold = self.circuit_tuning.route_ms / 1000 if self.circuit_tuning is not None else 0.72
-                    self.route = goal, rx, ry, now + hold
-                    self.heading = None
-                    self.counts["route_changes"] += 1
-                    self._example("route_change", self.last_phone_frame, target=point)
-                    return replace(action, move=point)
+                    openings.append((point, rx, ry))
+            if openings:
+                def exposure(option):
+                    point = option[0]
+                    enemies = self.latest.enemies if self.latest is not None else ()
+                    return sum(1 / max(tile, math.dist(point, enemy.position)) for enemy in enemies)
+
+                point, rx, ry = min(openings, key=exposure)
+                hold = self.circuit_tuning.route_ms / 1000 if self.circuit_tuning is not None else 0.72
+                self.route = goal, rx, ry, now + hold
+                self.heading = None
+                self.counts["route_changes"] += 1
+                self._example("route_change", self.last_phone_frame, target=point)
+                return replace(action, move=point)
         return action
 
     def _quick_shot_target(self, action, tile, walls, play):

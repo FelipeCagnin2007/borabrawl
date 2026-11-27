@@ -40,18 +40,17 @@ elif [[ $# -ne 0 ]]; then
 fi
 
 if [[ $panel_service == borabrawl-circuit.service ]]; then
-    if systemctl --user is-active --quiet borabrawl.service borabrawl-live.service; then
-        echo 'O painel normal ou a live está em uso. O circuito usa a mesma porta e o mesmo Samsung.' >&2
-        exit 1
+    if systemctl --user is-active --quiet borabrawl.service; then
+        systemctl --user start borabrawl-training.service
+        curl -fsS --max-time 12 -X POST -H 'Origin: http://127.0.0.1:8765' \
+            http://127.0.0.1:8765/api/bot/start-circuit >/dev/null
+        panel_service=borabrawl.service
     fi
 elif systemctl --user is-active --quiet borabrawl-circuit.service; then
-    echo 'O circuito está em uso. Use chega-brawl para encerrar a sessão atual.' >&2
-    exit 1
+    panel_service=borabrawl-circuit.service
 fi
 
-panel_running=true
 if ! systemctl --user is-active --quiet "$panel_service"; then
-    panel_running=false
     if ! systemctl --user is-active --quiet borabrawl-live.service; then
         systemctl --user daemon-reload
     fi
@@ -66,26 +65,27 @@ if $live; then
         echo 'Conecte e autorize o Samsung por USB antes de iniciar a transmissão.' >&2
         exit 1
     fi
-    if ! systemctl --user start borabrawl-live.service; then
-        echo 'A transmissão não iniciou. Veja journalctl --user -u borabrawl-live.service -n 30.' >&2
-        exit 1
-    fi
-    echo 'Encoder conectado ao YouTube. O jogo será aberto no Samsung.'
 fi
 
 if ! systemctl --user start "$panel_service"; then
-    if $live; then
-        systemctl --user stop borabrawl-live.service || true
-    fi
     echo "O painel não iniciou. Veja journalctl --user -u $panel_service -n 40." >&2
     exit 1
 fi
-if $live && $panel_running; then
-    if ! curl -fsS --max-time 12 -X POST -H 'Origin: http://127.0.0.1:8765' \
-        http://127.0.0.1:8765/api/game/open >/dev/null; then
-        systemctl --user stop borabrawl-live.service || true
-        echo 'O Samsung não abriu o Brawl Stars. Confira a conexão e desbloqueie o aparelho.' >&2
+if $live; then
+    started=false
+    for ((attempt = 0; attempt < 15; attempt++)); do
+        if response=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -X POST \
+            -H 'Origin: http://127.0.0.1:8765' http://127.0.0.1:8765/api/live/start) && [[ $response == 200 ]]; then
+            started=true
+            break
+        fi
+        [[ ${response:-} == 409 ]] || break
+        sleep 2
+    done
+    if ! $started; then
+        echo 'A live não iniciou. Confira a conexão, a bateria e a chave no painel.' >&2
         exit 1
     fi
+    echo 'Solicitação enviada ao encoder. Confira a conexão no painel e no YouTube Studio.'
 fi
 echo 'Painel BoraBrawl disponível em http://127.0.0.1:8765. No Mac, abra o túnel com ssh -NT borabrawl-web.'

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import subprocess
 
 
@@ -47,6 +49,19 @@ class BatteryShutdown:
 
 class LiveService:
     name = "borabrawl-live.service"
+
+    def start(self):
+        from .live import LiveError, load_key
+
+        config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "borabrawl"
+        try:
+            load_key(config / "youtube-stream-key")
+            subprocess.run(["systemctl", "--user", "start", "--no-block", self.name], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except LiveError as exc:
+            raise ValueError(str(exc)) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("O serviço da live não aceitou o pedido. Confira o journal do encoder.") from exc
 
     def inspect(self):
         try:

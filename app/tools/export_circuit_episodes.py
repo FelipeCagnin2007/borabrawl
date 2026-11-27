@@ -1,6 +1,7 @@
 """Export private or synthetic circuit episodes as a local Minari dataset."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -25,7 +26,10 @@ def export_minari(episodes, name, directory):
         info = episode["infos"]
         if any(len(values) != size for values in info.values()):
             raise ValueError("A telemetria do episódio precisa acompanhar todas as observações.")
-        buffers.append(EpisodeBuffer(id=index, options=episode["metadata"], observations=np.asarray(
+        # Minari writes episode options as HDF5 attributes, which cannot hold
+        # nested nullable loadouts. A JSON attribute preserves the real metadata.
+        options = {"metadata_json": json.dumps(episode["metadata"], ensure_ascii=False, sort_keys=True)}
+        buffers.append(EpisodeBuffer(id=index, options=options, observations=np.asarray(
             episode["observations"], dtype=np.float32), actions=np.asarray(episode["actions"], dtype=np.float32),
             rewards=episode["rewards"], terminations=episode["terminations"], truncations=episode["truncations"],
             infos={key: np.asarray(info.get(key, [default] * size), dtype=np.float32)

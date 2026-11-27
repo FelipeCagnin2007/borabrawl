@@ -1,394 +1,527 @@
 const ui = Object.fromEntries([...document.querySelectorAll('[id]')].map(node => [node.id, node]));
-const phases = {stopped: 'Parado', starting: 'Iniciando', running: 'Em execução', pausing: 'Pausando', paused: 'Pausado', stopping: 'Encerrando'};
-let status = {phone: 'connecting', phase: 'stopped', control: false};
-let setup;
+const phases = {
+  stopped: 'Parado', starting: 'Iniciando', running: 'Em execução', pausing: 'Pausando',
+  paused: 'Pausado', stopping: 'Encerrando',
+};
+const trainingPhases = {
+  stopped: 'Parado', training: 'Simulando', waiting: 'Entre lotes', paused: 'Pausado',
+  throttled: 'Pausa para proteger o Samsung', storage: 'Aguardando espaço', error: 'Falha no treinador',
+};
+const liveStates = {
+  inactive: 'Desligada', active: 'Encoder conectado', activating: 'Conectando',
+  deactivating: 'Encerrando', failed: 'Falha no encoder', unavailable: 'Indisponível',
+};
+const defaultModes = {
+  'brawl-ball': 'Fute-Brawl', 'showdown-trio': 'Combate Triplo', 'gem-grab': 'Pique-Gema',
+  'knockout': 'Nocaute', 'hot-zone': 'Zona Estratégica', 'bounty': 'Caça-Estrelas', 'heist': 'Roubo',
+};
+const resultNames = {
+  victory: 'Vitória', defeat: 'Derrota', draw: 'Empate',
+  '1st': '1º lugar', '2nd': '2º lugar', '3rd': '3º lugar', '4th': '4º lugar',
+};
+const lobbyNames = {
+  brawler: 'Escolher brawler', event: 'Escolher evento', event_transition: 'Abrir ou trocar tela de eventos',
+  phone_dialog: 'Resolver diálogo', result_to_lobby: 'Voltar ao lobby', result_to_play: 'Do resultado ao próximo Jogar',
+  resource_reward: 'Recompensa',
+  reward_unlock: 'Desbloqueio', trophy_reward: 'Recompensa de troféus', daily_star_drop: 'Starr Drop diário',
+};
+let status = {};
+let setup = {};
+let draft = {strategy: 'single', mode: 'brawl-ball', queue: []};
 let dirty = false;
 let busy = false;
-let online = true;
+let online = false;
+let activeTab = 'gameplay';
+let videoMode = localStorage.getItem('borabrawl-video') || 'closed';
 let socket;
-let currentFrame;
-let drawing = false;
+let frame;
 let pointer;
-let lastQueueSync = 0;
-let savedMode;
-let renderedValidation;
-let renderedTraining;
+let drawing = false;
+let retryVideo;
+let nextSetup = 0;
+let performanceRequest = 0;
+
+const tabs = [...document.querySelectorAll('[role=tab]')];
+const number = new Intl.NumberFormat('pt-BR');
+const datetime = new Intl.DateTimeFormat('pt-BR', {dateStyle: 'short', timeStyle: 'short'});
+const value = (n, unit = '') => n == null ? '—' : number.format(n) + unit;
+const signed = n => n == null ? '—' : (n > 0 ? '+' : '') + number.format(n);
+const short = text => text?.slice(0, 10) || '—';
+const modeName = key => (setup.modes || defaultModes)[key] || key || '—';
+const brawlerKey = name => name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+const brawlerName = key => key ? (setup.brawlers || []).find(name => brawlerKey(name) === key) || key : '—';
+
+function node(tag, contents = '', className) {
+  const element = document.createElement(tag);
+  if (contents) element.textContent = contents;
+  if (className) element.className = className;
+  return element;
+}
+
+function options(select, choices, active = select.value) {
+  select.replaceChildren(...choices.map(([key, label]) => new Option(label, key)));
+  if (choices.some(([key]) => key === active)) select.value = active;
+}
+
+function tableRow(...cells) {
+  const row = node('tr');
+  for (const cell of cells) {
+    const td = node('td');
+    if (cell instanceof Node) td.append(cell);
+    else td.textContent = cell ?? '—';
+    row.append(td);
+  }
+  return row;
+}
+
+function withDetail(title, detail) {
+  const wrapper = node('div', title);
+  if (detail) wrapper.append(node('small', detail));
+  return wrapper;
+}
+
+function displayMetrics(container, rows) {
+  container.replaceChildren(...rows.map(([label, result]) => {
+    const group = node('div');
+    group.append(node('dt', label), node('dd', result));
+    return group;
+  }));
+}
+
+function indicator(element, text, state = '') {
+  element.textContent = text;
+  element.className = state;
+}
 
 async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body && JSON.stringify(body)});
+  const response = await fetch(path, {
+    method, cache: 'no-store',
+    ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}),
+  });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'O painel encontrou um problema.');
+  if (!response.ok) throw new Error(data.error || 'O painel não conseguiu concluir a ação.');
   return data;
 }
 
 function feedback(message = '', error = false) {
-  ui.feedback.textContent = message;
-  ui.feedback.dataset.error = error;
+  ui.feedback.hidden = !message;
+  indicator(ui.feedback, message, error ? 'feedback bad' : 'feedback good');
+}
+
+function setTab(name, focus = false) {
+  activeTab = tabs.some(tab => tab.getAttribute('aria-controls') === name) ? name : 'gameplay';
+  for (const tab of tabs) {
+    const id = tab.getAttribute('aria-controls');
+    const active = id === activeTab;
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+    ui[id].hidden = !active;
+    if (active && focus) tab.focus();
+  }
+  localStorage.setItem('borabrawl-tab', activeTab);
+  syncVideo();
+  if (activeTab === 'performance') refreshPerformance();
+}
+
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener('click', () => setTab(tab.getAttribute('aria-controls')));
+  tab.addEventListener('keydown', event => {
+    const position = {
+      ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+      Home: 0, End: tabs.length - 1,
+    }[event.key];
+    if (position === undefined) return;
+    event.preventDefault();
+    setTab(tabs[position].getAttribute('aria-controls'), true);
+  });
 }
 
 function canEdit() {
-  return online && setup && status.phase === 'stopped' && !busy;
+  return online && !busy && status.phase === 'stopped';
 }
 
-function renderValidation(validation) {
-  const pairs = validation?.pairs || [];
-  ui['validation-progress'].hidden = !online || !pairs.length;
-  if (renderedValidation === validation && (!pairs.length || setup)) return;
-  renderedValidation = validation;
-  const names = new Map((setup?.brawlers || []).map(name =>
-    [name.toLowerCase().replace(/[^a-z0-9]/g, ''), name]));
-  const labels = {complete: 'Aprovado', active: 'Em teste', pending: 'Pendente'};
-  ui['validation-pairs'].replaceChildren(...pairs.map(pair => {
-    const row = document.createElement('li');
-    const name = pair.name || names.get(pair.brawler) || pair.brawler;
-    const mode = pair.event || setup?.modes?.[pair.mode] || (pair.mode === 'brawl-ball' ? 'Fute-Brawl' : 'Combate Triplo');
-    const wins = validation.goal || validation.wins_required;
-    const pairStatus = pair.status || (pair.best === wins ? 'complete' :
-      validation.active?.brawler === pair.brawler && validation.active?.mode === pair.mode ? 'active' : 'pending');
-    const streak = pairStatus === 'complete' ? `${wins}/${wins} válidas`
-      : `${pair.current}/${wins} · melhor ${pair.best}/${wins}`;
-    const games = pair.confirmed_games ?? pair.matches;
-    const victories = pair.confirmed_wins ?? pair.wins;
-    const results = games ? ` · ${victories}/${games} vitórias` : '';
-    const trophies = pair.trophy_readings ? ` · ${pair.trophy_delta > 0 ? '+' : ''}${pair.trophy_delta} troféus` : '';
-    row.dataset.status = pairStatus;
-    row.textContent = `${name} · ${mode} · ${pair.unavailable ? 'Aguardando rotação' : labels[pairStatus]} · ${streak}${results}${trophies}`;
-    if (pair.failure && pairStatus !== 'complete') {
-      const detail = document.createElement('small');
-      detail.textContent = pair.failure;
-      row.append(detail);
-    }
-    if (validation.goal && pairStatus === 'complete' && pair.proof?.length) {
-      const detail = document.createElement('small');
-      detail.textContent = pair.proof.map(proof => [proof.map, proof.own_goals > 0 && `${proof.own_goals} gol(s)`,
-        proof.own_gems_collected > 0 && `${proof.own_gems_collected} gema(s)`,
-        proof.statistics && `${proof.statistics.eliminations} abate(s), ${proof.statistics.deaths} morte(s)`]
-        .filter(Boolean).join(' · ')).join(' | ');
-      row.append(detail);
-    }
-    return row;
-  }));
+function activeQueue() {
+  return draft.queue.filter(row => draft.strategy === 'rotation' || row.mode === draft.mode);
 }
 
-function renderTraining(circuit) {
-  const training = circuit?.training;
-  ui['circuit-training'].hidden = !online || !training;
-  if (!training || renderedTraining === training) return;
-  renderedTraining = training;
-  const phases = {training: 'Simulando', waiting: 'Entre ciclos', throttled: 'Pausado para proteger a partida',
-    error: 'Aguardando nova tentativa', storage: 'Pausado por espaço em disco', complete: 'Circuito concluído'};
-  const title = training.arena ? 'Arena reativa' : 'Treino offline';
-  ui['circuit-training-summary'].textContent = `${title} · ciclo ${training.cycle} · ${phases[training.phase] || 'Aguardando'}`;
-  const change = training.accepted?.scope ? `Ajuste validado na simulação · ${training.accepted.scope}` : '';
-  const speed = training.simulations_per_hour ? `${training.simulations_per_hour.toLocaleString('pt-BR')} simulações/h no circuito.` : '';
-  const extras = training.extras?.cycle ? `Fila experimental no ciclo ${training.extras.cycle}.` : '';
-  const impact = Object.entries(training.device_impact || {}).map(([key, value]) =>
-    `Em partida ${key === 'with_training' ? 'com' : 'sem'} treino · ${value.fps} FPS USB · gesto p95 ${value.gesture_p95} ms (${value.samples} amostras).`);
-  const lobbyBenchmark = Object.entries(training.usb_benchmark?.conditions || {}).map(([key, value]) =>
-    `Teste USB fora de partida ${key === 'with_training' ? 'com' : 'sem'} treino · ${value.fps} FPS · gesto p95 ${value.gesture_p95} ms.`);
-  const checkpoint = training.monitor?.at
-    ? `Última checagem às ${new Date(training.monitor.at * 1000).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}.` : '';
-  ui['circuit-training-note'].textContent = [change, speed, extras, checkpoint, ...impact, ...lobbyBenchmark,
-    !circuit.venue_ready && 'Modo de treino offline.']
-    .filter(Boolean).join(' ');
-  ui['circuit-training-pairs'].replaceChildren(...training.results.map(result => {
-    const row = document.createElement('li');
-    const mode = setup?.modes?.[result.mode] || result.mode;
-    const series = Number.isInteger(result.series) ? ` · ${result.series}/${Math.floor(result.trials / 2)} séries simuladas` : '';
-    row.textContent = `${mode} · ${result.brawler} · ${result.qualified}/${result.trials} cenários válidos${series}`;
-    return row;
-  }));
-}
-
-function renderCircuitRoster(validation) {
-  const mode = validation?.active?.mode || setup.mode;
-  const brawlers = (validation?.pairs || []).filter(pair => pair.mode === mode);
-  const roster = brawlers.map(pair => pair.name).join(', ');
-  ui.mode.value = mode;
-  if (ui.queue.dataset.circuitRoster === roster) return;
-  ui.queue.dataset.circuitRoster = roster;
-  ui.add.hidden = true;
-  ui.empty.hidden = brawlers.length > 0;
-  ui.empty.textContent = 'Aguardando o elenco do circuito.';
-  ui.queue.replaceChildren(...brawlers.map(pair => {
-    const item = document.createElement('li');
-    item.className = 'queue-item';
-    const name = document.createElement('strong');
-    name.textContent = pair.name;
-    item.append(name);
-    return item;
-  }));
-}
-
-function renderStatus() {
-  const ready = online && status.phone === 'ready';
-  const standby = online && status.phone === 'standby';
-  const locked = online && status.phone === 'locked';
-  const hasVideo = ready && currentFrame;
-  const manual = hasVideo && status.control;
-  ui['usb-light'].dataset.active = ready || standby || locked;
-  const usbLabel = locked ? 'Samsung bloqueado' : ready || standby ? 'Samsung via USB' : 'Samsung indisponível';
-  ui['usb-label'].textContent = online ? usbLabel : 'Sessão desconectada';
-  const battery = online ? status.battery : null;
-  const charge = {charging: 'carregando', full: 'carregada', discharging: 'descarregando', 'not-charging': 'sem carregar'};
-  ui.battery.textContent = battery && Number.isInteger(battery.percent)
-    ? `Bateria ${battery.percent}%${charge[battery.state] ? ` · ${charge[battery.state]}` : ''}`
-    : 'Bateria indisponível';
-  ui.battery.parentElement.dataset.low = Boolean(battery && battery.percent < 10);
-  ui['charge-meter'].hidden = !battery || !Number.isInteger(battery.percent);
-  if (!ui['charge-meter'].hidden) ui['charge-meter'].value = battery.percent;
-  const display = {off: 'Tela física apagada', minimum: 'Brilho físico no mínimo'}[status.display];
-  ui['display-state'].hidden = !online || !display;
-  ui['display-state'].textContent = display || '';
-  const charging = status.battery_wait;
-  const shutdown = {finishing: 'Bateria baixa. Encerrando após a partida.', stopping: 'Encerrando a live por bateria baixa.',
-    ended: 'Live encerrada por bateria baixa.'}[status.battery_shutdown];
-  const batteryNotice = [shutdown, charging && `Pausa para recarga até ${charging.target}%.`]
-    .filter(Boolean).join(' ');
-  ui['battery-shutdown'].textContent = batteryNotice;
-  ui['battery-shutdown'].hidden = !online || !batteryNotice;
-  ui.mute.hidden = !online || !status.silenced;
-  ui.phase.textContent = online ? (phases[status.phase] || phases.stopped) : 'Desconectado';
-  ui['run-light'].dataset.active = online && status.phase === 'running';
-  ui.ips.hidden = !online || !Number.isFinite(status.ips);
-  if (!ui.ips.hidden) ui.ips.textContent = `${status.ips.toFixed(1)} IPS`;
-  ui['match-intent'].hidden = !online || !status.match_intent;
-  ui['match-intent'].textContent = status.match_intent || '';
-  const gameplay = status.gameplay || {};
-  const mode = setup?.modes?.[gameplay.mode];
-  const goal = gameplay.goal;
-  const progress = gameplay.notice || (mode ? [mode, gameplay.map, gameplay.brawler,
-    goal?.brawler === gameplay.brawler ? `${goal.progress}/${goal.target}` : null].filter(Boolean).join(' · ') : '');
-  const validation = gameplay.validation;
-  const streaks = validation ? `${validation.done ?? validation.completed}/${validation.total} sequências aprovadas` : '';
-  const trial = validation?.controlled_trial;
-  const study = trial ? `Ensaio ${trial.group === 'reference' ? 'da referência' : 'da candidata'} · ${trial.attempts}/${trial.target}` : '';
-  ui['match-progress'].textContent = [progress, streaks, study].filter(Boolean).join(' · ');
-  ui['match-progress'].hidden = !online || !(progress || streaks);
-  renderValidation(validation);
-  renderTraining(status.circuit);
-  if (setup?.circuit) renderCircuitRoster(validation);
-  ui['continue-review'].hidden = !online || !gameplay.review_required;
-  ui['continue-review'].disabled = busy || status.phase !== 'running';
-  const live = status.live || {};
-  ui['stream-health'].hidden = !online || !live.profile;
-  ui['stream-health'].textContent = live.profile
-    ? `Live ${live.profile} · ${live.fps} FPS · ${live.encoded_mbps} Mb/s` : '';
-  ui.screen.hidden = !hasVideo;
-  ui['screen-message'].hidden = Boolean(hasVideo);
-  ui['screen-message'].textContent = online ? (ready ? 'Aguardando o vídeo pela USB.' : status.detail || 'Procurando o Samsung.') : 'Abra o túnel SSH e inicie o BoraBrawl no Ubuntu.';
-  ui['screen-mode'].textContent = manual ? 'Toque e arraste' : hasVideo ? 'Ao vivo' : 'Aguardando vídeo';
-  ui.viewport.classList.toggle('manual', Boolean(manual));
-  ui.start.disabled = !ready || !canEdit() || !(setup.validation || setup.queue.length)
-    || ['finishing', 'stopping'].includes(status.battery_shutdown) || Boolean(charging)
-    || (setup.validation && (!battery || battery.percent < 10)) || Boolean(status.circuit && !status.circuit.venue_ready);
-  ui['open-game'].hidden = !standby || Boolean(status.circuit && !status.circuit.venue_ready);
-  ui['open-game'].disabled = busy || !standby || (charging && !charging.ready);
-  ui.pause.disabled = !ready || busy || !['paused', 'running'].includes(status.phase)
-      || status.battery_shutdown === 'stopping' || Boolean(charging) || (status.battery_shutdown === 'finishing' && status.phase !== 'paused');
-  ui.pause.textContent = status.phase === 'paused' ? 'Retomar' : 'Pausar';
-  ui.stop.disabled = !online || busy || (['stopped', 'stopping'].includes(status.phase) && !charging?.resume);
-  const editable = canEdit() && !setup.validation;
-  ui.mode.disabled = !editable;
-  ui.brawler.disabled = !editable;
-  ui['add-brawler'].disabled = !editable || !ui.brawler.value;
-  ui.save.disabled = !editable || !dirty;
-  for (const input of ui.queue.querySelectorAll('button, input, select')) {
-    input.disabled = !editable || input.dataset.boundary === 'true';
+function renderInputs() {
+  const editing = canEdit();
+  for (const control of [ui.schedule, ui.mode, ...ui['add-goal'].elements]) control.disabled = !editing;
+  ui['save-queue'].disabled = !editing || !dirty;
+  ui['start-queue'].disabled = !editing || !activeQueue().length || status.phone !== 'ready' || !!status.battery_wait;
+  ui['start-circuit'].disabled = !editing || !!status.battery_wait;
+  ui['pause-bot'].disabled = !online || busy || !['running', 'paused'].includes(status.phase);
+  ui['pause-bot'].textContent = status.phase === 'paused' ? 'Retomar' : 'Pausar';
+  ui['stop-bot'].disabled = !online || busy || !['running', 'paused', 'starting'].includes(status.phase);
+  ui['stop-bot'].textContent = status.phase === 'paused' ? 'Encerrar pausa' : 'Parar no lobby';
+  for (const item of ui['queue-rows'].querySelectorAll('button, input, select')) {
+    item.disabled = !editing || item.dataset.boundary === 'true';
   }
-  if (!manual && pointer) endPointer();
 }
 
-function markDirty() {
-  dirty = true;
-  renderStatus();
-}
-
-function queueButton(text, label, click, boundary = false) {
-  const button = document.createElement('button');
-  button.className = 'secondary';
-  button.textContent = text;
+function queueAction(label, symbol, action, boundary = false) {
+  const button = node('button', symbol);
+  button.type = 'button';
   button.setAttribute('aria-label', label);
   button.title = label;
-  button.dataset.boundary = boundary;
-  button.addEventListener('click', click);
+  button.dataset.boundary = String(boundary);
+  button.addEventListener('click', action);
   return button;
 }
 
-function queueNumber(row, field, label, min, changed) {
-  const wrapper = document.createElement('label');
-  wrapper.textContent = label;
-  const input = document.createElement('input');
-  input.type = 'number';
-  input.min = min;
-  input.max = '100000';
-  input.value = row[field] ?? 0;
-  input.setAttribute('aria-label', `${label} de ${row.brawler}`);
+function changeQueue() {
+  dirty = true;
+  renderQueue();
+}
+
+function moveRow(index, offset) {
+  const [row] = draft.queue.splice(index, 1);
+  draft.queue.splice(index + offset, 0, row);
+  changeQueue();
+}
+
+function renderQueue() {
+  ui['mode-label'].textContent = draft.strategy === 'rotation' ? 'Modo para adicionar' : 'Modo';
+  ui['queue-wrap'].hidden = !draft.queue.length;
+  ui['queue-empty'].hidden = !!draft.queue.length;
+  const names = setup.goal_kinds || {};
+  const rows = draft.queue.map((item, index) => {
+    const active = draft.strategy === 'rotation' || item.mode === draft.mode;
+    const kind = node('select');
+    kind.setAttribute('aria-label', 'Meta de ' + brawlerName(item.brawler) + ' em ' + modeName(item.mode));
+    options(kind, Object.entries(names).filter(([key]) =>
+      ['win-streak', 'trophies-earned', item.goal_kind].includes(key)), item.goal_kind);
+    kind.addEventListener('change', () => {
+      item.goal_kind = kind.value;
+      item.progress = null;
+      item.unchecked = 0;
+      changeQueue();
+    });
+    const target = node('input');
+    target.type = 'number';
+    target.min = '1';
+    target.max = '100000';
+    target.value = item.push_until;
+    target.required = true;
+    target.setAttribute('aria-label', 'Quantidade para ' + brawlerName(item.brawler) + ' em ' + modeName(item.mode));
+    target.addEventListener('change', () => {
+      if (!target.reportValidity()) {
+        target.value = item.push_until;
+        return;
+      }
+      item.push_until = target.valueAsNumber;
+      changeQueue();
+    });
+    const goal = node('div');
+    goal.append(kind, target);
+    const completed = !item.unchecked && item.progress >= item.push_until;
+    const note = !active ? 'Fora do modo atual' : item.unchecked ? 'Saldo a confirmar' : completed ? 'Concluída' : '';
+    const progress = withDetail(value(item.progress) + ' / ' + value(item.push_until), note);
+    if (completed && active) progress.classList.add('good');
+    const actions = node('div', '', 'queue-controls');
+    actions.append(queueAction('Subir ' + brawlerName(item.brawler), '↑', () => moveRow(index, -1), index === 0),
+      queueAction('Descer ' + brawlerName(item.brawler), '↓', () => moveRow(index, 1), index === draft.queue.length - 1),
+      queueAction('Remover ' + brawlerName(item.brawler), '×', () => {
+        draft.queue.splice(index, 1);
+        changeQueue();
+      }));
+    const row = tableRow(withDetail(brawlerName(item.brawler), modeName(item.mode)), goal, progress, actions);
+    if (!active) row.className = 'inactive';
+    return row;
+  });
+  ui['queue-rows'].replaceChildren(...rows);
+  renderInputs();
+}
+
+function applySetup(data) {
+  const current = JSON.stringify(draft);
+  const names = JSON.stringify(setup.brawlers);
+  const first = !setup.modes;
+  setup = data;
+  if (!dirty && !ui['queue-rows'].contains(document.activeElement)) {
+    draft = {strategy: data.strategy, mode: data.mode, queue: data.queue.map(row => ({...row}))};
+  }
+  if (first || names !== JSON.stringify(setup.brawlers)) {
+    options(ui.brawler, (data.brawlers || []).map(name => [brawlerKey(name), name]));
+  }
+  if (first || current !== JSON.stringify(draft)) {
+    options(ui.mode, Object.entries(data.modes), draft.mode);
+    ui.schedule.value = draft.strategy;
+    renderQueue();
+  }
+  ui['roster-note'].hidden = !!data.roster_verified;
+}
+
+for (const [input, key] of [[ui.schedule, 'strategy'], [ui.mode, 'mode']]) {
   input.addEventListener('change', () => {
-    row[field] = Math.max(min, Math.min(100000, Math.trunc(input.valueAsNumber || 0)));
-    input.value = row[field];
-    changed();
-    markDirty();
+    draft[key] = input.value;
+    changeQueue();
   });
-  wrapper.append(input);
-  return wrapper;
 }
-
-function goalSelector(row) {
-  const label = document.createElement('label');
-  label.textContent = 'Meta por';
-  const select = document.createElement('select');
-  select.setAttribute('aria-label', `Tipo de meta de ${row.brawler}`);
-  if (!row.goal_kind) select.append(new Option(row.type === 'wins' ? 'Vitórias acumuladas' : 'Total de troféus', ''));
-  select.append(...Object.entries(setup.goal_kinds).map(([value, text]) => new Option(text, value)));
-  select.value = row.goal_kind || '';
-  select.addEventListener('change', () => {
-    row.goal_kind = select.value || null;
-    row.progress = row.unchecked = 0;
-    redrawQueue();
-    markDirty();
-  });
-  label.append(select);
-  return label;
-}
-
-function redrawQueue() {
-  if (setup.circuit) {
-    renderStatus();
+ui['add-goal'].addEventListener('submit', event => {
+  event.preventDefault();
+  if (!canEdit() || !ui['add-goal'].reportValidity()) return;
+  if (draft.queue.some(row => row.brawler === ui.brawler.value && row.mode === draft.mode)) {
+    feedback('Esse brawler já tem uma meta neste modo.', true);
     return;
   }
-  delete ui.queue.dataset.circuitRoster;
-  ui.empty.hidden = setup.queue.length > 0;
-  ui.empty.textContent = setup.validation ? 'O elenco será conferido no Samsung ao iniciar.' : 'Adicione um brawler para iniciar.';
-  ui.add.hidden = Boolean(setup.validation);
-  ui.queue.replaceChildren(...setup.queue.map((row, index) => {
-    const item = document.createElement('li');
-    item.className = 'queue-item';
-    const title = document.createElement('div');
-    title.className = 'queue-title';
-    const name = document.createElement('strong');
-    name.textContent = setup.brawlers.find(item => item.toLowerCase().replace(/[^a-z0-9]/g, '') ===
-      row.brawler.toLowerCase().replace(/[^a-z0-9]/g, '')) || row.brawler;
-    const buttons = document.createElement('div');
-    buttons.className = 'queue-controls';
-    function move(offset) {
-      const destination = index + offset;
-      [setup.queue[index], setup.queue[destination]] = [setup.queue[destination], setup.queue[index]];
-      redrawQueue();
-      markDirty();
-    }
-    buttons.append(
-      queueButton('↑', `Subir ${row.brawler}`, () => move(-1), index === 0),
-      queueButton('↓', `Descer ${row.brawler}`, () => move(1), index === setup.queue.length - 1),
-      queueButton('×', `Remover ${row.brawler}`, () => {
-        setup.queue.splice(index, 1);
-        redrawQueue();
-        markDirty();
-      }),
-    );
-    title.append(name);
-    if (!setup.validation) title.append(buttons);
-    item.append(title);
-    if (setup.validation) return item;
-    const fields = document.createElement('div');
-    fields.className = 'queue-fields';
-    const progress = document.createElement('p');
-    progress.className = 'queue-progress';
-    function updateProgress() {
-      const amount = row.goal_kind ? (setup.mode === savedMode ? row.progress || 0 : 0) : row[row.type] || 0;
-      const unit = (row.goal_kind || row.type) === 'wins' ? 'vitórias' : 'troféus';
-      progress.textContent = `${amount} de ${row.push_until} ${unit}${row.unchecked ? ' · saldo a conferir' : ''}`;
-    }
-    fields.append(goalSelector(row), queueNumber(row, 'push_until', 'Quantidade', 1, updateProgress));
-    updateProgress();
-    item.append(fields, progress);
-    return item;
-  }));
-  renderStatus();
-}
-
-function renderSetup(data) {
-  const priorBrawler = ui.brawler.value;
-  setup = data;
-  savedMode = data.mode;
-  renderedTraining = renderedValidation = undefined;
-  dirty = false;
-  ui['setup-title'].textContent = data.circuit ? 'Circuito por evento' : 'Fila de partidas';
-  ui.mode.replaceChildren(...Object.entries(data.modes).map(([value, label]) => new Option(label, value)));
-  ui.mode.value = data.mode;
-  ui['mode-hint'].textContent = data.circuit ? 'Três brawlers por evento. Cada combinação exige duas partidas válidas seguidas.' : data.validation
-    ? 'Primeiro, Fute-Brawl com ao menos um gol do bot em cada vitória. Depois, Combate Triplo com primeiro lugar, ao menos um abate do bot e zero mortes. São três partidas válidas seguidas por brawler em cada evento.'
-    : '';
-  ui['mode-hint'].hidden = !data.validation;
-  ui.brawler.replaceChildren(new Option('Escolher brawler', ''), ...data.brawlers.map(name => new Option(name, name)));
-  ui.brawler.value = priorBrawler;
-  redrawQueue();
-}
-
-async function saveSetup() {
-  renderSetup(await api('/api/setup', 'PUT', setup));
-}
+  draft.queue.push({brawler: ui.brawler.value, mode: draft.mode, goal_kind: ui['new-kind'].value,
+    push_until: ui['new-target'].valueAsNumber, progress: 0, unchecked: 0});
+  feedback();
+  changeQueue();
+});
 
 async function act(handler) {
   if (busy) return;
   busy = true;
   feedback();
-  renderStatus();
-  try { await handler(); }
-  catch (error) { feedback(error.message, true); }
-  finally { busy = false; renderStatus(); }
-}
-
-async function bot(action) {
-  return act(async () => {
-    if (action === 'start' && dirty) await saveSetup();
-    status = await api(`/api/bot/${action}`, 'POST');
-  });
-}
-
-ui.mode.addEventListener('change', () => {
-  setup.mode = ui.mode.value;
-  redrawQueue();
-  markDirty();
-});
-ui.brawler.addEventListener('change', renderStatus);
-ui.add.addEventListener('submit', event => {
-  event.preventDefault();
-  if (!canEdit() || !ui.brawler.value) return;
-  setup.queue.push({brawler: ui.brawler.value, push_until: 25, trophies: 0, wins: 0, goal_kind: 'trophies-earned'});
-  ui.brawler.value = '';
-  redrawQueue();
-  markDirty();
-});
-ui.save.addEventListener('click', () => act(async () => { await saveSetup(); feedback('Plano salvo.'); }));
-ui.start.addEventListener('click', () => bot('start'));
-ui.pause.addEventListener('click', () => bot(status.phase === 'paused' ? 'resume' : 'pause'));
-ui.stop.addEventListener('click', () => bot('stop'));
-ui['continue-review'].addEventListener('click', () => bot('review-continue'));
-ui['open-game'].addEventListener('click', () => act(async () => { await api('/api/game/open', 'POST'); }));
-
-async function watchStatus() {
+  renderInputs();
   try {
-    const latest = await api('/api/status');
-    if (latest.error && latest.error !== status.error) feedback(latest.error, true);
-    const activeOrJustStopped = latest.phase !== 'stopped' || status.phase !== 'stopped';
-    status = latest;
-    if (status.phone !== 'ready') currentFrame = undefined;
-    online = true;
-    if (!setup || (activeOrJustStopped && !dirty && !busy && Date.now() - lastQueueSync > 3000)) {
-      renderSetup(await api('/api/setup'));
-      lastQueueSync = Date.now();
-    }
-  } catch {
-    online = false;
-    currentFrame = undefined;
+    await handler();
+  } catch (error) {
+    feedback(error.message, true);
   } finally {
+    busy = false;
     renderStatus();
-    setTimeout(watchStatus, 900);
   }
 }
 
-async function paint(buffer) {
+async function saveQueue() {
+  const data = await api('/api/setup', 'PUT', draft);
+  dirty = false;
+  applySetup(data);
+  feedback('Fila salva.');
+}
+
+async function bot(action) {
+  await act(async () => {
+    if (action === 'start' && dirty) await saveQueue();
+    status = await api('/api/bot/' + action, 'POST');
+    if (action === 'stop-at-lobby') feedback('A automação vai encerrar no lobby.');
+  });
+}
+
+ui['save-queue'].addEventListener('click', () => act(saveQueue));
+ui['start-queue'].addEventListener('click', () => bot('start'));
+ui['start-circuit'].addEventListener('click', () => bot('start-circuit'));
+ui['pause-bot'].addEventListener('click', () => bot(status.phase === 'paused' ? 'resume' : 'pause'));
+ui['stop-bot'].addEventListener('click', () => bot(status.phase === 'paused' ? 'stop' : 'stop-at-lobby'));
+ui['open-game'].addEventListener('click', () => act(() => api('/api/game/open', 'POST')));
+for (const action of ['start', 'stop']) {
+  ui[action + '-live'].addEventListener('click', () => act(async () => {
+    status.live = await api('/api/live/' + action, 'POST');
+  }));
+}
+for (const action of ['start', 'pause', 'stop']) {
+  ui[action + '-training'].addEventListener('click', () => act(async () => {
+    const requested = action === 'pause' && status.circuit?.training?.phase === 'paused' ? 'resume' : action;
+    const training = await api('/api/training/' + requested, 'POST');
+    status.circuit = {...status.circuit, training};
+  }));
+}
+ui['rollback-training'].addEventListener('click', () => act(async () => {
+  const training = await api('/api/training/rollback/' + ui['policy-versions'].value, 'POST');
+  status.circuit = {...status.circuit, training};
+  feedback('Versão restaurada.');
+}));
+
+function renderTraining() {
+  const training = status.circuit?.training || {};
+  const validation = status.gameplay?.validation || {};
+  const running = ['training', 'waiting', 'throttled', 'storage', 'paused'].includes(training.phase);
+  ui['start-training'].disabled = !online || busy || running;
+  ui['pause-training'].disabled = !online || busy || !running;
+  ui['pause-training'].textContent = training.phase === 'paused' ? 'Retomar treino' : 'Pausar treino';
+  ui['stop-training'].disabled = !online || busy || !running;
+  displayMetrics(ui['training-metrics'], [
+    ['Estado', trainingPhases[training.phase] || 'Aguardando'], ['Ciclo', value(training.cycle)],
+    ['Simulações/h', value(training.simulations_per_hour)], ['Processos', value(training.workers || 0)],
+    ['Versão no Samsung', short(training.device_policy)], ['Rodada', training.round?.id?.split('T')[0] || '—'],
+  ]);
+  const focus = training.focus;
+  ui['training-note'].textContent = focus ? 'Treinando ' + brawlerName(focus.brawler) + ' · ' + modeName(focus.mode)
+    + (training.optimizer ? ' · ' + training.optimizer : '')
+    + (training.replay_observations?.episodes ? ' · ' + value(training.replay_observations.episodes)
+      + ' episódios reais analisados' : '') : 'Aguardando o primeiro lote.';
+  if (training.phase === 'throttled') ui['training-note'].textContent = 'Simulação em pausa por pressão de captura, latência ou USB.';
+  if (training.phase === 'storage') ui['training-note'].textContent = 'Simulação em pausa pelo limite de armazenamento.';
+  ui['training-extra'].hidden = !training.extras?.focus;
+  if (!ui['training-extra'].hidden) ui['training-extra'].textContent =
+    'Fila experimental · ' + brawlerName(training.extras.focus.brawler) + ' · ' + modeName(training.extras.focus.mode);
+  ui['versions-wrap'].hidden = !training.device_versions?.length;
+  if (!ui['versions-wrap'].hidden) options(ui['policy-versions'],
+    training.device_versions.map(version => [version, short(version)]));
+  ui['rollback-training'].disabled = !canEdit();
+  ui['circuit-count'].textContent = validation.total ? validation.done + ' / ' + validation.total + ' certificados' : '—';
+  ui['circuit-rows'].replaceChildren(...(validation.pairs || []).map(item => tableRow(
+    withDetail(item.name || brawlerName(item.brawler), item.event || modeName(item.mode)),
+    value(item.current) + ' / ' + value(validation.goal), value(item.matches),
+    item.failure || (item.unavailable ? 'Evento fora da rotação' : '—'),
+  )));
+  ui['simulation-rows'].replaceChildren(...(training.results || []).map(item =>
+    tableRow(withDetail(brawlerName(item.brawler), modeName(item.mode)), value(item.wins), value(item.trials))));
+  const offer = training.offer_detail;
+  const field = status.gameplay?.field_check || training.last_field_check;
+  const trial = validation.controlled_trial;
+  const messages = [];
+  if (offer) {
+    messages.push('Candidata ' + short(offer.version) + ' · ' + modeName(offer.focus?.mode));
+    messages.push(value(offer.wins_before) + ' → ' + value(offer.wins_after)
+      + ' vitórias na arena · ' + value(offer.samples) + ' por versão');
+  }
+  if (trial) messages.push('Ensaio no Samsung · ' + trial.attempts + ' / ' + trial.target + ' na etapa atual');
+  if (field) messages.push(field.passed ? 'Versão aprovada no Samsung.' : 'Último ensaio aguardou evidência ou apontou regressão.');
+  ui['field-details'].replaceChildren(...(messages.length ? messages : ['Aguardando uma candidata elegível.']).map(text => node('p', text)));
+  const impact = training.device_impact || {};
+  displayMetrics(ui['impact-metrics'], [
+    ['FPS com treino', value(impact.with_training?.fps)], ['FPS sem treino', value(impact.without_training?.fps)],
+    ['Gesto p95 com treino', value(impact.with_training?.gesture_p95, ' ms')],
+    ['Gesto p95 sem treino', value(impact.without_training?.gesture_p95, ' ms')],
+  ]);
+  ui['impact-note'].textContent = 'Amostras com treino ' + value(impact.with_training?.samples || 0)
+    + ' · sem treino ' + value(impact.without_training?.samples || 0);
+}
+
+function renderStatus() {
+  const ready = online && status.phone === 'ready';
+  const game = status.gameplay || {};
+  const live = status.live || {};
+  const liveState = live.state || 'inactive';
+  const battery = status.battery?.percent;
+  indicator(ui['usb-status'], ready ? 'USB conectado' : online ? 'Aguardando' : 'Sem conexão', ready ? 'good' : 'warn');
+  indicator(ui['battery-status'], value(battery, '%'), battery < 10 ? 'bad' : status.battery_wait ? 'warn' : '');
+  indicator(ui['bot-status'], online ? phases[status.phase] || 'Parado' : '—');
+  indicator(ui['live-status'], online ? liveStates[liveState] || liveState : '—', liveState === 'failed' ? 'bad' : '');
+  ui['device-note'].textContent = ready ? [
+    status.silenced ? 'Aparelho mudo' : '', status.display === 'off' ? 'Tela física apagada' : '',
+    status.capture_fps ? value(Math.round(status.capture_fps), ' FPS') : '',
+  ].filter(Boolean).join(' · ') : status.detail || 'Aguardando o Samsung.';
+  ui['open-game'].hidden = !online || status.phone !== 'standby' || (status.battery_wait && !status.battery_wait.ready);
+  ui['match-status'].textContent = status.error || (status.battery_wait
+    ? 'Aguardando o Samsung carregar até ' + status.battery_wait.target + '%.'
+    : [game.brawler ? brawlerName(game.brawler) + ' · ' + modeName(game.mode) : '', game.notice,
+      game.last_result ? 'Último resultado · ' + (resultNames[game.last_result] || game.last_result) : ''].filter(Boolean).join(' · '));
+  ui['live-note'].textContent = live.profile ? [
+    live.profile, value(live.fps, ' FPS'), value(live.encoded_mbps, ' Mb/s'), 'Confira a publicação no Studio.',
+  ].join(' · ') : liveStates[liveState] || liveState;
+  ui['start-live'].disabled = !ready || busy || !!status.battery_wait || !['inactive', 'failed'].includes(liveState);
+  ui['stop-live'].disabled = !online || busy || !['active', 'activating'].includes(liveState);
+  renderInputs();
+  if (activeTab === 'training') renderTraining();
+}
+
+async function watch() {
+  try {
+    status = await api('/api/status');
+    online = true;
+    const now = Date.now();
+    if (now >= nextSetup) {
+      nextSetup = now + 6000;
+      applySetup(await api('/api/setup'));
+      if (activeTab === 'performance') await refreshPerformance();
+    }
+  } catch {
+    online = false;
+  } finally {
+    renderStatus();
+    setTimeout(watch, 1700);
+  }
+}
+
+async function refreshPerformance() {
+  const request = ++performanceRequest;
+  const form = ui['performance-filters'];
+  const query = new URLSearchParams(new FormData(form));
+  try {
+    const data = await api('/api/performance?' + query);
+    if (request !== performanceRequest || activeTab !== 'performance') return;
+    options(form.elements.round, data.rounds.map(name => [name, name === 'current' ? 'Atual' : name.replace('circuit-top3-', '')]));
+    for (const [key, filter] of Object.entries(data.filters)) {
+      const label = key === 'mode' ? modeName : key === 'brawler' ? brawlerName : key === 'version' ? short : value => value;
+      options(form.elements[key], [['', 'Todos'], ...filter.map(item => [item, label(item)])]);
+    }
+    const summary = data.summary;
+    displayMetrics(ui['performance-metrics'], [
+      ['Partidas confirmadas', summary.confirmed + ' / ' + summary.matches],
+      ['Taxa de vitória', summary.confirmed ? value(Math.round(100 * summary.wins / summary.confirmed), '%') : '—'],
+      ['Vitórias válidas', value(summary.qualified)], ['Melhor sequência', value(summary.best_streak)],
+      ['Saldo de troféus', summary.trophy_matches ? signed(summary.trophy_delta) : '—'],
+      ['Gols / gemas', value(summary.goals) + ' / ' + value(summary.gems)],
+      ['Abates / mortes', summary.stat_matches ? value(summary.kills) + ' / ' + value(summary.deaths) : '—'],
+      ['Super / acessório / hiper', [summary.supers, summary.gadgets, summary.hypercharges].map(count => value(count)).join(' / ')],
+      ['Gesto p95', value(summary.reaction_ms, ' ms')],
+    ]);
+    ui['performance-empty'].hidden = !!data.recent.length;
+    ui['results-table'].hidden = !data.recent.length;
+    const expanded = new Set([...ui['performance-rows'].querySelectorAll('details[open]')].map(item => item.dataset.match));
+    ui['performance-rows'].replaceChildren(...data.recent.map(item => {
+      const replay = node('details');
+      if (item.scenes.length) {
+        replay.dataset.match = item.id;
+        replay.open = expanded.has(item.id);
+        replay.append(node('summary', 'Ver cenas'));
+        for (const scene of item.scenes) {
+          const link = node('a', scene.label);
+          link.href = scene.url;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          replay.append(link);
+        }
+      }
+      const match = withDetail(brawlerName(item.brawler),
+        [modeName(item.mode), item.map, datetime.format(new Date(item.at * 1000))].filter(Boolean).join(' · '));
+      return tableRow(match, item.confirmed ? resultNames[item.result] || item.result : 'Inconclusivo',
+        signed(item.trophy_delta), item.scenes.length ? replay : '—');
+    }));
+    ui['lobby-empty'].hidden = !!data.lobby.length;
+    ui['lobby-table'].hidden = !data.lobby.length;
+    ui['lobby-rows'].replaceChildren(...data.lobby.map(item => tableRow(lobbyNames[item.action] || item.action,
+      item.confirmed + ' / ' + item.samples, value(item.seconds_p95, ' s'))));
+  } catch (error) {
+    if (request === performanceRequest && activeTab === 'performance') feedback(error.message, true);
+  }
+}
+ui['performance-filters'].addEventListener('submit', event => {
+  event.preventDefault();
+  feedback();
+  refreshPerformance();
+});
+ui['performance-filters'].elements.round.addEventListener('change', () => {
+  for (const key of ['mode', 'brawler', 'map', 'version']) ui['performance-filters'].elements[key].value = '';
+  refreshPerformance();
+});
+
+function setVideo(mode) {
+  videoMode = mode;
+  localStorage.setItem('borabrawl-video', mode);
+  syncVideo();
+}
+
+function stopVideo() {
+  clearTimeout(retryVideo);
+  endPointer();
+  const previous = socket;
+  socket = undefined;
+  previous?.close();
+  frame = undefined;
+  ui['video-message'].hidden = false;
+}
+
+function syncVideo() {
+  const viewport = ui['video-viewport'];
+  viewport.hidden = videoMode === 'closed';
+  viewport.classList.toggle('preview', videoMode === 'preview');
+  ui['show-video'].hidden = videoMode === 'open';
+  ui['show-video'].textContent = videoMode === 'preview' ? 'Expandir' : 'Abrir vídeo';
+  ui['minimize-video'].hidden = videoMode !== 'open';
+  ui['close-video'].hidden = videoMode === 'closed';
+  const wanted = activeTab === 'gameplay' && videoMode !== 'closed' && !document.hidden ? videoMode : undefined;
+  if (socket && socket.view === wanted) return;
+  stopVideo();
+  if (wanted) connectVideo(wanted);
+}
+
+async function paint(buffer, connection) {
   if (drawing || buffer.byteLength <= 8) return;
   drawing = true;
   try {
@@ -397,78 +530,90 @@ async function paint(buffer) {
     const width = header.getUint16(4);
     const height = header.getUint16(6);
     const bitmap = await createImageBitmap(new Blob([buffer.slice(8)], {type: 'image/jpeg'}));
-    if (ui.screen.width !== width) ui.screen.width = width;
-    if (ui.screen.height !== height) ui.screen.height = height;
-    ui.screen.getContext('2d').drawImage(bitmap, 0, 0);
-    bitmap.close();
-    if (pointer && pointer.geometry !== geometry) endPointer();
-    currentFrame = {geometry, width, height};
-    renderStatus();
+    try {
+      if (socket !== connection) return;
+      const canvas = ui['video-canvas'];
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      if (pointer && pointer.geometry !== geometry) endPointer();
+      frame = {geometry, width, height};
+      ui['video-message'].hidden = true;
+    } finally {
+      bitmap.close();
+    }
   } finally {
     drawing = false;
   }
 }
 
-function connectVideo() {
-  socket = new WebSocket(`ws://${location.host}/ws`);
-  socket.binaryType = 'arraybuffer';
-  socket.addEventListener('message', event => {
-    if (event.data instanceof ArrayBuffer) paint(event.data).catch(() => {});
+function connectVideo(wanted) {
+  const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const connection = new WebSocket(protocol + location.host + '/ws' + (wanted === 'preview' ? '?view=preview' : ''));
+  connection.view = wanted;
+  connection.binaryType = 'arraybuffer';
+  socket = connection;
+  connection.addEventListener('message', event => {
+    if (event.data instanceof ArrayBuffer && socket === connection) paint(event.data, connection).catch(() => {});
   });
-  socket.addEventListener('close', () => {
-    endPointer();
-    currentFrame = undefined;
-    renderStatus();
-    setTimeout(connectVideo, 1500);
+  connection.addEventListener('close', () => {
+    if (socket !== connection) return;
+    stopVideo();
+    retryVideo = setTimeout(syncVideo, 1600);
   });
 }
 
-function getPoint(event, clamp) {
-  const {geometry, width, height} = currentFrame;
-  const rect = ui.viewport.getBoundingClientRect();
+function point(event, clamp) {
+  const {geometry, width, height} = frame;
+  const rect = ui['video-viewport'].getBoundingClientRect();
   const scale = Math.min(rect.width / width, rect.height / height);
   const x = (event.clientX - rect.left - (rect.width - width * scale) / 2) / (width * scale);
   const y = (event.clientY - rect.top - (rect.height - height * scale) / 2) / (height * scale);
-  if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return;
+  if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return undefined;
   return {geometry, x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y))};
 }
 
-function sendTouch(action, point) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({action, ...point}));
+function touch(action, position) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({action, ...position}));
 }
 
 function endPointer(event) {
   if (!pointer || (event && event.pointerId !== pointer.id)) return;
-  const point = pointer.point;
-  const id = pointer.id;
+  const {position, id} = pointer;
   pointer = undefined;
-  sendTouch('up', point);
-  if (ui.viewport.hasPointerCapture(id)) ui.viewport.releasePointerCapture(id);
+  touch('up', position);
+  if (ui['video-viewport'].hasPointerCapture(id)) ui['video-viewport'].releasePointerCapture(id);
 }
 
-ui.viewport.addEventListener('pointerdown', event => {
-  if (!currentFrame || !status.control || !online || pointer || event.button !== 0) return;
-  const point = getPoint(event, false);
-  if (!point) return;
+ui['video-viewport'].addEventListener('pointerdown', event => {
+  if (videoMode !== 'open' || !frame || !status.control || pointer || event.button !== 0) return;
+  const position = point(event, false);
+  if (!position) return;
   event.preventDefault();
-  pointer = {id: event.pointerId, geometry: point.geometry, point, scheduled: false};
-  ui.viewport.setPointerCapture(event.pointerId);
-  sendTouch('down', point);
+  pointer = {id: event.pointerId, geometry: position.geometry, position};
+  ui['video-viewport'].setPointerCapture(event.pointerId);
+  touch('down', position);
 });
-ui.viewport.addEventListener('pointermove', event => {
-  if (!pointer || pointer.id !== event.pointerId || !currentFrame) return;
+ui['video-viewport'].addEventListener('pointermove', event => {
+  if (!pointer || pointer.id !== event.pointerId || !frame) return;
   const current = pointer;
-  current.point = getPoint(event, true);
-  if (!current.scheduled) {
-    current.scheduled = true;
-    requestAnimationFrame(() => {
-      current.scheduled = false;
-      if (pointer === current) sendTouch('move', current.point);
-    });
-  }
+  current.position = point(event, true);
+  if (current.pending) return;
+  current.pending = true;
+  requestAnimationFrame(() => {
+    current.pending = false;
+    if (pointer === current) touch('move', current.position);
+  });
 });
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) ui.viewport.addEventListener(type, endPointer);
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  ui['video-viewport'].addEventListener(type, endPointer);
+}
 window.addEventListener('blur', () => endPointer());
+document.addEventListener('visibilitychange', syncVideo);
+ui['show-video'].addEventListener('click', () => setVideo('open'));
+ui['minimize-video'].addEventListener('click', () => setVideo('preview'));
+ui['close-video'].addEventListener('click', () => setVideo('closed'));
 
-watchStatus();
-connectVideo();
+if (!['closed', 'preview', 'open'].includes(videoMode)) videoMode = 'closed';
+setTab(localStorage.getItem('borabrawl-tab') || 'gameplay');
+watch();

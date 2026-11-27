@@ -2,23 +2,27 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
 import fcntl
 from functools import lru_cache
+from itertools import islice
 import logging
 import math
 import os
 from pathlib import Path
+from multiprocessing import get_context
 import time
 
 from circuit_arena import ARENA_VERSION, SEARCH_CASES, simulate_match
 from circuit_campaign import SLOTS
 from circuit_field import active_policy
 from circuit_policy import SEED_POLICY, STEPS, Tuning, effective, kit, load_policy, read_json, revision, save_json
-from circuit_review import review_device
+from circuit_review import review_device, review_replays
 from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, KNOCKOUT, SELECTED, TRIO, qualifying_failure
 from gameplay_review import read_records, won
+from utils import normalize_brawler_name
 
 
 LOG = logging.getLogger(__name__)
@@ -40,6 +44,22 @@ def _metrics(outcomes, mode=None):
             "turns": sum(item.turns for item in outcomes), "reaction_ms": latencies[math.ceil(len(latencies) * .95) - 1],
             "goals": sum(item.goals for item in outcomes), "gems": sum(item.gems for item in outcomes),
             "kills": sum(item.kills for item in outcomes)}
+
+
+def _simulate_group(group):
+    return [simulate_match(mode, name, tuning, seed, **options)
+            for mode, name, tuning, seed, options in group]
+
+
+def simulate_batch(mode, name, tuning, seeds, options, *, pool=None, scenario=None):
+    batch = [(mode, name, tuning, seed, {**options, "case": scenario} if scenario and index % 2 == 0 else options)
+             for index, seed in enumerate(seeds)]
+    if pool is None or len(batch) < 8:
+        return _simulate_group(batch)
+    size = min(16, max(4, math.ceil(len(batch) / 3)))
+    items = iter(batch)
+    groups = list(iter(lambda: tuple(islice(items, size)), ()))
+    return [outcome for group in pool.map(_simulate_group, groups) for outcome in group]
 
 
 def _regression(reference, candidate):
@@ -75,7 +95,8 @@ def _field_calibration(history, focus, model):
     if history is None:
         return {"ready": False, "samples": 0}
     rows = [row for row in read_records(history)
-            if row.get("circuit") == CIRCUIT and row.get("source") == "device" and row.get("confirmed") is True
+            if (row.get("circuit") == CIRCUIT or row.get("training_round"))
+            and row.get("source") == "device" and row.get("confirmed") is True
             and row.get("started") is True and not row.get("trial") and row.get("session")
             and row["mode"] == focus.mode and row.get("brawler") == focus.brawler]
     if not rows:
@@ -98,6 +119,15 @@ def _field_calibration(history, focus, model):
     simulated = {key: model[key] / model["trials"] for key in actual}
     errors = {key: round(abs(actual[key] - simulated[key]), 4) for key in actual}
     return {"ready": max(errors.values()) <= .25, "samples": len(reserve), "maps": len(maps), "errors": errors}
+
+
+def _reserved_sessions(history, focus):
+    if history is None:
+        return ()
+    sessions = dict.fromkeys(row["session"] for row in read_records(history) if row.get("session")
+                             and row.get("mode") == focus.mode and row.get("brawler") == focus.brawler
+                             and row.get("confirmed") is True and not row.get("trial"))
+    return tuple(sessions)[-2:] if len(sessions) >= 3 else ()
 
 
 def _steps(mode):
@@ -164,7 +194,7 @@ def _field_offer(state, accepted, focus, evaluate, batches):
     return version
 
 
-def _run(state, *, samples, history):
+def _run(state, *, samples, history, pool=None):
     started_at = time.monotonic()
     trials = 0
     policy_file = state / "policy.json"
@@ -177,16 +207,27 @@ def _run(state, *, samples, history):
     index = int(previous.get("cycle", 0)) + 1
     requested = read_json(state / "focus.json", {})
     focus = next((slot for slot in SLOTS if asdict(slot) == requested), SLOTS[(index - 1) % len(SLOTS)])
-    review = review_device(history)
+    reserved_sessions = _reserved_sessions(history, focus)
+    review = review_device(history, reserved_sessions=reserved_sessions)
     frame_delay = min(190, max(85, round(review["latency_ms"] * .65))) if review["latency_samples"] >= 8 else 125
     search_start = 1703 + index * 101 if index <= 21 else (1 << 40) + index * 256
     holdout_start = 19237 + index * 127 if index <= 21 else (2 << 40) + index * 256
+    round_info = read_json(state / "round.json", {})
+    seed_offset = int(revision(round_info["id"])[:8], 16) << 16 if round_info.get("id") else 0
+    search_start += seed_offset
+    holdout_start += seed_offset
     search_seeds = tuple(range(search_start, search_start + samples))
     holdout_seeds = tuple(range(holdout_start, holdout_start + samples * 2))
-    confirmation_start = (3 << 40) + index * 256
+    confirmation_start = (3 << 40) + index * 256 + seed_offset
     confirmation_batches = _confirmation_batches(confirmation_start, samples, frame_delay)
     focus_key = f"{focus.mode}/{focus.brawler}"
-    reasons = review["by_pair"].get(focus_key, {})
+    replay = review_replays(state / "episodes", mode=focus.mode, brawler=focus.brawler,
+                           training_round=round_info.get("id"), reserved_sessions=reserved_sessions)
+    reasons = dict(review["by_pair"].get(focus_key, {}))
+    if replay["blocked"] >= 6:
+        reasons["linha_bloqueada"] = max(1, reasons.get("linha_bloqueada", 0))
+    if replay["confirmed_actions"] >= 8 and replay["latency_p95_ms"] > 300:
+        reasons["latencia_alta"] = max(1, reasons.get("latencia_alta", 0))
     recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=reasons.get, reverse=True)
     scenario = recurring[index % min(len(recurring), 3)] if recurring else None
     calibrations = {} if arena_changed else previous.get("calibrations", {})
@@ -199,9 +240,8 @@ def _run(state, *, samples, history):
         options = {"frame_delay_ms": delay, "heldout": seeds != search_seeds}
         if rival_policy is not None and slot == focus and seeds != search_seeds:
             options["rival_tuning"] = effective(rival_policy, slot.mode, slot.brawler)
-        return _metrics([simulate_match(slot.mode, slot.brawler, tuning, seed, **options,
-                                        **({"case": scenario} if scenario and seeds == search_seeds and index % 2 == 0 else {}))
-                         for index, seed in enumerate(seeds)], slot.mode)
+        return _metrics(simulate_batch(slot.mode, slot.brawler, tuning, seeds, options, pool=pool,
+                                      scenario=scenario if seeds == search_seeds else None), slot.mode)
 
     reference = effective(policy, focus.mode, focus.brawler)
     base_training = evaluate(focus, reference, search_seeds)
@@ -275,11 +315,13 @@ def _run(state, *, samples, history):
     calibrations[focus_key] = _field_calibration(history, focus, evaluate(focus, reference, holdout_seeds))
     elapsed = round(max(0.01, time.monotonic() - started_at), 2)
     report = {"schema": 2, "arena": ARENA_VERSION, "circuit": CIRCUIT, "source": "simulation",
+              "training_round": round_info.get("id"),
               "cycle": index, "focus": asdict(focus),
               "policy": revision(policy), "search_seeds": search_seeds, "holdout_seeds": holdout_seeds,
               "confirmation_seeds": tuple(seed for seeds, _ in confirmation_batches for seed in seeds),
               "confirmation_delays_ms": tuple(delay for _, delay in confirmation_batches),
               "holdout_geometry": "distinct", "frame_delay_ms": frame_delay, "observed": review, "candidates": report_candidates,
+              "replay_observations": replay,
               "accepted": accepted, "results": results, "simulations": trials, "duration_seconds": elapsed,
               "stagnation": stagnation, "optimizer": "bounded+tpe" if used_optuna else "bounded",
               "field_offer": field_offer, "calibrations": calibrations, "self_play": rival_policy is not None,
@@ -299,29 +341,32 @@ def _run(state, *, samples, history):
     return report
 
 
-def run_cycle(state, *, samples=8, history=None):
+def run_cycle(state, *, samples=8, history=None, pool=None):
     state = Path(state)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "training.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _run(state, samples=samples, history=Path(history) if history else None)
+        return _run(state, samples=samples, history=Path(history) if history else None, pool=pool)
 
 
-def extra_cycle(state, *, samples):
+def extra_cycle(state, *, samples, pool=None):
     state = Path(state)
     extra = state / "extras"
     extra.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (extra / "training.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _run_extra_cycle(state, extra, samples=samples)
+        return _run_extra_cycle(state, extra, samples=samples, pool=pool)
 
 
-def _run_extra_cycle(state, extra, *, samples):
+def _run_extra_cycle(state, extra, *, samples, pool=None):
     policy_file = state / "policy.json"
     policy = load_policy(policy_file if policy_file.is_file() else SIMULATION_SEED)
     previous = read_json(extra / "training.json", {})
     index = int(previous.get("cycle", 0)) + 1
-    queue = [(mode, name) for mode in EVENTS for name in sorted(EXTRAS, key=lambda item: (kit(item), item))]
+    from brawl_ball_catalog import load_catalog
+
+    names = {normalize_brawler_name(profile.name) for profile in load_catalog().roster()} - set(SELECTED)
+    queue = [(mode, name) for name in sorted(names or EXTRAS, key=lambda item: (kit(item), item)) for mode in EVENTS]
     mode, name = queue[(index - 1) % len(queue)]
     key = f"{mode}/{name}"
     overrides_path = extra / "overrides.json"
@@ -340,8 +385,8 @@ def _run_extra_cycle(state, extra, *, samples):
     def evaluate(settings, batch, delay=125):
         nonlocal simulations
         simulations += len(batch)
-        return _metrics([simulate_match(mode, name, settings, seed, frame_delay_ms=delay, heldout=batch != seeds)
-                         for seed in batch], mode)
+        return _metrics(simulate_batch(mode, name, settings, batch,
+                                      {"frame_delay_ms": delay, "heldout": batch != seeds}, pool=pool), mode)
 
     baseline = evaluate(tuning, seeds)
     base_holdout = evaluate(tuning, heldout)
@@ -412,7 +457,8 @@ def main():
     parser.add_argument("--history", type=Path)
     parser.add_argument("--cycles", type=int, default=1, help="Use 0 para persistir até receber um sinal de encerramento")
     parser.add_argument("--samples", type=int, choices=range(4, 65), metavar="4–64", default=8)
-    parser.add_argument("--queue", choices=("circuit", "extras"), default="circuit")
+    parser.add_argument("--queue", choices=("circuit", "extras", "mixed"), default="circuit")
+    parser.add_argument("--workers", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--export", type=Path, help="Escreve o último relatório reproduzível e a política")
     args = parser.parse_args()
     if args.cycles < 0:
@@ -421,23 +467,32 @@ def main():
     if hasattr(os, "sched_getaffinity"):
         allowed = os.sched_getaffinity(0)
         if allowed:
-            os.sched_setaffinity(0, {max(allowed)})
+            os.sched_setaffinity(0, set(sorted(allowed)[-args.workers:]))
+    pool = (ProcessPoolExecutor(max_workers=args.workers, mp_context=get_context("spawn"))
+            if args.workers > 1 else None)
     remaining = args.cycles
-    while not args.cycles or remaining > 0:
-        try:
-            if args.queue == "extras":
-                report = extra_cycle(args.state_dir, samples=args.samples)
-            else:
-                report = run_cycle(args.state_dir, samples=args.samples, history=args.history)
-        except BlockingIOError:
-            parser.error("Já há um treino usando esse diretório de estado.")
-        print(f"Ciclo {report['cycle']} · {report['focus']['mode']}/{report['focus']['brawler']} · "
-              f"{'promovido' if report.get('accepted') or report.get('promoted') else 'referência mantida'}", flush=True)
-        if args.export:
-            save_json(args.export, {"report": report, "policy": load_policy(args.state_dir / "policy.json")})
-        remaining -= 1
-        if not args.cycles:
-            time.sleep(1)
+    cycle = read_json(args.state_dir / "training.json", {}).get("cycle", 0)
+    extra = read_json(args.state_dir / "extras/training.json", {}).get("cycle", 0)
+    try:
+        while not args.cycles or remaining > 0:
+            try:
+                if args.queue == "extras" or (args.queue == "mixed" and cycle >= (extra + 1) * 3):
+                    report = extra_cycle(args.state_dir, samples=args.samples, pool=pool)
+                    extra = report["cycle"]
+                else:
+                    report = run_cycle(args.state_dir, samples=args.samples, history=args.history, pool=pool)
+                    cycle = report["cycle"]
+            except BlockingIOError:
+                parser.error("Já há um treino usando esse diretório de estado.")
+            print(f"Ciclo {report['cycle']} · {report['focus']['mode']}/{report['focus']['brawler']} · "
+                  f"{'ajuste aprovado na arena' if report.get('accepted') or report.get('promoted') else 'referência mantida'}",
+                  flush=True)
+            if args.export:
+                save_json(args.export, {"report": report, "policy": load_policy(args.state_dir / "policy.json")})
+            remaining -= 1
+    finally:
+        if pool is not None:
+            pool.shutdown()
 
 
 if __name__ == "__main__":

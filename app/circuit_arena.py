@@ -515,7 +515,7 @@ class Arena:
                      or self.mode == HEIST and min(self.safes) <= 0
                      or self.mode == KNOCKOUT and max(self.rounds) >= 2)
 
-    def step(self, action):
+    def step(self, action, *, team_actions=None):
         if self.done:
             raise RuntimeError("Reinicie a arena para processar outro episódio.")
         rolls = [self.rng.random() for _ in self.actors]
@@ -523,6 +523,8 @@ class Arena:
         for index, actor in enumerate(self.actors[1:], 1):
             if actor.hp <= 0:
                 actions.append(Decision("Fora da rodada"))
+            elif team_actions and index in team_actions:
+                actions.append(team_actions[index])
             elif self.rival_tuning is not None and index % 3 == 1:
                 actions.append(self.decision(actor, self.rival_tuning))
             else:
@@ -573,12 +575,20 @@ class Arena:
 
 def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=None, heldout=False, rival_tuning=None,
                    case=None):
-    arena = Arena(mode, brawler, tuning, seed, frame_delay_ms=frame_delay_ms, heldout=heldout,
-                  rival_tuning=rival_tuning, case=case)
+    settings = {"frame_delay_ms": frame_delay_ms, "heldout": heldout, "case": case}
+    teams = None
+    if rival_tuning is not None:
+        try:
+            teams = make_parallel_env(mode, brawler, tuning, **settings)
+            arena = teams.begin(seed)
+        except ImportError:
+            teams = None
+    if teams is None:
+        arena = Arena(mode, brawler, tuning, seed, rival_tuning=rival_tuning, **settings)
     while not arena.done:
         action = arena.decision() if arena.hero.hp > 0 else Decision("Fora da rodada")
         view = arena.view() if recorder is not None else None
-        info = arena.step(action)
+        info = teams.policy_step(action, rival_tuning) if teams is not None else arena.step(action)
         if recorder is not None:
             recorder.sample(view, action, (arena.tick - 1) * STEP_SECONDS, sent=bool(info["executed"]),
                             movement=info["movement"], latency=info["latency_ms"], executed=info["executed"],
@@ -620,3 +630,64 @@ def make_env(mode, brawler, tuning, *, heldout=False, frame_delay_ms=125):
             return np.asarray(observation(self.arena.view()), dtype=np.float32), reward, self.arena.done, False, info
 
     return CircuitEnv()
+
+
+def make_parallel_env(mode, brawler, tuning, **settings):
+    """PettingZoo wrapper for simultaneous, independently controlled fighters."""
+    from gymnasium import spaces
+    import numpy as np
+    from pettingzoo import ParallelEnv
+
+    class CircuitTeams(ParallelEnv):
+        metadata = {"name": "borabrawl_circuit_v1", "render_modes": []}
+        possible_agents = [f"brawler_{index}" for index in range(12 if mode == TRIO else 6)]
+        _observations = spaces.Box(-np.inf, np.inf, (OBSERVATION_SIZE,), dtype=np.float32)
+        _actions = spaces.Box(np.asarray([0, -1, -1, -1, -1, 0, 0, 0], dtype=np.float32),
+                              np.asarray([9, 1, 1, 1, 1, 1, 1, 1], dtype=np.float32))
+
+        def begin(self, seed):
+            self.arena = Arena(mode, brawler, tuning, seed, **settings)
+            self.agents = self.possible_agents.copy()
+            return self.arena
+
+        def observation_space(self, agent):
+            return self._observations
+
+        def action_space(self, agent):
+            return self._actions
+
+        def observe(self, agent):
+            index = self.possible_agents.index(agent)
+            return np.asarray(observation(self.arena.view(self.arena.actors[index])), dtype=np.float32)
+
+        def reset(self, seed=None, options=None):
+            self.begin(seed if seed is not None else Random().randrange(1 << 48))
+            return {agent: self.observe(agent) for agent in self.agents}, {agent: {} for agent in self.agents}
+
+        def policy_step(self, action, rival):
+            choices = {index: self.arena.decision(actor, rival)
+                       for index, actor in enumerate(self.arena.actors[1:], 1) if actor.hp > 0 and index % 3 == 1}
+            return self.arena.step(action, team_actions=choices)
+
+        def step(self, actions):
+            decisions = {}
+            for agent, action in actions.items():
+                index = self.possible_agents.index(agent)
+                actor = self.arena.actors[index]
+                kind = ACTION_NAMES[int(np.clip(round(float(action[0])), 0, len(ACTION_NAMES) - 1))]
+                x, y = actor.position
+                move = (x + float(action[1]) * 960, y + float(action[2]) * 456) if action[6] >= .5 else None
+                target = (x + float(action[3]) * 960, y + float(action[4]) * 456)
+                ability = actor.profile.super if kind.startswith("super") else actor.profile.attack
+                decisions[index] = Decision("Ação do brawler", move, kind, target, ability, retreat=action[7] >= .5)
+            info = self.arena.step(decisions.pop(0, Decision("Aguardando")), team_actions=decisions)
+            agents = self.agents
+            done = self.arena.done
+            score = self.arena.outcome().score / 100 if done else 0.0
+            observations = {agent: self.observe(agent) for agent in agents}
+            if done:
+                self.agents = []
+            return (observations, {agent: score if index < 3 else -score for index, agent in enumerate(agents)},
+                    dict.fromkeys(agents, done), dict.fromkeys(agents, False), {agent: dict(info) for agent in agents})
+
+    return CircuitTeams()

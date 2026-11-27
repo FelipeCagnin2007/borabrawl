@@ -1,11 +1,13 @@
 """Start verified Android matches and settle their place in the queue."""
 
+from dataclasses import asdict
 import json
 import math
 import time
 from uuid import uuid4
 
 from circuit_rules import CIRCUIT, EVENTS
+from dashboard_queue import GameplaySchedule
 from gameplay_review import BALL, CANDIDATE, MatchReview, MatchSlot, Rotation, queue_progress, result_matches, won
 import runtime_log
 from trophy_observer import TrophyObserver
@@ -16,6 +18,8 @@ from validation_campaign import ValidationCampaign
 
 class UsbRotation:
     circuit = False
+    custom = False
+    state = None
 
     def __init__(self, worker, runtime, queue):
         self.worker, self.runtime = worker, runtime
@@ -23,15 +27,20 @@ class UsbRotation:
         self.stage = worker.Stage_manager
         self.validating = getattr(runtime, "validation", False) is True
         self.circuit = bool(getattr(runtime, "circuit_venue", None))
+        self.state = getattr(runtime, "training_state", None)
+        self.round = getattr(runtime, "training_round", None)
+        self.review = MatchReview(resolve_project_path("logs/gameplay_matches.jsonl"))
         modes = EVENTS if self.circuit else None
-        self.schedule = Rotation((normalize_brawler_name(row["brawler"]) for row in queue), runtime.preferred_mode,
-                                 fixed=not self.validating, modes=modes)
+        plan = getattr(runtime, "gameplay_plan", None)
+        self.schedule = (GameplaySchedule(plan, self.review.rows) if plan is not None else
+                         Rotation((normalize_brawler_name(row["brawler"]) for row in queue), runtime.preferred_mode,
+                                  fixed=not self.validating, modes=modes))
+        self.custom = plan is not None
         self.stage.queue_order = {name: index for index, name in enumerate(self.schedule.order)}
         self.stage.post_match_action = "lobby"
         self.stage.managed_result_exit = True
         self.stage.states["lobby"] = self.launch_next
-        self.event_menu = EventMenu(self.controller, self.interrupted)
-        self.review = MatchReview(resolve_project_path("logs/gameplay_matches.jsonl"))
+        self.event_menu = EventMenu(self.controller, self.interrupted, learning=getattr(runtime, "lobby_learning", None))
         self.campaign = (ValidationCampaign(self.review, self.schedule.order, game_build=self.controller.game_build,
                                             quality=True, resume_charge=runtime.resume_charge)
                          if self.validating and not self.circuit else None)
@@ -57,11 +66,13 @@ class UsbRotation:
         self.try_after = 0
         self.mode_retry = {}
         self.brawler_retry = {}
+        self.goal_retry = {}
         self.manual_epoch = 0
         self.unmatched_result = None
         self.result_frame = None
         self.result_image = None
         self.result_recognized_at = None
+        self.last_result_at = None
         self.replayed = False
         self.lobby_trophies = None
         self.next_reaction_report = 0.0
@@ -81,7 +92,7 @@ class UsbRotation:
     def observe_combat(self, adaptive, frame):
         if self.in_flight is None or adaptive.last_phone_frame is not frame:
             return
-        if self.circuit and frame.timestamp >= self.next_reaction_report:
+        if (self.circuit or self.custom) and frame.timestamp >= self.next_reaction_report:
             ages = sorted(adaptive.input_ages[-50:])
             self.next_reaction_report = frame.timestamp + 2
             if len(ages) >= 8:
@@ -90,6 +101,9 @@ class UsbRotation:
             self.match_started_at = time.monotonic()
             if self.circuit:
                 self.campaign.started()
+            elif self.queue_attempt and self.state is not None:
+                self.queue_attempt["started"] = True
+                write_state_json(self.queue_attempt_path, self.queue_attempt)
         if self.validating and adaptive.shot_at >= frame.timestamp:
             adaptive._example("attack", frame)
         if not adaptive.scene_geometry:
@@ -135,7 +149,10 @@ class UsbRotation:
             try:
                 lobby.selection_progress = report
                 for attempt in (1, 2):
+                    started_at = time.monotonic()
                     selected = lobby.select_brawler(row["brawler"])
+                    if self.state is not None:
+                        self.runtime.lobby_learning.record("brawler", started_at, selected)
                     if selected or self.interrupted() or attempt == 2:
                         break
                     if not lobby.recover_brawler_selection():
@@ -146,7 +163,7 @@ class UsbRotation:
             if not selected or self.interrupted():
                 if not self.interrupted():
                     self.publish(notice=f"Seleção de {row['brawler']} pendente · {step.lower()}.")
-                    if self.validating:
+                    if self.validating or self.custom:
                         self.brawler_retry[name] = time.monotonic() + 90
                     else:
                         self.runtime.pause()
@@ -167,7 +184,8 @@ class UsbRotation:
             self.worker.update_trophy_observer()
         trophy = self.stage.Trophy_observer
         observed = self.controller.read_lobby_trophies(self.controller.screenshot())
-        if observed is not None and (observed != trophy.current_trophies or row.get("goal_kind") == "trophies-earned"):
+        if observed is not None and (observed != trophy.current_trophies
+                                     or row.get("goal_kind") in {"trophies-earned", "trophies-total"}):
             if self.controller.read_lobby_trophies(self.controller.screenshot()) != observed:
                 observed = None
             elif not new_selection and abs(observed - trophy.current_trophies) >= 30:
@@ -194,7 +212,10 @@ class UsbRotation:
                 return current
             if self.interrupted() or time.monotonic() < self.mode_retry.get(mode, 0):
                 continue
+            started_at = time.monotonic()
             event = self.event_menu.select(mode, current)
+            if self.state is not None:
+                self.runtime.lobby_learning.record("event", started_at, event is not None)
             if event:
                 self.mode_retry.pop(mode, None)
                 return event
@@ -213,14 +234,18 @@ class UsbRotation:
                     self.campaign.unknown(reason)
                 self.publish(validation=self.campaign.progress())
             else:
-                self._settle_queue({"confirmed": False, "result": None, "reason": reason})
+                started = not no_match and (getattr(self, "match_started_at", None) is not None
+                                            or self.queue_attempt.get("started") is True)
+                self._settle_queue({"confirmed": False, "started": started, "result": None, "reason": reason})
+                if self.custom:
+                    self.schedule.missed(started=started)
         except OSError as exc:
             self.publish(notice="Não foi possível guardar o resultado.")
             self.runtime.request_stop()
             runtime_log.log_warn("match", f"Falha ao guardar o resultado não confirmado: {exc}")
 
     def _settle_queue(self, entry):
-        entry = {**entry, **self.queue_attempt, "completed_at": time.time()}
+        entry = {**self.queue_attempt, **entry, "completed_at": time.time()}
         if not any(row.get("attempt_id") == entry["attempt_id"] for row in self.review.rows):
             self.review.append(entry)
         self.queue_attempt_path.unlink(missing_ok=True)
@@ -271,11 +296,24 @@ class UsbRotation:
             else:
                 self.campaign.begin(slot, event, self.worker.lobby_automator.last_verified_skin, loadout=loadout)
         else:
-            row = self.stage.brawlers_pick_data[0]
+            row = self.schedule.rows[slot] if self.custom else self.stage.brawlers_pick_data[0]
             observed = self.stage.Trophy_observer.last_screen_trophies
             self.queue_attempt = {"attempt_id": uuid4().hex, "started_at": time.time(), "brawler": slot.brawler,
                                   "mode": slot.mode, "map": event.map_name, "goal_id": row.get("goal_id"),
                                   "verified_start": observed[1] if observed and observed[0] == slot.brawler else None}
+            if self.state is not None:
+                from circuit_campaign import engine_revision
+                from circuit_policy import revision
+
+                engine = engine_revision()
+                self.queue_attempt.update(source="device", training_round=self.round,
+                                          game_build=self.controller.game_build, engine=engine,
+                                          venue="samsung-usb-matchmaking",
+                                          strategy=revision([engine, asdict(self.circuit_tuning)]),
+                                          tuning=asdict(self.circuit_tuning),
+                                          loadout={"power": self.controller.brawler_power_level,
+                                                   "game": self.controller.game_build},
+                                          session=self.runtime.training_session, started=False)
             write_state_json(self.queue_attempt_path, self.queue_attempt)
         return self.stage.click_play_again_button() if replay else self.controller.press("proceed")
 
@@ -288,6 +326,14 @@ class UsbRotation:
             if value < row["push_until"] or unchecked:
                 return MatchSlot(name, mode)
         return None
+
+    def _next_custom_slot(self, rows, now):
+        pending = list(self.schedule.available(self.review.rows))
+        for slot in pending:
+            if (slot.brawler in rows and now >= self.mode_retry.get(slot.mode, 0)
+                    and now >= self.brawler_retry.get(slot.brawler, 0) and now >= self.goal_retry.get(slot, 0)):
+                return slot, True
+        return None, bool(pending)
 
     def _review_held(self):
         if not self.campaign or not self.campaign.review_due:
@@ -330,15 +376,19 @@ class UsbRotation:
             self.campaign._refresh()
 
     def _reconcile_trophies(self, row, slot):
-        if row.get("goal_kind") != "trophies-earned":
+        if row.get("goal_kind") not in {"trophies-earned", "trophies-total"}:
             return True
         _, unchecked = queue_progress(row, self.review.rows, slot.mode)
         if not unchecked:
             return True
         observed = self.lobby_trophies
-        last = next((item for item in reversed(self.review.rows) if item.get("goal_id") == row["goal_id"]
-                     and not item.get("trophy_adjusts")), None)
+        last = next((item for item in reversed(self.review.rows)
+                     if (item.get("brawler") == slot.brawler or
+                         not item.get("brawler") and item.get("goal_id") == row["goal_id"])
+                     and not item.get("trophy_adjusts") and not item.get("reconciles_attempt")
+                     and item.get("started") is not False), None)
         if (unchecked == 1 and last and last.get("verified_start") is not None
+                and last.get("goal_id") == row["goal_id"]
                 and observed and observed[0] == slot.brawler):
             delta = observed[1] - last["verified_start"]
             consistent = -30 <= delta <= 45 and not (won(slot.mode, last.get("result")) and delta < 0)
@@ -369,7 +419,7 @@ class UsbRotation:
             return False
         if self.interrupted() or now < self.try_after:
             return False
-        self.try_after = now + 1.5
+        self.try_after = now + (.65 if self.state is not None else 1.5)
         self.worker.lobby_automator.refresh_phone_skins()
         if self.circuit:
             self._refresh_circuit_evidence()
@@ -383,8 +433,8 @@ class UsbRotation:
             self.try_after = now + 8
             self.publish(notice="Aguardando confirmar a sala de teste no Samsung.")
             return False
-        if self.campaign and self.runtime.stopping_at_lobby:
-            self.publish(notice="Validação encerrada no lobby para atualização.")
+        if self.runtime.stopping_at_lobby:
+            self.publish(notice="Sessão encerrada no lobby.")
             self.runtime.request_stop()
             return False
         if self._review_held():
@@ -404,6 +454,11 @@ class UsbRotation:
             self.publish(validation=self.campaign.progress())
             if slot is None and self.campaign.choose(self.schedule.modes) is not None:
                 return False
+        elif self.custom:
+            slot, has_pending = self._next_custom_slot(rows, now)
+            if slot is None and has_pending:
+                self.publish(notice="Aguardando um modo da fila ou a confirmação do brawler.")
+                return False
         else:
             slot = self._queue_slot(rows)
         if slot is None:
@@ -414,6 +469,10 @@ class UsbRotation:
                 self._rescan_validation_roster()
                 self.try_after = time.monotonic() + 30
                 return False
+            elif self.circuit and self.state is not None:
+                self.publish(notice="Circuito certificado. Aguardando a próxima candidata para o Samsung.")
+                self.try_after = time.monotonic() + 15
+                return False
             else:
                 self.publish(notice="Sequências concluídas." if self.validating else "Metas da fila concluídas.")
             self.runtime.request_stop()
@@ -422,7 +481,7 @@ class UsbRotation:
         if row is None:
             self.publish(notice=f"Aguardando confirmar {slot.brawler} no elenco do Samsung.")
             return False
-        if self.circuit:
+        if self.circuit or self.custom:
             event = self._verified_event(slot.mode, {slot.mode})
             if event is None or self.interrupted():
                 self.publish(notice=f"Aguardando {EVENTS[slot.mode].title} na rotação.")
@@ -431,12 +490,15 @@ class UsbRotation:
             self.try_after = time.monotonic() + 8
             return False
         if not self.validating:
-            if not self._reconcile_trophies(row, slot):
+            goal = self.schedule.rows[slot] if self.custom else row
+            if not self._reconcile_trophies(goal, slot):
+                if self.custom:
+                    self.goal_retry[slot] = time.monotonic() + 8
                 self.try_after = time.monotonic() + 8
                 return False
-            if queue_progress(row, self.review.rows, slot.mode)[0] >= row["push_until"]:
+            if queue_progress(goal, self.review.rows, slot.mode)[0] >= goal["push_until"]:
                 return False
-        eligible_modes = {slot.mode} if self.campaign else set(self.schedule.modes)
+        eligible_modes = {slot.mode} if self.campaign or self.custom else set(self.schedule.modes)
         event = self._verified_event(slot.mode, eligible_modes)
         if event is None or self.interrupted():
             self.publish(notice="Aguardando um evento compatível no lobby.")
@@ -449,7 +511,22 @@ class UsbRotation:
         info, script = self.scripts[slot.mode]
         self.stage.playstyle_info = {**info, "gamemodes": [slot.mode]}
         if self.circuit:
+            from circuit_field import active_policy
+            from circuit_policy import revision
+
+            trial = self.campaign.trial
+            self.policy_revision = (trial["candidate"] if trial and trial["group"] == "candidate" else
+                                    revision(active_policy(self.campaign.policy_path.parent)))
             self.circuit_tuning = self.campaign.tuning(slot)
+            self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler,
+                                                 tuning=self.circuit_tuning)
+        elif self.state is not None:
+            from circuit_field import active_policy
+            from circuit_policy import effective, revision
+
+            current = active_policy(self.state)
+            self.policy_revision = revision(current)
+            self.circuit_tuning = effective(current, slot.mode, slot.brawler)
             self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler,
                                                  tuning=self.circuit_tuning)
         else:
@@ -462,6 +539,9 @@ class UsbRotation:
                 self.publish(notice="Aguardando a confirmação do comando Jogar.")
             return False
         self.schedule.launch(slot)
+        if self.state is not None and self.last_result_at is not None:
+            self.runtime.lobby_learning.record("result_to_play", self.last_result_at, True)
+            self.last_result_at = None
         runtime_log.start_combat_count()
         self.stage.active_match_brawler = self.worker.active_match_brawler = slot.brawler
         self.event, self.policy = event, policy
@@ -515,6 +595,8 @@ class UsbRotation:
             self._record_unconfirmed("O resultado não corresponde ao brawler e ao evento reservados.")
             self.stage.dismiss_end_screen(use_play_again=False)
             return
+        if self.state is not None:
+            self.last_result_at = self.result_recognized_at or time.monotonic()
         power = self.controller.brawler_power_level
         counts = runtime_log.finish_combat_count()
         review = adaptive.review()
@@ -542,6 +624,8 @@ class UsbRotation:
                  "completed_at": time.time(), "confirmed": True,
                  "statistics": self.stage.match_statistics,
                  "statistics_confirmed": self.stage.match_statistics_confirmed, **review}
+        if self.state is not None:
+            entry.update(training_round=self.round, started=True, source="device", policy_version=self.policy_revision)
         if self.circuit:
             evidence = [label for label in adaptive.examples if label.startswith("goal-") or label == "gem-pickup"]
             evidence.extend(label for label, present in (("result", self.result_image is not None),
@@ -568,7 +652,7 @@ class UsbRotation:
             else:
                 entry = self._settle_queue(entry)
                 summary = self.review.summary(slot.mode)
-                row = self.stage.brawlers_pick_data[0]
+                row = self.schedule.rows[slot] if self.custom else self.stage.brawlers_pick_data[0]
                 progress, unchecked = queue_progress(row, self.review.rows, slot.mode)
                 self.publish(goal={"brawler": slot.brawler, "progress": progress, "unchecked": unchecked,
                                    "target": row["push_until"]})
@@ -586,16 +670,18 @@ class UsbRotation:
             if trophy is not None and trophy.frame is not None:
                 examples["trophy-receipt"] = trophy.frame, {"total_read": trophy.total, "delta_read": trophy.delta}
             self.review.save_replay(entry, examples, proof_times=proof_times)
-            if self.circuit and adaptive.circuit_episode is not None:
-                metadata = {key: entry[key] for key in ("mode", "brawler", "map_id", "strategy", "game_build",
-                                                        "loadout", "catalog", "statistics_confirmed")}
-                metadata["session"] = entry["session"]
-                episode_file = self.runtime.circuit_state / "episodes" / f"{entry['attempt_id']}.json"
+            state = self.state or (self.runtime.circuit_state if self.circuit else None)
+            if state is not None and adaptive.circuit_episode is not None:
+                metadata = {key: entry.get(key) for key in ("mode", "brawler", "map_id", "strategy", "game_build",
+                            "loadout", "catalog", "statistics_confirmed", "session", "training_round")}
+                episode_file = state / "episodes" / f"{entry['attempt_id']}.json"
                 adaptive.circuit_episode.save(episode_file, {"source": "device", **metadata},
                                               won=won(slot.mode, entry["result"]), confirmed=True)
             self.publish(last_result=entry["result"], last_trophies=entry["trophy_delta"],
                          last_attempt=entry["attempt_id"], review=summary)
-            runtime_log.log_info("match", f"{slot.brawler} · {slot.mode} · {entry['result']} · {entry['trophy_delta']:+d} troféus")
+            delta = entry.get("trophy_delta")
+            balance = f"{delta:+d} troféus" if type(delta) is int else "saldo pendente"
+            runtime_log.log_info("match", f"{slot.brawler} · {slot.mode} · {entry['result']} · {balance}")
         except OSError as exc:
             self.publish(notice="Não foi possível guardar o resultado da partida.")
             self.runtime.request_stop()
@@ -620,7 +706,12 @@ class UsbRotation:
             if self.campaign.review_due or self._choose_validation_slot(time.monotonic()) != slot:
                 return False
         else:
-            row = self.stage.brawlers_pick_data[0]
+            if self.custom:
+                rows = {brawler.brawler: True for brawler in self.schedule.slots}
+                next_slot, _ = self._next_custom_slot(rows, time.monotonic())
+                if next_slot != slot:
+                    return False
+            row = self.schedule.rows[slot] if self.custom else self.stage.brawlers_pick_data[0]
             value, unchecked = queue_progress(row, self.review.rows, slot.mode)
             if unchecked or value >= row["push_until"]:
                 return False
