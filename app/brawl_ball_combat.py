@@ -704,6 +704,6 @@ def decide(view, ball, tile, clear, path_clear, *, time_holding=0, can_probe=Tru
                 continue
             next_pressure, next_super = _danger(approach, own, enemies, tile, clear)
             if next_pressure < hp * 0.40 and (not next_super or (not candidate and not isolated_advance)):
-                return Decision(APPROACH_FOR_ATTACK, approach)
+                return Decision(APPROACH_FOR_ATTACK, approach, relative_move=True)
     return Decision("Controlando espaço com a equipe", _protected_position(view, tile, clear, path_clear, None),
                     relative_move=True)

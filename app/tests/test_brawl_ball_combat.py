@@ -739,6 +739,10 @@ class CombatTests(unittest.TestCase):
         result = decide(self.view(own, (enemy,)), None, 32, clear, clear)
         self.assertEqual(result.reason, "Avançando para o alcance do ataque")
         self.assertLess(math.dist(result.move, enemy.position), math.dist(own.position, enemy.position))
+        control = BallControl()
+        for now in (1, 2.6):
+            self.assertEqual(control._check_progress(result, own.position, now, 32, clear,
+                                                     relative_move=result.relative_move), result)
 
     def test_melee_brawler_keeps_goal_coverage_when_it_can_also_attack(self):
         own = self.fighter("Bull", (470, 300), health=(5800, 6000), fraction=1, ammo=(3, 3))

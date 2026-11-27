@@ -221,6 +221,42 @@
       "start_seed": 85629500
     }
   ],
+  "movement_replay": {
+    "checks": [
+      {
+        "brawler": "darryl",
+        "candidate": 0,
+        "reference": 2
+      },
+      {
+        "brawler": "darryl",
+        "candidate": 0,
+        "reference": 2
+      },
+      {
+        "brawler": "edgar",
+        "candidate": 0,
+        "reference": 2
+      },
+      {
+        "brawler": "edgar",
+        "candidate": 0,
+        "reference": 2
+      },
+      {
+        "brawler": "edgar",
+        "candidate": 0,
+        "reference": 2
+      },
+      {
+        "brawler": "edgar",
+        "candidate": 0,
+        "reference": 2
+      }
+    ],
+    "context": "passos relativos de aproximação de replays da fila normal",
+    "frames_per_recording": 36
+  },
   "paired_comparisons": 384,
   "promotion": {
     "approved": false,
