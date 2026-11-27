@@ -21,6 +21,7 @@ from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, HEIST, KNOCKOUT, 
 from circuit_simulator import simulate_match
 from circuit_api import CircuitApi
 from circuit_venue import CircuitVenue
+from circuit_vision import _find_blue_safe_by_lock, _read_hud
 from borabrawl_web.circuit_training import CircuitTraining
 from gameplay_review import MatchReview, MatchSlot, read_records, result_matches
 from tools.train_circuit import extra_cycle, run_cycle
@@ -73,6 +74,29 @@ class CircuitTests(unittest.TestCase):
         frame[135:214, 380:501] = 0
         frame[168:177, 419:464] = (253, 209, 32)
         self.assertIsNone(_new_trophy_card(frame, tab, [label]))
+
+    def test_heist_percentages_are_read_at_the_outer_health_bars(self):
+        game = np.zeros((540, 960, 3), dtype=np.uint8)
+        game[19:32, 55:81] = 95
+        game[19:32, 872:899] = 94
+
+        def number(crop, _alphabet):
+            value = crop.max()
+            return str(value) if value else "2:14"
+
+        with patch("circuit_vision._read_number", side_effect=number):
+            self.assertEqual(_read_hud(game, HEIST, (380, 245)), ((95, 94), 134, None))
+
+    def test_blue_safe_fallback_needs_the_lock_and_health_text(self):
+        hsv = np.zeros((540, 960, 3), dtype=np.uint8)
+        bounds = (170, 60, 790, 490)
+        hsv[194:236, 459:502] = (110, 165, 180)
+        hsv[178:184, 461:496] = (105, 135, 218)
+        self.assertIsNone(_find_blue_safe_by_lock(hsv, bounds))
+        hsv[220:234, 472:490] = (25, 180, 190)
+        self.assertIsNotNone(_find_blue_safe_by_lock(hsv, bounds))
+        hsv[178:184, 461:496] = 0
+        self.assertIsNone(_find_blue_safe_by_lock(hsv, bounds))
 
     def test_individual_evidence_and_both_modes_that_only_require_winning(self):
         by_mode = dict((mode, MatchSlot(spec.brawlers[0], mode)) for mode, spec in EVENTS.items())

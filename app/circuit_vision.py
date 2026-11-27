@@ -38,8 +38,17 @@ def _read_hud(frame, mode, position):
     y = round(height * .10)
     x = width // 2
     maximum = 100 if mode in {ZONE, HEIST} else 30
-    left = _percent(frame[5:y, x - 164:x - 50], maximum)
-    right = _percent(frame[5:y, x + 50:x + 164], maximum)
+    if mode == HEIST:
+        top, bottom = round(height * .028), round(height * .0685)
+        left = _percent(frame[top:bottom, round(width * .055):round(width * .0875)], maximum)
+        right = _percent(frame[top:bottom, round(width * .9125):round(width * .947)], maximum)
+        if left is None:
+            left = _percent(frame[round(height * .026):round(height * .078), round(width * .051):round(width * .092)], maximum)
+        if right is None:
+            right = _percent(frame[round(height * .026):round(height * .078), round(width * .908):round(width * .948)], maximum)
+    else:
+        left = _percent(frame[5:y, x - 164:x - 50], maximum)
+        right = _percent(frame[5:y, x + 50:x + 164], maximum)
     value = _read_number(frame[5:y, x - 43:x + 43], "0123456789:")
     clock = re.fullmatch(r"([0-4]):([0-5][0-9])", value)
     score = (left, right) if left is not None and right is not None else None
@@ -57,6 +66,21 @@ def _read_hud(frame, mode, position):
                         gems = amount
                         break
     return score, seconds, gems
+
+
+def _find_blue_safe_by_lock(hsv, bounds):
+    body = cv2.inRange(hsv, (88, 95, 128), (130, 255, 255))
+    lock = cv2.inRange(hsv, (13, 120, 135), (42, 255, 255))
+    candidates = []
+    for point, (x, y, width, height, area) in _objects(body, bounds):
+        if not (31 <= width <= 70 and 24 <= height <= 72 and area >= width * height * .60):
+            continue
+        health = body[max(0, y - 30):y - 3, max(0, x - 7):x + width + 7]
+        badge = lock[y + round(.62 * height):y + height, x + round(.25 * width):x + round(.75 * width)]
+        if (health.size and badge.size and .07 <= health.mean() / 255 <= .30
+                and health.max(axis=0).mean() / 255 >= .40 and badge.mean() / 255 >= .18):
+            candidates.append((area, point))
+    return max(candidates)[1] if candidates else None
 
 
 class CircuitVision:
@@ -133,5 +157,6 @@ class CircuitVision:
                         candidates.append((point, area))
                 choice = max(candidates, key=lambda item: item[1], default=(None, 0))[0]
                 safes.append(choice)
-            self.frame = replace(self.frame, own_safe=safes[0], enemy_safe=safes[1])
+            own_safe = safes[0] if safes[0] is not None else _find_blue_safe_by_lock(hsv, bounds)
+            self.frame = replace(self.frame, own_safe=own_safe, enemy_safe=safes[1])
         return self.frame
