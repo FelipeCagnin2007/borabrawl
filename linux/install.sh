@@ -44,7 +44,8 @@ if [[ ! -x "$venv/bin/python" ]]; then
 fi
 uv pip install --python "$venv/bin/python" --index https://download.pytorch.org/whl/cpu \
     'torch==2.9.1+cpu' 'torchvision==0.24.1+cpu'
-uv pip install --python "$venv/bin/python" --requirement "$here/requirements.txt"
+uv pip install --python "$venv/bin/python" --requirement "$here/requirements.txt" \
+    --requirement "$here/requirements-training.txt"
 "$venv/bin/python" -B -c 'import easyocr; easyocr.Reader(["en"], gpu=False, verbose=False)'
 
 android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
@@ -96,6 +97,8 @@ Description=Circuito Top 3 e treino offline do BoraBrawl
 Type=notify
 WorkingDirectory=${repo//%/%%}/app
 ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web --circuit --state-dir $(unit_path "$state_dir/circuit-top3")
+Restart=on-failure
+RestartSec=5
 EnvironmentFile=${config_dir//%/%%}/device.env
 EnvironmentFile=-${config_dir//%/%%}/circuit.env
 Environment=OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 BORABRAWL_ONNX_THREADS=4

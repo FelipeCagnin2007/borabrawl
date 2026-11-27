@@ -190,6 +190,30 @@ def _jump_from_crossfire(view, tile, clear, path_clear, walking):
     return min(choices, key=lambda item: item[0])[1] if choices else None
 
 
+def _supported_finish(view, combat, tile, clear, path_clear, input_delay):
+    own = view.own
+    if (combat.reason != APPROACH_FOR_ATTACK or not combat.move or not view.allies or len(view.enemies) != 1
+            or (own.fraction or 0) < .68 or not own.ammo or own.ammo[0] < 1):
+        return None
+    rival = view.enemies[0]
+    attack, _ = _own_abilities(own)
+    if not attack or rival.shield or rival.health is None or rival.super != "unready":
+        return None
+    if not any((ally.fraction or 0) >= .50 and math.dist(ally.position, own.position) < tile * 4.5 for ally in view.allies):
+        return None
+    point = _at_distance(own.position, combat.move, tile * 1.35)
+    if not path_clear(own.position, point):
+        return None
+    pressure, charged = _danger(point, own, view.enemies, tile, clear)
+    if charged or pressure >= _effective_hp(own) * .30:
+        return None
+    shot = forecast(attack, point, rival, own.levels[0], own.ammo[0], tile, clear, horizon=.86,
+                    damage_multiplier=own.damage_multiplier, input_delay=input_delay)
+    if not math.isfinite(shot.kill_time):
+        return None
+    return replace(combat, reason="Encurtando para finalizar com cobertura", move=point)
+
+
 def decide_trio(view, tile, clear, path_clear, *, cubes=(), escape=None, time_holding=0, can_probe=True, input_delay=0.10,
                 retreat_percent=None):
     own, allies, enemies = view.own, view.allies, view.enemies
@@ -231,6 +255,10 @@ def decide_trio(view, tile, clear, path_clear, *, cubes=(), escape=None, time_ho
             and any((ally.fraction or 0) >= 0.40
                     and math.dist(combat.move, ally.position) <= tile * tactics.support_distance for ally in allies)):
         return combat
+    if retreat_percent is not None:
+        finish = _supported_finish(view, combat, tile, clear, path_clear, input_delay)
+        if finish:
+            return finish
     if allies and (combat.action == "hold" or combat.move is None) and not combat.reason.startswith("Finalizando"):
         target = _team_position(view, tile, clear, path_clear, tactics, combat if combat.action == "attack" else None)
         return replace(combat, move=target, relative_move=target is not None,

@@ -246,7 +246,8 @@ class UsbRotation:
         delayed = {name for name, retry in self.brawler_retry.items() if now < retry}
         if self.circuit:
             self.campaign.unavailable = set(self.schedule.modes) - available
-        slot = self.campaign.choose(available, excluded_names=delayed)
+        options = {"respect_review": True} if self.circuit else {}
+        slot = self.campaign.choose(available, excluded_names=delayed, **options)
         if slot is None and self.campaign.choose(self.schedule.modes) is not None:
             self.publish(notice="Aguardando disponibilidade do modo ou nova leitura do brawler.")
         return slot
@@ -254,11 +255,17 @@ class UsbRotation:
     def _tap_play(self, slot, event, replay):
         if replay and not self.stage.is_play_again_button_visually_available(self.controller.capture_frame().raw):
             return False
+        if self.circuit and not self.runtime.circuit_room.verified(self.controller, replay=replay):
+            if not replay:
+                self.publish(notice="Aguardando confirmar a sala de teste no Samsung.")
+            return False
         if self.campaign:
             loadout = {"power": self.controller.brawler_power_level, "game": self.controller.game_build}
             if self.circuit:
+                observed = self.lobby_trophies
                 self.campaign.begin(slot, event, self.worker.lobby_automator.last_verified_skin, loadout=loadout,
-                                    tuning=self.circuit_tuning)
+                                    tuning=self.circuit_tuning,
+                                    trophies=observed[1] if observed and observed[0] == slot.brawler else None)
                 self.campaign.sent()
             else:
                 self.campaign.begin(slot, event, self.worker.lobby_automator.last_verified_skin, loadout=loadout)
@@ -287,6 +294,7 @@ class UsbRotation:
         if self.circuit:
             slot = self.campaign.review_due
             self.runtime.circuit_training.request(slot)
+            self.campaign.defer_review(slot)
             self.campaign.review_due = None
             self.publish(review_required=None)
             return False
@@ -369,6 +377,10 @@ class UsbRotation:
                 return True
             self._record_unconfirmed("O lobby voltou antes de confirmar o resultado.")
             self.schedule.in_flight = None
+        if self.circuit and not self.runtime.circuit_room.verified(self.controller):
+            self.try_after = now + 8
+            self.publish(notice="Aguardando confirmar a sala de teste no Samsung.")
+            return False
         if self.campaign and self.runtime.stopping_at_lobby:
             self.publish(notice="Validação encerrada no lobby para atualização.")
             self.runtime.request_stop()
@@ -379,6 +391,11 @@ class UsbRotation:
             self.campaign.break_streak()
         if self.campaign and self.stage.validation_roster_changed:
             self._rescan_validation_roster()
+        if self.circuit:
+            available = {mode for mode in self.schedule.modes if now >= self.mode_retry.get(mode, 0)}
+            study = self.campaign.refresh_trial(available)
+            if study:
+                self.publish(field_check=study)
         rows = {normalize_brawler_name(row["brawler"]): row for row in self.stage.brawlers_pick_data}
         if self.campaign:
             slot = self._choose_validation_slot(now)
@@ -563,11 +580,14 @@ class UsbRotation:
                 examples["trophy-receipt"] = trophy.frame, {"total_read": trophy.total, "delta_read": trophy.delta}
             self.review.save_replay(entry, examples, proof_times=proof_times)
             if self.circuit and adaptive.circuit_episode is not None:
-                metadata = {key: entry[key] for key in ("mode", "brawler", "map_id", "strategy", "game_build")}
+                metadata = {key: entry[key] for key in ("mode", "brawler", "map_id", "strategy", "game_build",
+                                                        "loadout", "catalog", "statistics_confirmed")}
+                metadata["session"] = entry["session"]
                 episode_file = self.runtime.circuit_state / "episodes" / f"{entry['attempt_id']}.json"
                 adaptive.circuit_episode.save(episode_file, {"source": "device", **metadata},
                                               won=won(slot.mode, entry["result"]), confirmed=True)
-            self.publish(last_result=entry["result"], last_trophies=entry["trophy_delta"], review=summary)
+            self.publish(last_result=entry["result"], last_trophies=entry["trophy_delta"],
+                         last_attempt=entry["attempt_id"], review=summary)
             runtime_log.log_info("match", f"{slot.brawler} · {slot.mode} · {entry['result']} · {entry['trophy_delta']:+d} troféus")
         except OSError as exc:
             self.publish(notice="Não foi possível guardar o resultado da partida.")
@@ -578,12 +598,13 @@ class UsbRotation:
         if not saved or self.runtime.should_stop() or self.runtime.should_pause():
             return
         if self.circuit and self.campaign.review_due is not None:
-            self.runtime.circuit_training.request(self.campaign.review_due)
-            self.campaign.review_due = None
+            self._review_held()
         if not self._play_again(slot, entry):
             self.stage.dismiss_end_screen(use_play_again=False)
 
     def _play_again(self, slot, entry):
+        if self.circuit and getattr(self.campaign, "trial", None):
+            return False
         if (not self.circuit and not won(slot.mode, entry["result"]) or self.interrupted() or self.runtime.stopping_at_lobby
                 or self.stage.validation_roster_changed or self.stage.last_match_crossed_1000
                 or self.stage.requires_brawler_reselection(slot.brawler)):

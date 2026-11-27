@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 from brawl_ball_catalog import load_catalog
-from circuit_field import active_policy, candidate_policy, read_trial
+from circuit_field import TRIAL_SAMPLES, active_policy, automatic_trial, candidate_policy, read_trial
 from circuit_policy import Tuning, effective, read_json, revision, save_json, validate_overrides
 from circuit_rules import CIRCUIT, EVENTS, SERIES_LENGTH, qualifying_failure, series_complete
 from gameplay_review import MatchSlot, read_records, won
@@ -30,12 +30,13 @@ def engine_revision():
     return digest.hexdigest()[:20]
 
 
-def reports(rows, *, game=None, venue=None, engine=None):
+def reports(rows, *, game=None, venue=None, engine=None, policy=None):
     results = {slot: {"current": 0, "best": 0, "matches": 0, "wins": 0, "losses": 0, "unknown": 0,
                       "qualifying": 0, "trophy_delta": 0, "trophy_readings": 0, "proof": [],
-                      "failure": "", "streak": []} for slot in SLOTS}
+                      "failure": "", "streak": [], "pending_review": 0} for slot in SLOTS}
     corrected = {row["reconciles_attempt"]: row for row in rows
-                 if row.get("circuit") == CIRCUIT and row.get("reconciles_attempt")}
+                 if row.get("circuit") == CIRCUIT and row.get("reconciles_attempt")
+                 and row.get("confirmed") is True}
     processed = set()
     for row in rows:
         if (row.get("circuit") != CIRCUIT or row.get("source") != "device"
@@ -49,10 +50,11 @@ def reports(rows, *, game=None, venue=None, engine=None):
         if slot not in results or not key or key in processed:
             continue
         processed.add(key)
-        if key in corrected:
-            row = {**corrected[key], **{k: row[k] for k in ("circuit", "mode", "brawler", "attempt_id", "source",
-                                                           "engine", "game_build", "venue", "strategy", "loadout")
-                                       if k in row}}
+        correction = corrected.get(key)
+        if (correction and row.get("confirmed") is not True and correction.get("mode") == slot.mode
+                and correction.get("brawler") == slot.brawler):
+            evidence = list(dict.fromkeys([*(row.get("evidence") or ()), *(correction.get("evidence") or ())]))
+            row = {**row, "confirmed": True, "result": correction.get("result"), "evidence": evidence}
         result = results[slot]
         streak = result["streak"]
         if row.get("boundary"):
@@ -63,6 +65,7 @@ def reports(rows, *, game=None, venue=None, engine=None):
             result["wins" if won(slot.mode, row.get("result")) else "losses"] += 1
         else:
             result["unknown"] += 1
+            result["pending_review"] += 1
         if row.get("trophies_observed") and type(row.get("trophy_delta")) is int:
             result["trophy_delta"] += row["trophy_delta"]
             result["trophy_readings"] += 1
@@ -72,6 +75,10 @@ def reports(rows, *, game=None, venue=None, engine=None):
             streak.clear()
             continue
         result["qualifying"] += 1
+        if policy is not None and row.get("tuning") != asdict(effective(policy, slot.mode, slot.brawler)):
+            result["failure"] = "Série de uma calibração anterior"
+            streak.clear()
+            continue
         compatibility = (row.get("strategy"), row.get("loadout"), row.get("game_build"), row.get("venue"))
         if streak and streak[-1]["compatibility"] != compatibility:
             streak.clear()
@@ -109,25 +116,25 @@ def progress_payload(results, active=None, unavailable=()):
                       for slot in SLOTS]}
 
 
-def saved_circuit_progress(history, venue=None):
-    return progress_payload(reports(read_records(history), venue=venue, engine=engine_revision()))
+def saved_circuit_progress(history, venue=None, state=None):
+    policy = active_policy(Path(state)) if state is not None else None
+    return progress_payload(reports(read_records(history), venue=venue, engine=engine_revision(), policy=policy))
 
 
 class CircuitCampaign:
     def __init__(self, review, *, game_build, venue, policy_path):
         self.review, self.game_build, self.venue = review, game_build, venue
+        self.session_key = uuid4().hex
         self.policy_path = Path(policy_path)
-        self.trial = read_trial(self.policy_path.parent)
-        self.trial_policy = None
-        if self.trial:
-            root = self.policy_path.parent
-            trial_candidate = candidate_policy(root, self.trial["candidate"])
-            self.trial_policy = trial_candidate if self.trial["group"] == "candidate" else active_policy(root)
+        self.trial = self.trial_policy = None
+        self._set_trial(read_trial(self.policy_path.parent))
         self.path = review.path.with_name("circuit_attempt.json")
+        self.deferred_path = self.policy_path.with_name("pair_review_wait.json")
         self.engine = engine_revision()
         self.active = None
         self.pending = read_json(self.path)
         self.review_due = None
+        self.deferred = read_json(self.deferred_path, {})
         self.unavailable = set()
         self._refresh()
         if self.pending:
@@ -143,27 +150,53 @@ class CircuitCampaign:
                     break
 
     def _refresh(self):
-        self.results = reports(self.review.rows, game=self.game_build, venue=self.venue, engine=self.engine)
+        self.results = reports(self.review.rows, game=self.game_build, venue=self.venue, engine=self.engine,
+                               policy=active_policy(self.policy_path.parent))
 
-    def choose(self, available_modes, *, excluded_names=()):
+    def _set_trial(self, trial):
+        self.trial, self.trial_policy = trial, None
+        if trial:
+            root = self.policy_path.parent
+            self.trial_policy = candidate_policy(root, trial["candidate"]) if trial["group"] == "candidate" else active_policy(root)
+
+    def refresh_trial(self, available_modes):
+        root = self.policy_path.parent
+        manual = read_trial(root)
+        if manual:
+            self._set_trial(manual)
+            return None
+        context = {"venue": self.venue, "engine": self.engine, "game_build": self.game_build}
+        trial, result = automatic_trial(root, self.review.path, self.results, available_modes, context)
+        self._set_trial(trial)
+        if result and result["passed"]:
+            self._refresh()
+        return result
+
+    def choose(self, available_modes, *, excluded_names=(), respect_review=False):
         if self.trial:
-            if self.trial_attempts() >= 6:
+            if not self.trial.get("automatic") and self.trial_attempts() >= TRIAL_SAMPLES:
                 return None
             mode, brawler = self.trial["slot"].split("/")
             return MatchSlot(brawler, mode) if mode in available_modes and brawler not in excluded_names else None
         pending = [slot for slot in SLOTS if self.results[slot]["best"] < SERIES_LENGTH]
         for slot in ([self.active] if self.active in pending else []) + pending:
             if slot.mode in available_modes:
+                if respect_review and time.time() < self.deferred.get(f"{slot.mode}/{slot.brawler}", 0):
+                    continue
                 # A shaky lobby read must never skip the next selected brawler in this event.
                 if slot.brawler in excluded_names:
                     return None
                 return slot
         return None
 
+    def defer_review(self, slot):
+        self.deferred[f"{slot.mode}/{slot.brawler}"] = time.time() + 120
+        save_json(self.deferred_path, self.deferred)
+
     def progress(self):
         progress = progress_payload(self.results, self.active, self.unavailable)
         if self.trial:
-            progress["controlled_trial"] = {**self.trial, "attempts": self.trial_attempts(), "target": 6}
+            progress["controlled_trial"] = {**self.trial, "attempts": self.trial_attempts(), "target": TRIAL_SAMPLES}
         return progress
 
     def trial_attempts(self):
@@ -181,7 +214,7 @@ class CircuitCampaign:
                 return Tuning(**validate_overrides(saved))
         return effective(active_policy(self.policy_path.parent), slot.mode, slot.brawler)
 
-    def begin(self, slot, event, skin=None, loadout=None, *, tuning=None):
+    def begin(self, slot, event, skin=None, loadout=None, *, tuning=None, trophies=None):
         if self.pending is not None:
             raise RuntimeError("O circuito tem uma partida sem resultado.")
         tuning = tuning or self.tuning(slot)
@@ -189,7 +222,8 @@ class CircuitCampaign:
                         "source": "device", "mode": slot.mode, "brawler": slot.brawler, "map": event.map_name,
                         "map_id": event.map_id, "validation": True, "game_build": self.game_build, "venue": self.venue,
                         "engine": self.engine, "strategy": revision([self.engine, asdict(tuning)]),
-                        "tuning": asdict(tuning), "loadout": loadout, "skin": skin, "launch": "reserved"}
+                        "tuning": asdict(tuning), "loadout": loadout, "skin": skin, "launch": "reserved",
+                        "started_trophies": trophies, "session": self.session_key}
         if self.trial:
             self.pending["trial"] = self.trial
         save_json(self.path, self.pending)
@@ -216,9 +250,16 @@ class CircuitCampaign:
         self.active = slot
         self._refresh()
         progress = self.results[slot]
-        if (entry.get("started") is not False and progress["matches"] % 5 == 0
-                and progress["current"] == 0 and progress["best"] < SERIES_LENGTH):
-            self.review_due = slot
+        if entry.get("started") is True and not entry.get("trial") and progress["best"] < SERIES_LENGTH:
+            from circuit_review import diagnose
+
+            latest = [row for row in self.review.rows if row.get("mode") == slot.mode and row.get("brawler") == slot.brawler
+                      and row.get("engine") == self.engine and row.get("venue") == self.venue
+                      and row.get("started") is True and not row.get("trial")][-2:]
+            failure = diagnose(entry)
+            repeated = len(latest) == 2 and failure and all(diagnose(row) == failure for row in latest)
+            if progress["matches"] % 5 == 0 or repeated:
+                self.review_due = slot
         return entry
 
     def unknown(self, reason, *, no_match=False):

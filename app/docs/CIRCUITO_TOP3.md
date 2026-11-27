@@ -14,15 +14,35 @@
 | Caça-Estrelas | Najia, 8-Bit, Carl | Vitória, abate próprio e zero mortes em cada partida |
 | Roubo | Jessie, 8-Bit, Carl | Vitória em cada partida |
 
-O circuito continua com **Jogar de novo** enquanto o mesmo par estiver pendente. A troca de evento preserva as séries parciais por par. Abaixo de 10%, a fila termina a partida e fecha no lobby para recarregar. Com 80% e uma leitura de bateria válida, o perfil autorizado retoma. O modo USB confirma silêncio do aparelho e display físico apagado ou brilho mínimo. A Supercell descreve as regras de automação em sua [política de jogo limpo](https://supercell.com/en/safe-and-fair-play/). A validação no dispositivo exige um ambiente que permita essa atividade, identificado por `BORABRAWL_CIRCUIT_VENUE` na configuração local `circuit.env`.
+O circuito continua com **Jogar de novo** enquanto o mesmo par estiver pendente e a sala aparecer também no resultado. A troca de evento preserva as séries parciais por par. Abaixo de 10%, a fila termina a partida e fecha no lobby para recarregar. Com 80% e uma leitura de bateria válida, o perfil autorizado retoma. O modo USB confirma silêncio do aparelho e display físico apagado ou brilho mínimo. O serviço recupera a captura e a fila após uma desconexão ou reinício.
+
+## Sala de teste e dados do jogo
+
+A [política de jogo limpo da Supercell](https://supercell.com/en/safe-and-fair-play/) inclui automação de gameplay entre softwares proibidos em seu serviço. Para uma sessão com autorização específica para testes automatizados, configure no `circuit.env` o caminho absoluto `BORABRAWL_CIRCUIT_ROOM` para o manifesto local da sala. `BORABRAWL_CIRCUIT_VENUE` pode fixar o identificador esperado. O manifesto usa a estrutura abaixo, preenchida com os dados do ambiente autorizado.
+
+```json
+{
+  "venue": "identificador-do-ambiente",
+  "package": "org.example.testarena",
+  "build": "1.2",
+  "lobby": {"text": "Marcador exclusivo da sala de teste", "region": [0.1, 0.05, 0.65, 0.15]},
+  "result": {"text": "Marcador exclusivo no resultado", "region": [0.1, 0.05, 0.65, 0.15]}
+}
+```
+
+As regiões usam coordenadas normalizadas `[x0, y0, x1, y1]` da captura. O campo `result` é opcional. Sem seu marcador o circuito sai do resultado e confirma a sala no lobby antes da próxima partida. Antes de cada lançamento o processo verifica o app em primeiro plano, a versão e o marcador em um quadro USB recente. Durante a espera pelo ambiente, o serviço executa as duas filas de treino e monitora a bateria.
+
+O catálogo público fornece nomes de skins PT/EN e mapas. O cache atualiza de uma geração consistente no lobby. Com a API oficial autenticada, o circuito cruza elenco, rotação e o resultado que corresponde unicamente à tentativa. Gols, coleta, apoio e estatísticas individuais dependem das evidências capturadas. Configurações e credenciais da conta ficam locais.
 
 ## Calibração automática
 
-O serviço executa um processo de simulação por vez, com prioridade baixa e afinidade de um núcleo. A fila principal e a fila experimental dos demais brawlers têm sementes e relatórios separados. Durante partidas, o monitor protege a captura e a latência pausando o simulador quando há pressão persistente. O painel expõe simulações por hora e as amostras de FPS e p95 de gesto coletadas com e sem treino.
+O serviço executa um simulador por vez, com prioridade baixa e afinidade de um núcleo. Cada grupo de quatro ciclos reserva três para o circuito e um para Barley, Bull, Colt, Dynamike, Frank e Jacky. As filas têm sementes e dados separados. Durante partidas, o monitor protege a captura e a latência pausando o simulador quando há pressão persistente. O painel expõe simulações por hora e as amostras de FPS e p95 com e sem treino. Resultados de ensaio USB fora da partida têm identificação própria.
 
-O ciclo compara a referência com candidatos de mira, persistência de rota, tiro rápido e recuo. Um ajuste compartilhado passa pelos 21 pares em sementes reservadas. Os escopos menores são evento, evento e perfil de kit, ou evento e brawler. A política fica fixa ao longo de uma série iniciada. O simulador mantém seus candidatos em `data/circuit/versions`, com avaliação por ciclo em `data/circuit/cycles`. As decisões podem ser reprocessadas a partir de um replay, e os resultados de partidas ficam associados à origem e à versão. A referência externa é a separação entre percepção, política e ação usada no [projeto brawlstarsRL](https://github.com/jjeong-11/brawlstarsRL).
+O replay reprocessa decisões gravadas e a arena reativa testa a sequência de efeitos. A arena usa geometria sintética, alcances dos kits, objetivos, arbustos como ocultação e paredes como bloqueio. Aliados e rivais reagem à posse e à pressão. Quatro equipes, gás e cubos entram nos cenários de Trio. Supers, gadgets e hipercarga usam efeitos aproximados do kit. A separação entre percepção, política e ação segue a referência [brawlstarsRL](https://github.com/jjeong-11/brawlstarsRL). As aproximações de rota e controle de espaço no Fute-Brawl também usam hipóteses observadas no [Mundial 2026, entre 5h44m30s e 5h46m](https://www.youtube.com/watch?v=CEEFBI6bI5w&t=20670s).
 
-A promoção no Samsung exige ensaio controlado com pares comparáveis, no mínimo seis amostras por versão e par afetado, resultado, mortes e p95. Os ensaios são registrados à parte da certificação. A ferramenta arquiva a versão anterior para reversão.
+O ciclo compara candidatos de mira, rota, tiro rápido e recuo. Após três ciclos sem ganho no mesmo par, o Optuna também combina parâmetros. As duas condições de latência usam 64 cenários reservados por par alterado. O relatório discrimina vitórias, partidas válidas, séries, contribuição, mortes, paredes, inversões e p95. Ajustes compartilhados passam pelos 21 pares, e os escopos menores cobrem evento, evento e kit, ou evento e brawler. Falhas recorrentes pedem revisão do par e priorizam cenários de treino. O *self-play* usa uma referência congelada após verificar a diferença entre o modelo e o conjunto reservado de partidas do Samsung.
+
+O treino reavalia um ajuste sobre a política vigente no Samsung e gera uma oferta apenas quando essa combinação passa. O controlador alterna braços de um ensaio no lobby autorizado e exige seis partidas comparáveis por versão e par afetado. Os ensaios ficam fora da certificação. Uma promoção guarda a política anterior e exige melhora mensurável sem regressão. A política fica fixa ao longo da série. Uma promoção de calibração invalida somente a certificação dos pares cujos parâmetros efetivos mudaram. Toda promoção, rejeição e possibilidade de reversão fica registrada em `data/circuit`.
 
 ```bash
 python -m tools.train_circuit --state-dir "$circuit_state/data/circuit" --cycles 1
@@ -33,11 +53,11 @@ python -m tools.circuit_device --state-dir "$circuit_state" --help
 
 ## Episódios e publicação
 
-Execute as ferramentas acima a partir de `app`, com o Python instalado pelo BoraBrawl. As trajetórias locais registram observação, ação escolhida, gesto enviado, latência, efeito observado e versão em janelas limitadas. Para gerar um dataset Minari local, instale `linux/requirements-training.txt` em um ambiente de treino. Use `--synthetic` para gerar os 21 exemplos reproduzíveis ou `--episodes` apontando para `data/circuit/episodes`.
+Execute as ferramentas acima a partir de `app`, com o Python instalado pelo BoraBrawl. As trajetórias registram estado, confiança, ação escolhida, gesto enviado, latência e efeito observado. A arena oferece `circuit_arena.make_env` para Gymnasium. Use `--synthetic` para gerar os 21 exemplos reproduzíveis ou `--episodes` apontando para `data/circuit/episodes`.
 
 ```bash
 python -m tools.export_circuit_episodes --synthetic \
-  --dataset borabrawl/circuit-top3-v0 --directory "$circuit_state/minari"
+  --dataset borabrawl/circuit-top3-reactive-v2 --directory "$circuit_state/minari"
 ```
 
-O repositório guarda código, configuração, testes e checkpoints desidentificados. O [checkpoint da validação offline](circuit-training-checkpoint.json) registra as sementes e métricas da amostra inicial. A configuração `circuit_top3_sim_policy.json` inicia novos simuladores com o último ajuste offline publicado. O Samsung usa `circuit_top3_policy.json` e o registro de promoções verificadas em partidas. As capturas USB, a API autenticada e os episódios do aparelho ficam no estado local.
+O monitor salva o estado a cada 30 minutos e nas transições de partida, bateria e conclusão. O painel expõe os 21 pares e o serviço gera `data/circuit/certification.json` quando as séries são comprovadas. O treino pausa se o estado detalhado atingir 2 GiB ou o disco livre cair abaixo de 5 GiB. Replays e episódios usam retenção local limitada. O repositório guarda código, configuração, testes e checkpoints desidentificados. O [checkpoint da arena reativa](circuit-reactive-checkpoint.json) registra as sementes reservadas, as regressões encontradas e o ensaio USB. O [checkpoint offline inicial](circuit-training-checkpoint.json) mantém as sementes da simulação anterior.

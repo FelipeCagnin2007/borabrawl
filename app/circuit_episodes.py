@@ -7,7 +7,12 @@ from circuit_policy import save_json
 
 OBSERVATION_SIZE = 14
 ACTION_SIZE = 8
-KINDS = {name: index for index, name in enumerate(("hold", "attack", "charge", "stream", "super", "kick", "super_kick"))}
+KINDS = {name: index for index, name in enumerate((
+    "hold", "attack", "charge", "stream", "super", "kick", "super_kick", "gadget", "hypercharge", "quick_shot",
+))}
+INFO_DEFAULTS = {"latency_ms": -1, "health_delta": 0, "score_delta": 0, "ammo_delta": 0,
+                 "enemy_health_delta": 0, "executed": -1, "frame_id": -1, "elapsed_ms": 0,
+                 "line_blocked": 0, "confidence": 0}
 
 
 def observation(view):
@@ -23,41 +28,57 @@ def observation(view):
             view.seconds if view.seconds is not None else -1]
 
 
+def confidence(state):
+    indicators = (state[2] >= 0, state[3] >= 0, not state[5] or state[8] >= 0, state[11] >= 0)
+    return sum(indicators) / len(indicators)
+
+
 class EpisodeRecorder:
     def __init__(self, limit=450):
         self.limit = limit
         self.last = float("-inf")
+        self.started = None
         self.frames = []
 
-    def sample(self, view, decision, timestamp, *, sent, movement, latency):
-        if len(self.frames) >= self.limit or timestamp - self.last < .22:
+    def sample(self, view, decision, timestamp, *, sent, movement, latency, executed=None, frame_id=-1,
+               line_blocked=False):
+        if len(self.frames) >= self.limit or timestamp <= self.last or not sent and timestamp - self.last < .22:
             return
         self.last = timestamp
+        if self.started is None:
+            self.started = timestamp
         x, y = view.own.position
         mx, my = decision.move or (x, y)
         tx, ty = decision.target or (x, y)
         vector = [KINDS.get(decision.action, 0), (mx - x) / 960, (my - y) / 456,
                   (tx - x) / 960, (ty - y) / 456, int(sent), int(movement), int(decision.retreat)]
-        self.frames.append((observation(view), vector, max(-1, int(latency))))
+        state = observation(view)
+        info = {"latency_ms": max(-1, int(latency)), "executed": KINDS.get(executed or decision.action, 0) if sent else -1,
+                "frame_id": frame_id, "elapsed_ms": round((timestamp - self.started) * 1000),
+                "line_blocked": int(line_blocked), "confidence": confidence(state)}
+        self.frames.append((state, vector, info))
 
     def payload(self, metadata, *, won=False, confirmed=False):
         if len(self.frames) < 2:
             return None
-        observations, actions, latencies = (list(part) for part in zip(*self.frames))
-        effects = []
-        for before, after in zip(observations, observations[1:]):
-            hp = round(after[2] - before[2], 4) if min(before[2], after[2]) >= 0 else 0
+        observations, actions, info = (list(part) for part in zip(*self.frames))
+        infos = {key: [default] for key, default in INFO_DEFAULTS.items()}
+        rewards = []
+        for before, after, step in zip(observations, observations[1:], info):
+            effects = {key: round(after[feature] - before[feature], 4) if min(before[feature], after[feature]) >= 0 else 0
+                       for key, feature in (("health_delta", 2), ("ammo_delta", 3), ("enemy_health_delta", 8))}
             score = (after[-3] - after[-2]) - (before[-3] - before[-2]) if min(*before[-3:-1], *after[-3:-1]) >= 0 else 0
-            effects.append((hp, score))
-        size = len(effects)
-        rewards = [round(hp + score, 4) for hp, score in effects]
+            effects["score_delta"] = score
+            for key, value in {**step, **effects}.items():
+                infos[key].append(value)
+            rewards.append(round(effects["health_delta"] + score, 4))
+        size = len(rewards)
         rewards[-1] += int(confirmed and won)
         terminations, truncations = [False] * size, [False] * size
         terminations[-1], truncations[-1] = bool(confirmed), not confirmed
-        return {"schema": 1, "metadata": metadata, "observations": observations, "actions": actions[:-1],
+        return {"schema": 2, "metadata": metadata, "observations": observations, "actions": actions[:-1],
                 "rewards": rewards, "terminations": terminations, "truncations": truncations,
-                "infos": {"latency_ms": [-1, *latencies[:-1]], "health_delta": [0, *(p[0] for p in effects)],
-                          "score_delta": [0, *(p[1] for p in effects)]}}
+                "infos": infos}
 
     def save(self, path, metadata, *, won=False, confirmed=False):
         payload = self.payload(metadata, won=won, confirmed=confirmed)

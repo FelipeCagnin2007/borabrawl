@@ -1,0 +1,397 @@
+{
+  "arena": "reactive-2",
+  "evidence": {
+    "field_series": 0,
+    "reserved_simulations": 4096,
+    "minari_synthetic": {
+      "episodes": 21,
+      "decisions": 791
+    },
+    "device_usb": {
+      "build": "70.888",
+      "lobby_confirmed": true,
+      "physical_display": "off",
+      "outside_match": true,
+      "conditions": {
+        "with_training": {
+          "fps": 58.31,
+          "frames": 26,
+          "gesture_p95": 77.1,
+          "gesture_samples": 16,
+          "usb_drops": 0,
+          "windows": 2
+        },
+        "without_training": {
+          "fps": 58.28,
+          "frames": 26,
+          "gesture_p95": 89.2,
+          "gesture_samples": 16,
+          "usb_drops": 0,
+          "windows": 2
+        }
+      }
+    }
+  },
+  "reference": {
+    "version": "9c3e823388cab7799531",
+    "policy": {
+      "shared": {},
+      "modes": {},
+      "kits": {},
+      "pairs": {}
+    }
+  },
+  "former_simulation_policy": {
+    "version": "8987255e37445f7441cc",
+    "policy": {
+      "kits": {
+        "gem-grab/tank": {
+          "lead_ms": -14
+        },
+        "hot-zone/tank": {
+          "lead_ms": -7
+        },
+        "showdown-trio/damage_dealer": {
+          "lead_ms": -14
+        }
+      },
+      "modes": {},
+      "pairs": {
+        "bounty/carl": {
+          "retreat_percent": 20
+        },
+        "bounty/najia": {
+          "retreat_percent": 24
+        },
+        "brawl-ball/darryl": {
+          "retreat_percent": 20
+        },
+        "heist/8bit": {
+          "retreat_percent": 20
+        },
+        "knockout/najia": {
+          "retreat_percent": 28
+        }
+      },
+      "shared": {}
+    },
+    "regressed_pairs": [
+      "showdown-trio/shelly",
+      "gem-grab/ash",
+      "hot-zone/ash",
+      "bounty/najia",
+      "bounty/carl",
+      "heist/8bit"
+    ]
+  },
+  "seed_batches": [
+    {
+      "frame_delay_ms": 100,
+      "size": 64,
+      "start": 891739000
+    },
+    {
+      "frame_delay_ms": 125,
+      "size": 64,
+      "start": 891749000
+    }
+  ],
+  "reference_results": {
+    "bounty/8bit": {
+      "qualified": 72,
+      "series": 20,
+      "trials": 128,
+      "wins": 77
+    },
+    "bounty/carl": {
+      "qualified": 12,
+      "series": 0,
+      "trials": 128,
+      "wins": 43
+    },
+    "bounty/najia": {
+      "qualified": 7,
+      "series": 0,
+      "trials": 128,
+      "wins": 43
+    },
+    "brawl-ball/darryl": {
+      "qualified": 37,
+      "series": 4,
+      "trials": 128,
+      "wins": 72
+    },
+    "brawl-ball/edgar": {
+      "qualified": 27,
+      "series": 2,
+      "trials": 128,
+      "wins": 56
+    },
+    "brawl-ball/elprimo": {
+      "qualified": 45,
+      "series": 10,
+      "trials": 128,
+      "wins": 78
+    },
+    "gem-grab/8bit": {
+      "qualified": 56,
+      "series": 7,
+      "trials": 128,
+      "wins": 70
+    },
+    "gem-grab/ash": {
+      "qualified": 47,
+      "series": 9,
+      "trials": 128,
+      "wins": 57
+    },
+    "gem-grab/carl": {
+      "qualified": 34,
+      "series": 3,
+      "trials": 128,
+      "wins": 48
+    },
+    "heist/8bit": {
+      "qualified": 50,
+      "series": 8,
+      "trials": 128,
+      "wins": 50
+    },
+    "heist/carl": {
+      "qualified": 54,
+      "series": 10,
+      "trials": 128,
+      "wins": 54
+    },
+    "heist/jessie": {
+      "qualified": 44,
+      "series": 6,
+      "trials": 128,
+      "wins": 44
+    },
+    "hot-zone/ash": {
+      "qualified": 50,
+      "series": 9,
+      "trials": 128,
+      "wins": 50
+    },
+    "hot-zone/jessie": {
+      "qualified": 46,
+      "series": 6,
+      "trials": 128,
+      "wins": 46
+    },
+    "hot-zone/poco": {
+      "qualified": 40,
+      "series": 6,
+      "trials": 128,
+      "wins": 40
+    },
+    "knockout/carl": {
+      "qualified": 45,
+      "series": 2,
+      "trials": 128,
+      "wins": 46
+    },
+    "knockout/darryl": {
+      "qualified": 70,
+      "series": 18,
+      "trials": 128,
+      "wins": 70
+    },
+    "knockout/najia": {
+      "qualified": 39,
+      "series": 1,
+      "trials": 128,
+      "wins": 42
+    },
+    "showdown-trio/carl": {
+      "qualified": 8,
+      "series": 0,
+      "trials": 128,
+      "wins": 21
+    },
+    "showdown-trio/edgar": {
+      "qualified": 10,
+      "series": 0,
+      "trials": 128,
+      "wins": 21
+    },
+    "showdown-trio/shelly": {
+      "qualified": 26,
+      "series": 1,
+      "trials": 128,
+      "wins": 35
+    }
+  },
+  "optuna_focused": [
+    {
+      "focus": {
+        "brawler": "carl",
+        "mode": "showdown-trio"
+      },
+      "method": "bounded+tpe",
+      "simulations": 2232,
+      "search_seeds": [
+        1099511907072,
+        1099511907073,
+        1099511907074,
+        1099511907075,
+        1099511907076,
+        1099511907077,
+        1099511907078,
+        1099511907079
+      ],
+      "holdout_seeds": [
+        2199023534848,
+        2199023534849,
+        2199023534850,
+        2199023534851,
+        2199023534852,
+        2199023534853,
+        2199023534854,
+        2199023534855,
+        2199023534856,
+        2199023534857,
+        2199023534858,
+        2199023534859,
+        2199023534860,
+        2199023534861,
+        2199023534862,
+        2199023534863
+      ],
+      "confirmation_started_from": 3298535162624,
+      "confirmation_delays_ms": [
+        125,
+        100
+      ],
+      "candidate_passed": false
+    },
+    {
+      "focus": {
+        "brawler": "edgar",
+        "mode": "showdown-trio"
+      },
+      "method": "bounded+tpe",
+      "simulations": 1200,
+      "search_seeds": [
+        1099511907328,
+        1099511907329,
+        1099511907330,
+        1099511907331,
+        1099511907332,
+        1099511907333,
+        1099511907334,
+        1099511907335
+      ],
+      "holdout_seeds": [
+        2199023535104,
+        2199023535105,
+        2199023535106,
+        2199023535107,
+        2199023535108,
+        2199023535109,
+        2199023535110,
+        2199023535111,
+        2199023535112,
+        2199023535113,
+        2199023535114,
+        2199023535115,
+        2199023535116,
+        2199023535117,
+        2199023535118,
+        2199023535119
+      ],
+      "confirmation_started_from": 3298535162880,
+      "confirmation_delays_ms": [
+        125,
+        100
+      ],
+      "candidate_passed": false
+    },
+    {
+      "focus": {
+        "brawler": "elprimo",
+        "mode": "brawl-ball"
+      },
+      "method": "bounded+tpe",
+      "simulations": 2224,
+      "search_seeds": [
+        1099511907584,
+        1099511907585,
+        1099511907586,
+        1099511907587,
+        1099511907588,
+        1099511907589,
+        1099511907590,
+        1099511907591
+      ],
+      "holdout_seeds": [
+        2199023535360,
+        2199023535361,
+        2199023535362,
+        2199023535363,
+        2199023535364,
+        2199023535365,
+        2199023535366,
+        2199023535367,
+        2199023535368,
+        2199023535369,
+        2199023535370,
+        2199023535371,
+        2199023535372,
+        2199023535373,
+        2199023535374,
+        2199023535375
+      ],
+      "confirmation_started_from": 3298535163136,
+      "confirmation_delays_ms": [
+        125,
+        100
+      ],
+      "candidate_passed": false
+    },
+    {
+      "focus": {
+        "brawler": "najia",
+        "mode": "bounty"
+      },
+      "method": "bounded+tpe",
+      "simulations": 560,
+      "search_seeds": [
+        1099511907840,
+        1099511907841,
+        1099511907842,
+        1099511907843,
+        1099511907844,
+        1099511907845,
+        1099511907846,
+        1099511907847
+      ],
+      "holdout_seeds": [
+        2199023535616,
+        2199023535617,
+        2199023535618,
+        2199023535619,
+        2199023535620,
+        2199023535621,
+        2199023535622,
+        2199023535623,
+        2199023535624,
+        2199023535625,
+        2199023535626,
+        2199023535627,
+        2199023535628,
+        2199023535629,
+        2199023535630,
+        2199023535631
+      ],
+      "confirmation_started_from": 3298535163392,
+      "confirmation_delays_ms": [
+        125,
+        100
+      ],
+      "candidate_passed": false
+    }
+  ]
+}

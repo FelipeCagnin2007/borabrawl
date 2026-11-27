@@ -116,6 +116,7 @@ class PhonePowers:
         self.last = {}
         self.streaks = Counter()
         self.attempted = {}
+        self.tries = Counter()
         self.counts = Counter()
         self.equipped_gadget = None
         self.hyper_since = None
@@ -139,11 +140,18 @@ class PhonePowers:
             self.last[key] = reading
             if self.streaks[key] < 2:
                 continue
+            was_ready = self.visible.get(key) is not None
             self.visible[key] = reading
             if reading:
-                self.counts[f"{key}_ready"] = 1
+                if not was_ready:
+                    self.counts[f"{key}_ready"] += 1
                 if key == "gadget":
                     self.equipped_gadget = reading.name
+                if key in self.attempted and frame.timestamp - self.attempted[key][0] > 1.25:
+                    self.counts[f"{key}_unconfirmed"] += 1
+                    del self.attempted[key]
+            else:
+                self.tries[key] = 0
             if reading is None and key in self.attempted:
                 attempted_at, accepted = self.attempted[key]
                 elapsed = frame.timestamp - attempted_at
@@ -158,11 +166,14 @@ class PhonePowers:
         return tuple(consumed)
 
     def ready(self, key):
-        return self.visible.get(key) if key not in self.attempted and self.streaks[key] >= 2 else None
+        if key not in self.attempted and self.streaks[key] >= 2 and self.tries[key] < 2:
+            return self.visible.get(key)
+        return None
 
     def cast(self, controller, power):
         x, y = power.point
         sent = controller.click(x * controller.width / 960, y * controller.height / 456, delay=0.025)
+        self.tries[power.key] += 1
         self.attempted[power.key] = time.time(), sent
         self.counts[f"{power.key}_gestures" if sent else f"{power.key}_errors"] += 1
         return sent

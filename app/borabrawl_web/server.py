@@ -278,7 +278,9 @@ def main():
     profiles.add_argument("--validation", action="store_true", help="Avaliação anterior de Fute-Brawl e Combate Triplo")
     profiles.add_argument("--circuit", action="store_true", help="Circuito de três brawlers por evento e treino offline")
     parser.add_argument("--authorized-venue", default=os.environ.get("BORABRAWL_CIRCUIT_VENUE"),
-                        help="Identificador do ambiente que autoriza validação automatizada")
+                        help="Identificador esperado no manifesto da sala autorizada")
+    parser.add_argument("--authorized-room", type=Path, default=os.environ.get("BORABRAWL_CIRCUIT_ROOM"),
+                        help="Manifesto local da sala de teste autorizada")
     args = parser.parse_args()
     if not args.serial:
         parser.error("informe o serial USB do Samsung com --serial ou BORABRAWL_ADB_SERIAL")
@@ -296,8 +298,18 @@ def main():
     from .phone import UsbController
     from .session import Session
 
-    venue = (args.authorized_venue or "").strip() if args.circuit else None
-    session = Session(UsbController(args.serial), validation=args.validation, circuit=args.circuit, circuit_venue=venue)
+    room = None
+    if args.circuit and args.authorized_room:
+        from circuit_venue import CircuitVenue
+
+        try:
+            room = CircuitVenue.load(args.authorized_room.expanduser(), name=args.authorized_venue)
+        except (OSError, ValueError):
+            LOG.warning("Manifesto da sala de teste inválido. O circuito seguirá em treino offline.")
+    elif args.circuit and args.authorized_venue:
+        LOG.warning("Configure o manifesto da sala de teste para habilitar partidas no circuito.")
+    controller = UsbController(args.serial, package=room.package if room else None)
+    session = Session(controller, validation=args.validation, circuit=args.circuit, circuit_room=room)
     exit_status = 0
     try:
         asyncio.run(serve(session, args.port))

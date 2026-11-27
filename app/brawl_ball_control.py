@@ -438,31 +438,34 @@ class BallControl:
         if distance < tile * 0.7:
             self.progress = self.route = self.heading = None
             return action
+        goal = action.reason
+        if self.circuit_tuning is not None and action.action == "hold":
+            goal = (self.game_mode, self.last_ball.objective if self.last_ball else "navigation")
         dx, dy = (target[0] - position[0]) / distance, (target[1] - position[1]) / distance
         if self.route:
             reason, rx, ry, until = self.route
             point = position[0] + tile * rx, position[1] + tile * ry
-            if reason == action.reason and now < until and path_clear(position, point):
+            if reason == goal and now < until and path_clear(position, point):
                 return replace(action, move=point)
             self.route = None
         previous = self.heading
         reversals = 0
-        if previous and previous[0] == action.reason and now - previous[3] < 0.5:
+        if previous and previous[0] == goal and now - previous[3] < 0.5:
             reversals = previous[4] + 1 if dx * previous[1] + dy * previous[2] < -0.35 else max(0, previous[4] - 0.1)
-        self.heading = (action.reason, dx, dy, now, reversals)
+        self.heading = (goal, dx, dy, now, reversals)
         old = self.progress
-        if old is None or old[0] != action.reason or distance < old[1] - tile * 0.40:
-            self.progress = (action.reason, distance, now)
+        if old is None or old[0] != goal or distance < old[1] - tile * 0.40:
+            self.progress = (goal, distance, now)
         # A target tied to the camera or a moving teammate can stay at the same distance.
         stalled = not relative_move and now - self.progress[2] >= 1.55
         if reversals >= 2 or stalled:
-            self.progress = (action.reason, distance, now)
+            self.progress = (goal, distance, now)
             for side in (1, -1):
                 rx, ry = dx - 1.45 * dy * side, dy + 1.45 * dx * side
                 point = position[0] + tile * rx, position[1] + tile * ry
                 if 165 < point[0] < 795 and 49 < point[1] < 508 and path_clear(position, point):
                     hold = self.circuit_tuning.route_ms / 1000 if self.circuit_tuning is not None else 0.72
-                    self.route = action.reason, rx, ry, now + hold
+                    self.route = goal, rx, ry, now + hold
                     self.heading = None
                     self.counts["route_changes"] += 1
                     self._example("route_change", self.last_phone_frame, target=point)
@@ -503,7 +506,7 @@ class BallControl:
     def perform(self, play, action, data, now):
         """Apply the movement and cast for the active USB combat decision."""
         controller = play.window_controller
-        before_gestures = len(self.input_ages)
+        executed = None
         origin = self.latest.own.position
         movement = None
         if action.move is None or math.dist(origin, action.move) < 12:
@@ -521,22 +524,28 @@ class BallControl:
         aimed_distance = ability is not None and (ability.aim in {"lob", "jump"} or ability.variable_distance)
         tile = controller.width * 32.0 / 960
         strength = min(1.0, distance / max(1.0, ability.reach * tile)) if aimed_distance else 1.0
-        can_fire = now - self.shot_at >= max(0.32, play.attack_min_interval, self.shot_interval)
         needs_clear = kind in {"kick", "super_kick"} or (
             ability is not None and not ability.pierces and ability.aim not in {"lob", "jump", "self"}
         )
         clear_target = _at_distance(origin, target, max(0, distance - tile * 0.68)) if action.target_is_box else target
         walls = data.get("projectile_walls", ())
-        if needs_clear and (self._projectile_blocked(play, origin, clear_target, walls)
-                            or action.aim_origin is not None
-                            and self._projectile_blocked(play, action.aim_origin, target, walls)):
+        blocked = needs_clear and (self._projectile_blocked(play, origin, clear_target, walls)
+                                   or action.aim_origin is not None
+                                   and self._projectile_blocked(play, action.aim_origin, target, walls))
+        if blocked:
             self.counts["shots_held_for_wall"] += 1
             self._example("wall_blocked", self.last_phone_frame, target=target)
             kind = "hold"
+        quick_target = None
+        if kind == "attack" and self.last_phone_frame is not None and 0 <= time.time() - now <= 0.27:
+            quick_target = self._quick_shot_target(action, tile, walls, play)
+        minimum = 0.24 if quick_target is not None and self.circuit_tuning is not None else max(.32, play.attack_min_interval)
+        can_fire = now - self.shot_at >= max(minimum, self.shot_interval)
         if self.charge_at is not None and kind != self.held_kind:
             controller.release_combat_aim(cancel=True)
             self.charge_at = self.held_kind = None
         if self.power_intent is not None and kind == action.action and self.powers.cast(controller, self.power_intent):
+            executed = self.power_intent.key
             self._record_input_age(now)
             self._example(f"{self.power_intent.key}_gesture", self.last_phone_frame, target=target,
                           reason=self.power_intent.name or action.reason)
@@ -547,6 +556,8 @@ class BallControl:
             hold_time = ability.charge * 0.82 if kind == "charge" else 0.48
             if now - self.charge_at >= hold_time:
                 if controller.release_combat_aim(angle=angle):
+                    executed = kind
+                    self._record_input_age(now)
                     spent = 1 if kind == "charge" else max(1, round((now - self.charge_at) / max(0.12, ability.interval)))
                     self._record_shot(play, now, spent, interval=ability.interval)
                     self._example("attack", self.last_phone_frame, target=target)
@@ -556,9 +567,6 @@ class BallControl:
         elif kind in {"attack", "stream", "charge", "kick"} and can_fire:
             lob = ability is not None and ability.aim == "lob"
             held = kind in {"charge", "stream"}
-            quick_target = None
-            if kind == "attack" and self.last_phone_frame is not None and 0 <= time.time() - now <= 0.27:
-                quick_target = self._quick_shot_target(action, tile, walls, play)
             if quick_target is not None:
                 angle = play.angle_from_direction(quick_target[0] - origin[0], quick_target[1] - origin[1])
             native_aim = quick_target is not None
@@ -570,6 +578,7 @@ class BallControl:
                                           follow_up=kind != "kick", follow_up_origin=origin,
                                           camera=self.vision.field_offset)
             if sent:
+                executed = "quick_shot" if quick_target is not None else kind
                 self._record_input_age(now)
             if sent and held:
                 self.charge_at, self.held_kind = now, kind
@@ -597,11 +606,14 @@ class BallControl:
         elif kind in {"super", "super_kick"}:
             tap = kind != "super_kick" and (distance < 1 or ability.aim in {"area", "self"})
             settle = aimed_distance or (kind == "super_kick" and self.last_ball and self.last_ball.super_kick)
-            self.send_super(play, action, now, angle=angle, strength=strength, tap=tap, settle_aim=bool(settle))
+            if self.send_super(play, action, now, angle=angle, strength=strength, tap=tap, settle_aim=bool(settle)):
+                executed = kind
         if self.circuit_episode is not None:
-            sent = len(self.input_ages) > before_gestures
-            self.circuit_episode.sample(self.latest, action, now, sent=sent, movement=movement is not None,
-                                        latency=self.input_ages[-1] if sent else -1)
+            self.circuit_episode.sample(self.latest, action, now, sent=executed is not None,
+                                        movement=movement is not None,
+                                        latency=self.input_ages[-1] if executed else -1, executed=executed,
+                                        frame_id=self.last_phone_frame.number if self.last_phone_frame else -1,
+                                        line_blocked=blocked)
         return movement
 
     def send_super(self, play, action, now, *, angle=0.0, strength=1.0, tap=True, settle_aim=False):
@@ -638,8 +650,8 @@ class BallControl:
         play._log_combat_action("attack")
 
     def _record_input_age(self, frame_at):
-        if len(self.input_ages) < 512:
-            self.input_ages.append(round(max(0, time.time() - frame_at) * 1000))
+        self.input_ages.append(round(max(0, time.time() - frame_at) * 1000))
+        del self.input_ages[:-512]
 
     def review(self):
         self.super_charge.interrupt()

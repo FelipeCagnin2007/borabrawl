@@ -75,20 +75,48 @@ function renderTraining(circuit) {
   ui['circuit-training'].hidden = !online || !training;
   if (!training || renderedTraining === training) return;
   renderedTraining = training;
-  const phases = {training: 'Simulando', waiting: 'Entre ciclos', throttled: 'Treino reduzido para proteger a partida', error: 'Aguardando nova tentativa'};
-  ui['circuit-training-summary'].textContent = `Treino offline · ciclo ${training.cycle} · ${phases[training.phase] || 'Aguardando'}`;
+  const phases = {training: 'Simulando', waiting: 'Entre ciclos', throttled: 'Pausado para proteger a partida',
+    error: 'Aguardando nova tentativa', storage: 'Pausado por espaço em disco', complete: 'Circuito concluído'};
+  const title = training.arena ? 'Arena reativa' : 'Treino offline';
+  ui['circuit-training-summary'].textContent = `${title} · ciclo ${training.cycle} · ${phases[training.phase] || 'Aguardando'}`;
   const change = training.accepted?.scope ? `Ajuste validado na simulação · ${training.accepted.scope}` : '';
-  const speed = training.simulations_per_hour ? `${training.simulations_per_hour.toLocaleString('pt-BR')} simulações/h de CPU.` : '';
+  const speed = training.simulations_per_hour ? `${training.simulations_per_hour.toLocaleString('pt-BR')} simulações/h no circuito.` : '';
+  const extras = training.extras?.cycle ? `Fila experimental no ciclo ${training.extras.cycle}.` : '';
   const impact = Object.entries(training.device_impact || {}).map(([key, value]) =>
-    `${key === 'with_training' ? 'Com' : 'Sem'} treino · ${value.fps} FPS USB · gesto p95 ${value.gesture_p95} ms (${value.samples} amostras).`);
-  ui['circuit-training-note'].textContent = [change, speed, ...impact,
+    `Em partida ${key === 'with_training' ? 'com' : 'sem'} treino · ${value.fps} FPS USB · gesto p95 ${value.gesture_p95} ms (${value.samples} amostras).`);
+  const lobbyBenchmark = Object.entries(training.usb_benchmark?.conditions || {}).map(([key, value]) =>
+    `Teste USB fora de partida ${key === 'with_training' ? 'com' : 'sem'} treino · ${value.fps} FPS · gesto p95 ${value.gesture_p95} ms.`);
+  const checkpoint = training.monitor?.at
+    ? `Última checagem às ${new Date(training.monitor.at * 1000).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}.` : '';
+  ui['circuit-training-note'].textContent = [change, speed, extras, checkpoint, ...impact, ...lobbyBenchmark,
     !circuit.venue_ready && 'Validação em partidas aguardando ambiente autorizado.']
     .filter(Boolean).join(' ');
   ui['circuit-training-pairs'].replaceChildren(...training.results.map(result => {
     const row = document.createElement('li');
     const mode = setup?.modes?.[result.mode] || result.mode;
-    row.textContent = `${mode} · ${result.brawler} · ${result.qualified}/${result.trials} cenários válidos`;
+    const series = Number.isInteger(result.series) ? ` · ${result.series}/${Math.floor(result.trials / 2)} séries simuladas` : '';
+    row.textContent = `${mode} · ${result.brawler} · ${result.qualified}/${result.trials} cenários válidos${series}`;
     return row;
+  }));
+}
+
+function renderCircuitRoster(validation) {
+  const mode = validation?.active?.mode || setup.mode;
+  const brawlers = (validation?.pairs || []).filter(pair => pair.mode === mode);
+  const roster = brawlers.map(pair => pair.name).join(', ');
+  ui.mode.value = mode;
+  if (ui.queue.dataset.circuitRoster === roster) return;
+  ui.queue.dataset.circuitRoster = roster;
+  ui.add.hidden = true;
+  ui.empty.hidden = brawlers.length > 0;
+  ui.empty.textContent = 'Aguardando o elenco do circuito.';
+  ui.queue.replaceChildren(...brawlers.map(pair => {
+    const item = document.createElement('li');
+    item.className = 'queue-item';
+    const name = document.createElement('strong');
+    name.textContent = pair.name;
+    item.append(name);
+    return item;
   }));
 }
 
@@ -133,10 +161,13 @@ function renderStatus() {
     goal?.brawler === gameplay.brawler ? `${goal.progress}/${goal.target}` : null].filter(Boolean).join(' · ') : '');
   const validation = gameplay.validation;
   const streaks = validation ? `${validation.done ?? validation.completed}/${validation.total} sequências aprovadas` : '';
-  ui['match-progress'].textContent = [progress, streaks].filter(Boolean).join(' · ');
+  const trial = validation?.controlled_trial;
+  const study = trial ? `Ensaio ${trial.group === 'reference' ? 'da referência' : 'da candidata'} · ${trial.attempts}/${trial.target}` : '';
+  ui['match-progress'].textContent = [progress, streaks, study].filter(Boolean).join(' · ');
   ui['match-progress'].hidden = !online || !(progress || streaks);
   renderValidation(validation);
   renderTraining(status.circuit);
+  if (setup?.circuit) renderCircuitRoster(validation);
   ui['continue-review'].hidden = !online || !gameplay.review_required;
   ui['continue-review'].disabled = busy || status.phase !== 'running';
   const live = status.live || {};
@@ -222,6 +253,11 @@ function goalSelector(row) {
 }
 
 function redrawQueue() {
+  if (setup.circuit) {
+    renderStatus();
+    return;
+  }
+  delete ui.queue.dataset.circuitRoster;
   ui.empty.hidden = setup.queue.length > 0;
   ui.empty.textContent = setup.validation ? 'O elenco será conferido no Samsung ao iniciar.' : 'Adicione um brawler para iniciar.';
   ui.add.hidden = Boolean(setup.validation);

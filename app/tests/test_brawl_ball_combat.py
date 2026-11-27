@@ -1063,6 +1063,44 @@ class CombatTests(unittest.TestCase):
         controller.latest = self.view(own, enemies=(rival, Fighter((487, 232))))
         self.assertIsNone(controller._quick_shot_target(straight, 32, (), Play))
 
+    def test_circuit_quick_shot_uses_shorter_interval_when_a_burst_is_finished(self):
+        from circuit_policy import DEFAULT
+
+        own = self.fighter("Bull", (470, 280), ammo=(1, 1))
+        rival = Fighter((470, 210))
+        control = BallControl()
+        control.circuit_tuning = DEFAULT
+        control.latest = self.view(own, enemies=(rival,))
+        control.last_phone_frame = SimpleNamespace(timestamp=12.26)
+        control.shot_at, control.shot_interval = 12.0, .42
+        play = Mock(attack_min_interval=.35)
+        play.window_controller.width = 960
+        play.window_controller.cast_combat.return_value = True
+        attack = Decision("Finalizando", action="attack", target=rival.position, ability=own.profiles[0].attack)
+        with patch("brawl_ball_control.time.time", return_value=12.27):
+            control.perform(play, attack, {}, 12.26)
+            play.window_controller.cast_combat.assert_not_called()
+            control.shot_interval = .19
+            control.perform(play, attack, {}, 12.26)
+        self.assertTrue(play.window_controller.cast_combat.call_args.kwargs["tap"])
+
+    def test_circuit_counts_reversals_when_navigation_labels_alternate(self):
+        from circuit_policy import DEFAULT
+
+        controller = BallControl()
+        controller.circuit_tuning = DEFAULT
+        origin = (470, 280)
+        reach = lambda *args: True
+        first = Decision("Avançando", move=(530, 280))
+        second = Decision("Buscando cobertura", move=(410, 280))
+        controller._check_progress(first, origin, 3.0, 32, reach)
+        controller._check_progress(second, origin, 3.1, 32, reach)
+        correction = controller._check_progress(first, origin, 3.2, 32, reach)
+        self.assertEqual(controller.counts["route_changes"], 1)
+        self.assertNotEqual(correction.move, first.move)
+        retreat = Decision("Recuando", move=(470, 328), retreat=True)
+        self.assertEqual(controller._check_progress(retreat, origin, 3.25, 32, reach), retreat)
+
     def test_transformed_meg_uses_observed_maximum_health(self):
         vision = CombatVision(self.catalog)
         vision.own.profile = self.catalog.get("Meg")

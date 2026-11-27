@@ -2,19 +2,29 @@ from dataclasses import asdict
 from pathlib import Path
 import signal
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
+from brawl_ball_catalog import load_catalog
+from brawl_ball_combat import APPROACH_FOR_ATTACK, Decision
+from brawl_ball_vision import CombatFrame, Fighter
+from circuit_arena import Arena, simulate_match as simulate_reactive
 from circuit_campaign import CircuitCampaign, SLOTS, engine_revision, reports
-from circuit_episodes import ACTION_SIZE, OBSERVATION_SIZE, EpisodeRecorder
-from circuit_field import active_policy, promote_candidate, rollback
+from circuit_episodes import ACTION_SIZE, KINDS, OBSERVATION_SIZE, EpisodeRecorder
+from circuit_field import active_policy, automatic_trial, promote_candidate, rollback
 from circuit_policy import DEFAULT, effective, revision, save_json
 from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, HEIST, KNOCKOUT, TRIO, ZONE, qualifying_failure
 from circuit_simulator import simulate_match
 from circuit_api import CircuitApi
+from circuit_venue import CircuitVenue
 from borabrawl_web.circuit_training import CircuitTraining
 from gameplay_review import MatchReview, MatchSlot, read_records, result_matches
+from tools.train_circuit import extra_cycle, run_cycle
+from showdown_trio import _supported_finish
 from usb_events import _is_mode
 from usb_rotation import UsbRotation
 
@@ -26,6 +36,11 @@ def record(slot, attempt, *, result=None, **fields):
             "strategy": "stable", "loadout": {"power": 9}, "own_goals": 1, "gems_confirmed": True,
             "own_gems_collected": 1, "gem_support": True, "statistics_confirmed": True,
             "statistics": {"eliminations": 1, "deaths": 0}, **fields}
+
+
+def simulated_score(score):
+    return SimpleNamespace(won=True, qualified=True, score=score, deaths=0, blocked=0, turns=0,
+                           reaction_ms=100, goals=0, gems=0, kills=0)
 
 
 class CircuitTests(unittest.TestCase):
@@ -156,7 +171,8 @@ class CircuitTests(unittest.TestCase):
             process = Mock()
             process.poll.return_value = None
             training = CircuitTraining(root, root / "matches.jsonl")
-            with patch("borabrawl_web.circuit_training.subprocess.Popen", return_value=process) as start:
+            with patch.object(training, "_has_space", return_value=True), \
+                    patch("borabrawl_web.circuit_training.subprocess.Popen", return_value=process) as start:
                 training.tick(playing=True, fps=60, p95=242)
                 start.assert_called_once()
                 for _ in range(3):
@@ -169,6 +185,59 @@ class CircuitTests(unittest.TestCase):
                 self.assertEqual(training.status()["phase"], "training")
             training.close()
 
+    def test_training_rejects_small_holdout_gain_when_confirmation_regresses(self):
+        focus = SLOTS[0]
+
+        def simulate(mode, brawler, tuning, seed, **options):
+            if mode == focus.mode and brawler == focus.brawler and tuning.lead_ms == 7:
+                return simulated_score(9 if seed >= (3 << 40) and options.get("frame_delay_ms") == 100 else 12)
+            return simulated_score(10)
+
+        with TemporaryDirectory() as folder, patch("tools.train_circuit.STEPS", {"lead_ms": (0, 7, 7)}), \
+                patch("tools.train_circuit.simulate_match", side_effect=simulate):
+            report = run_cycle(folder, samples=4)
+        self.assertIsNone(report["accepted"])
+        self.assertEqual(len(report["confirmation_seeds"]), 128)
+        self.assertEqual(report["confirmation_delays_ms"], (125, 100))
+        self.assertTrue(set(report["holdout_seeds"]).isdisjoint(report["confirmation_seeds"]))
+        pair = next(row for row in report["candidates"] if row.get("scope") == "pair")
+        self.assertGreater(pair["holdout_delta"], 0)
+        self.assertEqual(pair["confirmation_regressions"], [f"{focus.mode}/{focus.brawler}"])
+
+    def test_training_limits_transfer_when_another_mode_regresses_in_confirmation(self):
+        focus = SLOTS[0]
+
+        def simulate(mode, brawler, tuning, seed, **options):
+            if tuning.lead_ms == 7:
+                if mode == focus.mode and brawler == focus.brawler:
+                    return simulated_score(12)
+                if seed >= (3 << 40) and mode == HEIST and options.get("frame_delay_ms") == 100:
+                    return simulated_score(9)
+            return simulated_score(10)
+
+        with TemporaryDirectory() as folder, patch("tools.train_circuit.STEPS", {"lead_ms": (0, 7, 7)}), \
+                patch("tools.train_circuit.simulate_match", side_effect=simulate):
+            report = run_cycle(folder, samples=4)
+        self.assertEqual(report["accepted"]["scope"], "mode")
+        self.assertEqual(set(report["accepted"]["confirmation"]), {f"{focus.mode}/{b}" for b in EVENTS[focus.mode].brawlers})
+        shared = next(row for row in report["candidates"] if row.get("scope") == "shared")
+        self.assertTrue(all(row.startswith(HEIST + "/") for row in shared["confirmation_regressions"]))
+        self.assertEqual(len(shared["confirmation_regressions"]), 3)
+
+    def test_extra_training_also_requires_independent_confirmation(self):
+        def simulate(mode, brawler, tuning, seed, **options):
+            if tuning.lead_ms == 7:
+                return simulated_score(9 if seed >= (4 << 40) and options.get("frame_delay_ms") == 100 else 12)
+            return simulated_score(10)
+
+        with TemporaryDirectory() as folder, patch("tools.train_circuit.STEPS", {"lead_ms": (0, 7, 7)}), \
+                patch("tools.train_circuit.simulate_match", side_effect=simulate):
+            report = extra_cycle(Path(folder), samples=4)
+            self.assertFalse((Path(folder) / "extras" / "overrides.json").exists())
+        self.assertIsNone(report["promoted"])
+        self.assertEqual(len(report["confirmation_seeds"]), 128)
+        self.assertEqual([batch["trials"] for batch in report["confirmation_baseline"]], [64, 64])
+
     def test_official_receipts_must_match_map_mode_brawler_and_time(self):
         with TemporaryDirectory() as folder:
             api = CircuitApi(Path(folder) / "official.json")
@@ -180,6 +249,105 @@ class CircuitTests(unittest.TestCase):
             self.assertIsNone(api.result_for({**attempt, "map": "Outro", "map_id": None}))
             api.snapshot["matches"].append({**receipt, "time": 301})
             self.assertIsNone(api.result_for(attempt))
+
+    def test_room_requires_fresh_visual_identity_and_matching_build(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "room.json"
+            manifest = {"venue": "test-room", "package": "org.example.sandbox", "build": "1.2",
+                        "lobby": {"text": "Arena controlada X9", "region": [.1, .04, .45, .11]}}
+            save_json(path, manifest)
+            room = CircuitVenue.load(path, name="test-room")
+            controller = Mock(brawl_stars_package=room.package)
+            controller.read_game_build.return_value = "1.2"
+            controller.is_brawl_stars_running.return_value = True
+            frame = np.zeros((540, 960, 3), dtype=np.uint8)
+            controller.latest.return_value = SimpleNamespace(raw=frame, game=frame, timestamp=time.time(),
+                                                             geometry=0, number=7)
+            self.assertTrue(room.verified(controller, read=lambda _: ["Arena", "controlada X9"]))
+            self.assertFalse(room.verified(controller, read=lambda _: ["Jogar"]))
+            self.assertFalse(room.verified(controller, replay=True, read=lambda _: ["Arena controlada X9"]))
+            controller.read_game_build.return_value = "1.3"
+            self.assertFalse(room.verified(controller, read=lambda _: ["Arena controlada X9"]))
+            save_json(path, {**manifest, "lobby": {**manifest["lobby"], "text": "Batalha amistosa"}})
+            with self.assertRaises(ValueError):
+                CircuitVenue.load(path)
+
+    def test_wrong_room_never_creates_a_reservation_or_taps_play(self):
+        rotation = object.__new__(UsbRotation)
+        rotation.circuit = True
+        rotation.runtime = SimpleNamespace(circuit_room=SimpleNamespace(verified=lambda *a, **k: False))
+        rotation.controller = Mock()
+        rotation.campaign = Mock()
+        rotation.publish = Mock()
+        self.assertFalse(rotation._tap_play(SLOTS[0], object(), False))
+        rotation.campaign.begin.assert_not_called()
+        rotation.controller.press.assert_not_called()
+
+    def test_automatic_trial_alternates_comparable_arms_and_keeps_old_evidence(self):
+        slot, unaffected = SLOTS[:2]
+        key = f"{slot.mode}/{slot.brawler}"
+        with TemporaryDirectory() as folder:
+            state = Path(folder)
+            history = state / "gameplay_matches.jsonl"
+            review = MatchReview(history)
+            baseline = active_policy(state)
+            proposed = {**baseline, "pairs": {key: {"lead_ms": 7}}}
+            version = revision(proposed)
+            save_json(state / "versions" / f"{version}.json", proposed)
+            save_json(state / "field_offers" / f"{version}.json",
+                      {"version": version, "baseline": revision(baseline), "focus": asdict(slot)})
+            for base_slot in (slot, unaffected):
+                for index in range(2):
+                    review.append(record(base_slot, f"proof-{base_slot.brawler}-{index}",
+                                         tuning=asdict(effective(baseline, base_slot.mode, base_slot.brawler))))
+            progress = reports(review.rows, policy=baseline)
+            progress[slot].update(matches=5, current=0, best=0)
+            context = {"venue": "test-venue", "engine": engine_revision(), "game_build": "test"}
+            for index in range(12):
+                trial, result = automatic_trial(state, history, progress, {slot.mode}, context)
+                group = "candidate" if index % 2 else "reference"
+                self.assertIsNone(result)
+                self.assertEqual(trial["group"], group)
+                settings = proposed if group == "candidate" else baseline
+                review.append(record(slot, f"trial-{index}", trial=trial, map_id=81,
+                                     tuning=asdict(effective(settings, slot.mode, slot.brawler)),
+                                     gesture_ms={"p95": 160 if group == "candidate" else 180}))
+            trial, result = automatic_trial(state, history, progress, {slot.mode}, context)
+            self.assertIsNone(trial)
+            self.assertTrue(result["passed"])
+            certified = reports(review.rows, policy=active_policy(state))
+            self.assertEqual(certified[unaffected]["best"], 2)
+            self.assertEqual(certified[slot]["best"], 0)
+
+    def test_reactive_arena_distinguishes_cover_and_concealment_and_retains_effect(self):
+        arena = Arena(TRIO, "shelly", DEFAULT, 83)
+        self.assertEqual(len({actor.side for actor in arena.actors}), 4)
+        arena.walls = ((430, 200, 20, 80),)
+        self.assertFalse(arena.projectile((405, 225), (472, 225)))
+        arena.bushes, arena.walls = arena.walls, ()
+        self.assertTrue(arena.projectile((405, 225), (472, 225)))
+        view = arena.view()
+        recorder = EpisodeRecorder()
+        recorder.sample(view, Decision("Tomando decisão", action="attack"), 1, sent=True, movement=False,
+                        latency=80, frame_id=55, executed="quick_shot")
+        recorder.sample(view, Decision("Fim"), 1.3, sent=False, movement=False, latency=-1)
+        episode = recorder.payload({"source": "simulation"}, confirmed=True)
+        self.assertEqual(episode["infos"]["executed"], [-1, KINDS["quick_shot"]])
+        self.assertEqual(episode["infos"]["frame_id"], [-1, 55])
+        self.assertEqual(simulate_reactive(TRIO, "shelly", DEFAULT, 83),
+                         simulate_reactive(TRIO, "shelly", DEFAULT, 83))
+
+    def test_supported_finish_checks_known_super_and_path(self):
+        own = Fighter((420, 250), (load_catalog().get("elprimo"),), (9,), (8000, 8000), .9, (2, 2))
+        enemy = Fighter((532, 250), (load_catalog().get("colt"),), (9,), (180, 180), .04, (0, 0), "unready")
+        ally = Fighter((365, 250), fraction=.8)
+        approach = Decision(APPROACH_FOR_ATTACK, move=(505, 250))
+        clear = lambda *args: True
+        view = CombatFrame(own, (enemy,), (ally,), None, None)
+        self.assertIsNotNone(_supported_finish(view, approach, 32, clear, clear, .1))
+        self.assertIsNone(_supported_finish(view, approach, 32, clear, lambda *args: False, .1))
+        aim = Fighter(enemy.position, enemy.profiles, enemy.levels, enemy.health, .04, (0, 0), "ready")
+        self.assertIsNone(_supported_finish(CombatFrame(own, (aim,), (ally,), None, None), approach, 32, clear, clear, .1))
 
 
 if __name__ == "__main__":

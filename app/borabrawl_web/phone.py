@@ -54,9 +54,9 @@ class UsbController(WindowController):
     replay_button_region = (1240, 940, 302, 114)
     FRAME_STALE_TIMEOUT = 15.0
 
-    def __init__(self, serial):
+    def __init__(self, serial, *, package=None):
         cfg = load_toml_as_dict("cfg/general_config.toml")
-        self.brawl_stars_package = resolve_brawl_stars_package(cfg)
+        self.brawl_stars_package = package or resolve_brawl_stars_package(cfg)
         self.connected_serial = serial
         self.adb = AdbClient(host="127.0.0.1", port=5037, socket_timeout=3)
         self.device = self.adb.device(serial)

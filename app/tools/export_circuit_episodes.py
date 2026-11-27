@@ -5,9 +5,9 @@ import os
 from pathlib import Path
 
 from circuit_campaign import SLOTS
-from circuit_episodes import ACTION_SIZE, OBSERVATION_SIZE, EpisodeRecorder
+from circuit_arena import ARENA_VERSION, simulate_match
+from circuit_episodes import ACTION_SIZE, INFO_DEFAULTS, OBSERVATION_SIZE, EpisodeRecorder
 from circuit_policy import DEFAULT, read_json
-from circuit_simulator import simulate_match
 
 
 def export_minari(episodes, name, directory):
@@ -19,12 +19,17 @@ def export_minari(episodes, name, directory):
 
     buffers = []
     for index, episode in enumerate(episodes):
-        if episode.get("schema") != 1 or len(episode["observations"]) != len(episode["actions"]) + 1:
+        size = len(episode["observations"])
+        if episode.get("schema") not in {1, 2} or size != len(episode["actions"]) + 1:
             raise ValueError("Episódio incompatível com o formato do circuito.")
+        info = episode["infos"]
+        if any(len(values) != size for values in info.values()):
+            raise ValueError("A telemetria do episódio precisa acompanhar todas as observações.")
         buffers.append(EpisodeBuffer(id=index, options=episode["metadata"], observations=np.asarray(
             episode["observations"], dtype=np.float32), actions=np.asarray(episode["actions"], dtype=np.float32),
             rewards=episode["rewards"], terminations=episode["terminations"], truncations=episode["truncations"],
-            infos={key: np.asarray(values, dtype=np.float32) for key, values in episode["infos"].items()}))
+            infos={key: np.asarray(info.get(key, [default] * size), dtype=np.float32)
+                   for key, default in INFO_DEFAULTS.items()}))
     return minari.create_dataset_from_buffers(name, buffer=buffers,
                                               observation_space=gym.spaces.Box(-np.inf, np.inf, (OBSERVATION_SIZE,)),
                                               action_space=gym.spaces.Box(-np.inf, np.inf, (ACTION_SIZE,)),
@@ -46,7 +51,8 @@ def main():
             seed = 7811 + index
             recorder = EpisodeRecorder()
             outcome = simulate_match(slot.mode, slot.brawler, DEFAULT, seed, recorder=recorder)
-            episode = recorder.payload({"source": "simulation", "mode": slot.mode, "brawler": slot.brawler, "seed": seed},
+            episode = recorder.payload({"source": "simulation", "mode": slot.mode, "brawler": slot.brawler,
+                                        "seed": seed, "arena": ARENA_VERSION},
                                        won=outcome.won, confirmed=True)
             if episode:
                 episodes.append(episode)
