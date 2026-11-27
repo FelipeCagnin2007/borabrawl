@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "current": "20261127T134659Z-c5e84ff8",
+  "rounds": [
+    {
+      "round": "20261127T134659Z-c5e84ff8",
+      "bundle": "rounds/20261127T134659Z-c5e84ff8.json.gz",
+      "sha256": "49dd3b665cc0ab4bd4a0770ca783399ff070b106527e3f79a3880d86b00316ac",
+      "cycle": 127,
+      "experimental_cycle": 42,
+      "episodes": 37,
+      "matches": 37,
+      "versions": 4,
+      "field_offers": 2,
+      "device_policy": "9c3e823388cab7799531",
+      "simulation_policy": "ff8615e6aab0bf1bd490"
+    },
+    {
+      "round": "circuit-top3-20261127T133335Z",
+      "bundle": "rounds/circuit-top3-20261127T133335Z.json.gz",
+      "sha256": "04bb22f8b9d67123ecbfb55a79b2f652247caa9a7d224aa4876faedd023daba5",
+      "cycle": 760,
+      "experimental_cycle": 628,
+      "episodes": 52,
+      "matches": 53,
+      "versions": 19,
+      "field_offers": 1,
+      "device_policy": null,
+      "simulation_policy": "ba3d32da3861280f73fb"
+    }
+  ]
+}
