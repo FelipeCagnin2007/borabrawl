@@ -133,7 +133,9 @@ class CircuitVision:
         if mode == GEMS:
             mask = cv2.inRange(hsv, (134, 130, 159), (167, 255, 255))
             occupied = (position, *allies, *enemies)
-            pickups = tuple(point for point, (_, _, w, h, area) in _objects(mask, bounds)
+            # The tutorial calls out GEMAS in purple above the playable ground.
+            floor = (bounds[0], round(height * .17), bounds[2], bounds[3])
+            pickups = tuple(point for point, (_, _, w, h, area) in _objects(mask, floor)
                             if 7 <= w <= 27 and 8 <= h <= 31 and 0.43 * w * h <= area <= 0.90 * w * h
                             and all(math.dist(point, other) > 21 and
                                     not (abs(point[0] - other[0]) <= 23 and 45 <= other[1] - point[1] <= 120)
