@@ -3732,15 +3732,16 @@ class Play:
 
         current_time = time.time()
         state = main.get_latest_state()
-        if state == "match" and getattr(main, "rotation", None) is not None and main.rotation.in_flight is None:
+        rotation = getattr(main, "rotation", None)
+        if state == "match" and rotation is not None and rotation.in_flight is None:
             self.window_controller.release_movement()
             return
         adaptive = getattr(self, "adaptive_ball", None)
         if adaptive is not None:
             on_pitch = adaptive.update_state(self, phone_frame, state, brawler,
                                              lambda: load_toml_as_dict("cfg/bot_config.toml"))
-            if on_pitch and getattr(main, "rotation", None) is not None:
-                main.rotation.observe_play()
+            if on_pitch and adaptive.game_mode == BALL and rotation is not None:
+                rotation.observe_play()
             self.adaptive_phone_frame = phone_frame if on_pitch else None
             if (adaptive.mode == "active" or adaptive.policy) and state == "match" and not on_pitch:
                 if adaptive.charge_at is not None:
@@ -3750,7 +3751,7 @@ class Play:
                 self.window_controller.stop_joystick()
                 if adaptive.mode != "active":
                     return
-            if state is not None and state != "match" and getattr(main, "rotation", None) is not None:
+            if state is not None and state != "match" and rotation is not None:
                 return
         if current_time - self.time_since_walls_checked > self.walls_treshold:
             if profiler:
@@ -3798,6 +3799,8 @@ class Play:
             self.time_since_player_last_found = time.time()
             if state != "match":
                 data = None
+            elif adaptive is not None and on_pitch and adaptive.game_mode != BALL and rotation is not None:
+                rotation.observe_play()
 
         if not data:
             if adaptive is not None and on_pitch:
@@ -3820,7 +3823,7 @@ class Play:
                     state = current_state
                     self.time_since_last_proceeding = current_time
                 else:
-                    if getattr(main, "rotation", None) is not None:
+                    if rotation is not None:
                         self.time_since_last_proceeding = current_time
                         return
                     try:

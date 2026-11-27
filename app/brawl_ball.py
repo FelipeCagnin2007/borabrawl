@@ -404,6 +404,30 @@ def _own_goal_mouth(frame):
     return None
 
 
+def _blue_goal_frame(frame):
+    """Find the blue crossbar and both uprights when the scoreboards are off screen."""
+    top, left = 120, 245
+    pitch = cv2.cvtColor(frame[top:390, left:715], cv2.COLOR_RGB2HSV)
+    blue = cv2.inRange(pitch, (92, 108, 50), (136, 255, 255))
+    bars = cv2.morphologyEx(blue, cv2.MORPH_OPEN, np.ones((2, 115), np.uint8))
+    _, _, parts, _ = cv2.connectedComponentsWithStats(bars)
+    for x, y, width, height, area in parts[1:]:
+        center = left + x + width / 2
+        if (not (205 <= width <= 360 and 3 <= height <= 16 and 415 <= center <= 545
+                 and area >= width * height * .55)
+                or y + height + 50 >= blue.shape[0]):
+            continue
+        top_post = y + height + 4
+        bottom_post = top_post + 46
+        inside = pitch[top_post:bottom_post, x + 34:x + width - 34]
+        left_post = blue[top_post:bottom_post, max(0, x - 5):x + 20]
+        right_post = blue[top_post:bottom_post, x + width - 23:x + width + 4]
+        grass_in_goal = cv2.inRange(inside, (38, 65, 52), (93, 255, 255))
+        if min(left_post.mean(), right_post.mean()) >= .34 * 255 and grass_in_goal.mean() >= .24 * 255:
+            return center, top + y + height
+    return None
+
+
 def _goal_between_boards(frame):
     top, left = 30, 140
     hsv = cv2.cvtColor(frame[top:263, left:820], cv2.COLOR_RGB2HSV)
@@ -861,8 +885,8 @@ class BrawlBallStrategy:
             if mouth and (exit_point := self._goal_exit_target(player, mouth, walk)) is not None:
                 self._last_self_candidate = False
                 return BallPlan("Saindo pela abertura do próprio gol", from_view(exit_point), objective="hint")
-        self._goal_exit_offset = None
         if ball is None and not native_possession:
+            self._goal_exit_offset = None
             self._last_self_candidate = False
             self._carry_detour = None
             if self._recovering or exposed:
@@ -902,6 +926,7 @@ class BrawlBallStrategy:
             self_candidate and self._last_self_candidate and now - self._last_self_candidate_at < 0.6
         )
         if not holding:
+            self._goal_exit_offset = None
             self._carry_detour = None
         self._last_self_candidate = self_candidate
         self._last_self_candidate_at = now
@@ -954,6 +979,13 @@ class BrawlBallStrategy:
             protect_ball = exposed or (self._recovering and min(close_threat, near_occluded) < 166)
             goal_geometry = locate_away_goal(view, include_span=True)
             goal = goal_geometry[:2] if goal_geometry else None
+            if goal is None and player[1] >= 173 and close_threat >= 105:
+                home = _own_goal_mouth(view) or _blue_goal_frame(view)
+                if home and (exit_point := self._goal_exit_target(player, home, walk)) is not None:
+                    self._carry_detour = None
+                    return BallPlan("Saindo pela abertura do próprio gol com a bola", from_view(exit_point),
+                                    holding=True, objective="advance")
+            self._goal_exit_offset = None
             toward_goal = goal or (480, 32)
             goal_span = goal_geometry[2] if goal_geometry and len(goal_geometry) > 2 else 156
             goal_front = goal[1] + 16 if goal else 0

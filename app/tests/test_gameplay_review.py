@@ -231,6 +231,23 @@ class RotationAndReviewTests(unittest.TestCase):
                 result = menu.select(BALL, Event(TRIO))
             self.assertEqual(result, Event(BALL) if current == BALL else None)
 
+    def test_event_search_reuses_verified_lobby_after_absent_variants(self):
+        screenshot = np.zeros((456, 960, 3), np.uint8)
+        phone = Mock()
+        phone.screenshot.return_value = screenshot
+        menu = EventMenu(phone, lambda: False)
+        menu._wait = Mock(return_value=True)
+        card = [{"text": "Nocaute 5x5", "confidence": .98, "box": {"center": (160, 120)}}]
+        with (patch("usb_events.is_in_lobby", side_effect=[True, False, False, False, False]),
+              patch("usb_events._trophy_tab", return_value=(428, 435)),
+              patch("usb_events.extract_all_text_boxes", return_value=card),
+              patch("usb_events.lobby_event", side_effect=[None, Event(BALL)])):
+            result = menu.select_any(("knockout", "bounty", BALL), Event(BALL))
+        self.assertEqual(result, Event(BALL))
+        self.assertEqual(menu.unavailable, {"knockout", "bounty"})
+        self.assertEqual(phone.swipe.call_count, 2)
+        phone.android_back.assert_called_once()
+
 
 class TrioDecisionsTests(unittest.TestCase):
     def setUp(self):

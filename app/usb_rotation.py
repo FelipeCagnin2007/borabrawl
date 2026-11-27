@@ -203,25 +203,39 @@ class UsbRotation:
             self.controller.lobby_player = read_lobby_player(self.controller.screenshot())
         return True
 
-    def _verified_event(self, preferred, eligible):
+    def _verified_event(self, preferred, eligible, *, wait_for_lobby=False):
         current = lobby_event(self.controller.screenshot())
-        for mode in (preferred, *(item for item in self.schedule.modes if item != preferred)):
-            if mode not in eligible:
-                continue
-            if current and current.mode == mode:
-                return current
-            if self.interrupted() or time.monotonic() < self.mode_retry.get(mode, 0):
-                continue
-            started_at = time.monotonic()
-            event = self.event_menu.select(mode, current)
-            if self.state is not None:
-                self.runtime.lobby_learning.record("event", started_at, event is not None)
-            if event:
-                self.mode_retry.pop(mode, None)
-                return event
-            self.mode_retry[mode] = time.monotonic() + 75
-            current = lobby_event(self.controller.screenshot())
-        return None
+        if wait_for_lobby:
+            # The event caption can finish animating after the lobby HUD is visible.
+            for _ in range(2):
+                if current is not None or self.interrupted():
+                    break
+                time.sleep(.24)
+                current = lobby_event(self.controller.screenshot())
+        now = time.monotonic()
+        modes = tuple(mode for mode in dict.fromkeys((preferred, *self.schedule.modes)) if mode in eligible
+                      and (current and current.mode == mode or now >= self.mode_retry.get(mode, 0)))
+        if not modes or self.interrupted():
+            return None
+        if current and current.mode == modes[0]:
+            return current
+        event = self.event_menu.select_any(modes, current)
+        if self.state is not None:
+            self.runtime.lobby_learning.record("event", now, event is not None)
+        if self.interrupted():
+            return None
+        now = time.monotonic()
+        for mode in self.event_menu.unavailable:
+            self.mode_retry[mode] = now + 180
+        if event:
+            self.mode_retry.pop(event.mode, None)
+            if event.mode != modes[0] and modes[0] not in self.event_menu.unavailable:
+                self.mode_retry[modes[0]] = now + 50
+        else:
+            for mode in modes:
+                if mode not in self.event_menu.unavailable:
+                    self.mode_retry[mode] = now + 45
+        return event
 
     def _record_unconfirmed(self, reason, *, no_match=False):
         if not (self.queue_attempt or self.campaign and self.campaign.pending):
@@ -266,15 +280,23 @@ class UsbRotation:
         self.stage.validation_roster_changed = False
         self.stage.pending_brawler_reselection = True
 
-    def _choose_validation_slot(self, now):
+    def _choose_validation_slot(self, now, mode=None, *, check_lobby=False):
         available = {mode for mode in self.schedule.modes if now >= self.mode_retry.get(mode, 0)}
         delayed = {name for name, retry in self.brawler_retry.items() if now < retry}
-        if self.circuit:
+        if self.circuit and mode is None:
             self.campaign.unavailable = set(self.schedule.modes) - available
+        if mode is not None:
+            available.intersection_update((mode,))
         options = {"respect_review": True} if self.circuit else {}
         slot = self.campaign.choose(available, excluded_names=delayed, **options)
-        if slot is None and self.campaign.choose(self.schedule.modes) is not None:
-            self.publish(notice="Aguardando disponibilidade do modo ou nova leitura do brawler.")
+        if mode is None and slot is None and self.campaign.choose(self.schedule.modes) is not None:
+            current = lobby_event(self.controller.screenshot()) if check_lobby and not self.interrupted() else None
+            if current and current.mode in self.schedule.modes:
+                self.mode_retry.pop(current.mode, None)
+                self.campaign.unavailable.discard(current.mode)
+                slot = self.campaign.choose({current.mode}, excluded_names=delayed, **options)
+            if slot is None:
+                self.publish(notice="Aguardando disponibilidade do modo ou nova leitura do brawler.")
         return slot
 
     def _tap_play(self, slot, event, replay):
@@ -327,10 +349,10 @@ class UsbRotation:
                 return MatchSlot(name, mode)
         return None
 
-    def _next_custom_slot(self, rows, now):
+    def _next_custom_slot(self, rows, now, mode=None):
         pending = list(self.schedule.available(self.review.rows))
         for slot in pending:
-            if (slot.brawler in rows and now >= self.mode_retry.get(slot.mode, 0)
+            if ((mode is None or slot.mode == mode) and slot.brawler in rows and now >= self.mode_retry.get(slot.mode, 0)
                     and now >= self.brawler_retry.get(slot.brawler, 0) and now >= self.goal_retry.get(slot, 0)):
                 return slot, True
         return None, bool(pending)
@@ -424,9 +446,12 @@ class UsbRotation:
         if self.circuit:
             self._refresh_circuit_evidence()
         if self.in_flight is not None:
-            if self.match_started_at is None and now - self.launch_at < self.worker.lobby_start_retry_interval:
+            no_match = self.match_started_at is None
+            if no_match and now - self.launch_at < self.worker.lobby_start_retry_interval:
                 return True
-            self._record_unconfirmed("O lobby voltou antes de confirmar o resultado.")
+            reason = ("Jogar não abriu uma partida confirmada." if no_match else
+                      "O lobby voltou antes de confirmar o resultado.")
+            self._record_unconfirmed(reason, no_match=no_match)
             self.schedule.in_flight = None
         room = getattr(self.runtime, "circuit_room", None) if self.circuit else None
         if room is not None and not room.verified(self.controller):
@@ -450,9 +475,11 @@ class UsbRotation:
                 self.publish(field_check=study)
         rows = {normalize_brawler_name(row["brawler"]): row for row in self.stage.brawlers_pick_data}
         if self.campaign:
-            slot = self._choose_validation_slot(now)
+            slot = self._choose_validation_slot(now, check_lobby=self.circuit)
             self.publish(validation=self.campaign.progress())
             if slot is None and self.campaign.choose(self.schedule.modes) is not None:
+                if self.circuit:
+                    self.try_after = time.monotonic() + 2
                 return False
         elif self.custom:
             slot, has_pending = self._next_custom_slot(rows, now)
@@ -477,15 +504,24 @@ class UsbRotation:
                 self.publish(notice="Sequências concluídas." if self.validating else "Metas da fila concluídas.")
             self.runtime.request_stop()
             return False
+        if self.circuit or self.custom:
+            pending = {slot.mode: slot}
+            for mode in self.schedule.modes:
+                if mode == slot.mode:
+                    continue
+                alternate = (self._choose_validation_slot(now, mode) if self.circuit
+                             else self._next_custom_slot(rows, now, mode)[0])
+                if alternate is not None:
+                    pending[mode] = alternate
+            event = self._verified_event(slot.mode, pending)
+            if event is None or self.interrupted():
+                self.publish(notice=f"Aguardando {EVENTS[slot.mode].title} na rotação.")
+                return False
+            slot = pending[event.mode]
         row = rows.get(slot.brawler)
         if row is None:
             self.publish(notice=f"Aguardando confirmar {slot.brawler} no elenco do Samsung.")
             return False
-        if self.circuit or self.custom:
-            event = self._verified_event(slot.mode, {slot.mode})
-            if event is None or self.interrupted():
-                self.publish(notice=f"Aguardando {EVENTS[slot.mode].title} na rotação.")
-                return False
         if not self._verify_brawler(row, slot):
             self.try_after = time.monotonic() + 8
             return False
@@ -499,7 +535,7 @@ class UsbRotation:
             if queue_progress(goal, self.review.rows, slot.mode)[0] >= goal["push_until"]:
                 return False
         eligible_modes = {slot.mode} if self.campaign or self.custom else set(self.schedule.modes)
-        event = self._verified_event(slot.mode, eligible_modes)
+        event = self._verified_event(slot.mode, eligible_modes, wait_for_lobby=True)
         if event is None or self.interrupted():
             self.publish(notice="Aguardando um evento compatível no lobby.")
             return False

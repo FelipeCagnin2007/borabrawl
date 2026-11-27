@@ -112,6 +112,20 @@ class CircuitTests(unittest.TestCase):
         self.assertAlmostEqual(current.pickups[0][0], 490, delta=1)
         self.assertAlmostEqual(current.pickups[0][1], 310, delta=1)
 
+    def test_gem_vision_ignores_the_mine_face_and_magenta_combat_effects(self):
+        hsv = np.zeros((540, 960, 3), dtype=np.uint8)
+        cv2.ellipse(hsv, (400, 240), (8, 11), 0, 0, 360, (146, 190, 244), -1)
+        cv2.ellipse(hsv, (450, 270), (9, 11), 0, 0, 360, (165, 170, 220), -1)
+        cv2.ellipse(hsv, (500, 280), (12, 7), 0, 0, 360, (146, 190, 245), -1)
+        game = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        frame = SimpleNamespace(timestamp=1.0, game=game, raw=game)
+        vision = CircuitVision()
+        vision._ocr_at = frame.timestamp
+        pickups = vision.observe(GEMS, frame, (440, 365), (), ()).pickups
+        self.assertEqual(len(pickups), 1)
+        self.assertAlmostEqual(pickups[0][0], 400, delta=1)
+        self.assertAlmostEqual(pickups[0][1], 240, delta=1)
+
     def test_individual_evidence_and_both_modes_that_only_require_winning(self):
         by_mode = dict((mode, MatchSlot(spec.brawlers[0], mode)) for mode, spec in EVENTS.items())
         for mode, slot in by_mode.items():
@@ -362,6 +376,23 @@ class CircuitTests(unittest.TestCase):
         rotation.campaign.sent.assert_called_once()
         rotation.controller.press.assert_called_once_with("proceed")
 
+    def test_queue_return_without_match_evidence_preserves_the_series(self):
+        rotation = object.__new__(UsbRotation)
+        rotation.schedule = SimpleNamespace(in_flight=SLOTS[0])
+        rotation.runtime = SimpleNamespace(finishing_for_battery=False, stopping_at_lobby=True, request_stop=Mock())
+        rotation.interrupted = Mock(return_value=False)
+        rotation.worker = SimpleNamespace(lobby_automator=Mock(), lobby_start_retry_interval=8.0)
+        rotation.try_after, rotation.launch_at, rotation.match_started_at = 0, 10, None
+        rotation._record_unconfirmed = Mock()
+        rotation.publish = Mock()
+        with patch("usb_rotation.time.monotonic", return_value=12) as clock:
+            self.assertTrue(rotation.launch_next())
+            rotation._record_unconfirmed.assert_not_called()
+            clock.return_value = 19
+            self.assertFalse(rotation.launch_next())
+        self.assertIsNone(rotation.in_flight)
+        rotation._record_unconfirmed.assert_called_once_with("Jogar não abriu uma partida confirmada.", no_match=True)
+
     def test_circuit_plays_verified_brawlers_while_other_names_are_pending(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -372,6 +403,38 @@ class CircuitTests(unittest.TestCase):
             self.assertEqual(campaign.choose(EVENTS, excluded_names=("edgar",)), MatchSlot("carl", TRIO))
             self.assertIn("darryl", campaign.progress()["missing_brawlers"])
             self.assertEqual(campaign.progress()["total"], 21)
+
+    def test_visible_lobby_event_recovers_from_a_stale_rotation_delay(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            rotation = object.__new__(UsbRotation)
+            rotation.circuit = True
+            rotation.campaign = CircuitCampaign(MatchReview(root / "matches.jsonl"), game_build="70.888",
+                                                venue="samsung-usb-matchmaking", policy_path=root / "policy.json")
+            rotation.schedule = SimpleNamespace(modes=tuple(EVENTS))
+            rotation.mode_retry = dict.fromkeys(EVENTS, 90)
+            rotation.brawler_retry = {}
+            rotation.interrupted = Mock(return_value=False)
+            rotation.controller = Mock()
+            with patch("usb_rotation.lobby_event", return_value=SimpleNamespace(mode=GEMS)):
+                slot = rotation._choose_validation_slot(45, check_lobby=True)
+            self.assertEqual(slot, MatchSlot(EVENTS[GEMS].brawlers[0], GEMS))
+            self.assertNotIn(GEMS, rotation.mode_retry)
+            self.assertNotIn(GEMS, rotation.campaign.unavailable)
+            self.assertIn(BALL, rotation.campaign.unavailable)
+
+    def test_delayed_lobby_caption_does_not_reopen_the_carousel_after_a_brawler_switch(self):
+        rotation = object.__new__(UsbRotation)
+        rotation.schedule = SimpleNamespace(modes=tuple(EVENTS))
+        rotation.mode_retry = {}
+        rotation.interrupted = Mock(return_value=False)
+        rotation.controller = Mock()
+        rotation.event_menu = Mock()
+        event = SimpleNamespace(mode=GEMS)
+        with (patch("usb_rotation.time.sleep"),
+              patch("usb_rotation.lobby_event", side_effect=(None, event))):
+            self.assertIs(rotation._verified_event(GEMS, {GEMS}, wait_for_lobby=True), event)
+        rotation.event_menu.select_any.assert_not_called()
 
     def test_circuit_keeps_playing_a_different_event_during_review(self):
         with TemporaryDirectory() as folder:

@@ -536,6 +536,19 @@ class UsbController(WindowController):
                 return False
             return True
 
+    def submit_lobby_search(self, text):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'&-]{0,31}", text):
+            return False
+        with self._input_lock:
+            if self._input_mode != "bot" or not self.capturing:
+                return False
+            try:
+                self._shell("input", "text", text.replace(" ", "%s"), timeout=1.8)
+                self._shell("input", "keyevent", "KEYCODE_ENTER", timeout=1.5)
+            except (OSError, AdbError):
+                return False
+        return True
+
     def manual_touch(self, action, x, y, geometry):
         with self._input_lock:
             frame = self.latest()

@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -43,7 +44,7 @@ class TestLobbyAutomation(unittest.TestCase):
         self.lobby.phone_grid_vertical_scale = 16 / 19
         before = np.zeros((540, 960, 3), dtype=np.uint8)
         shifted = np.full_like(before, 60)
-        self.mock_window_controller.screenshot.side_effect = (before, before, shifted)
+        self.mock_window_controller.screenshot.side_effect = (before, before.copy(), shifted)
         matches = [(2.0, "carl", {"center": (800, 320)}, "CARL")]
         with (patch.object(self.lobby, "_interrupted", return_value=False),
               patch.object(self.lobby, "_select_button_visible", return_value=True),
@@ -153,6 +154,89 @@ class TestLobbyAutomation(unittest.TestCase):
         self.assertEqual([read.args[1] for read in read_grid.call_args_list], [1.35, 1.35])
         scroll.assert_called_once_with(1, 1, direction="down")
         self.assertEqual(pick.call_args.args[3][0][1], "bull")
+
+    def test_phone_search_waits_for_the_keyboard_and_checks_the_returned_card(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        initial = np.zeros((540, 960, 3), dtype=np.uint8)
+        initial[:, :, 2] = 180
+        initial[15:38, 707:720] = 255
+        keyboard = initial.copy()
+        keyboard[300:500, 50:900] = 35
+        result = initial.copy()
+        result[14:42, 811:838] = (230, 27, 28)
+        self.assertIsNone(self.lobby._phone_brawler_search_state(np.zeros_like(initial)))
+        self.assertEqual(self.lobby._phone_brawler_search_state(initial), (False, False))
+        self.assertEqual(self.lobby._phone_brawler_search_state(keyboard), (True, False))
+        self.assertEqual(self.lobby._phone_brawler_search_state(result), (False, True))
+        self.mock_window_controller.screenshot.side_effect = (initial, initial, keyboard, result)
+        found = [{"text": "EL PRIMO", "confidence": .93, "box": {"center": (300, 191)}}]
+
+        with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True,
+                           return_value=True) as submit,
+              patch.object(self.lobby, "_run_easyocr_on_brawler_grid", return_value=found) as read,
+              patch.object(self.lobby, "_attempt_easyocr_pick", return_value=True) as pick):
+            self.assertTrue(self.lobby._search_phone_brawler("el primo"))
+
+        self.assertEqual(submit.call_args.args[0].lower(), "el primo")
+        self.assertIs(read.call_args.args[0], result)
+        self.assertEqual(pick.call_args.args[3][0][1], "elprimo")
+
+    def test_phone_clears_a_filter_that_contains_no_matching_card(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        image = np.zeros((540, 960, 3), dtype=np.uint8)
+        self.mock_window_controller.screenshot.return_value = image
+        with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True, return_value=True),
+              patch.object(self.lobby, "_clear_phone_brawler_search", return_value=True) as clear,
+              patch.object(self.lobby, "_wait_for_phone_search", return_value=image),
+              patch.object(self.lobby, "_run_easyocr_on_brawler_grid", return_value=[]),
+              patch.object(self.lobby, "_attempt_easyocr_pick") as pick):
+            self.assertFalse(self.lobby._search_phone_brawler("bull"))
+
+        self.assertEqual(clear.call_count, 2)
+        pick.assert_not_called()
+
+    def test_phone_search_checks_the_owned_detail_before_touching_select(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        grid = np.zeros((540, 960, 3), dtype=np.uint8)
+        grid[192:219, 184:217] = (226, 155, 26)
+        detail = np.full_like(grid, 100)
+        self.mock_window_controller.screenshot.return_value = grid
+        with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True, return_value=True),
+              patch.object(self.lobby, "_clear_phone_brawler_search", return_value=True),
+              patch.object(self.lobby, "_wait_for_phone_search", return_value=grid),
+              patch.object(self.lobby, "_wait_for_phone_detail", return_value=detail),
+              patch.object(self.lobby, "_verified_phone_detail", side_effect=(None, detail)) as verify,
+              patch.object(self.lobby, "_select_verified_phone_card", return_value=True) as select,
+              patch.object(self.lobby, "_run_easyocr_on_brawler_grid", return_value=[]) as read,
+              patch.object(self.lobby, "press_back") as back):
+            self.assertFalse(self.lobby._search_phone_brawler("bull"))
+            back.assert_called_once_with()
+            read.assert_called_once()
+            select.assert_not_called()
+            self.assertTrue(self.lobby._search_phone_brawler("bull"))
+        self.assertEqual(verify.call_count, 2)
+        self.assertIs(select.call_args.args[0], detail)
+        self.assertEqual(select.call_args.args[1], "bull")
+
+    def test_retry_never_taps_select_after_ocr_finishes_on_the_lobby(self):
+        card = np.zeros((540, 960, 3), dtype=np.uint8)
+        lobby = np.full_like(card, 100)
+        self.mock_window_controller.get_latest_frame_id.return_value = 1
+        self.mock_window_controller.capture_frame.side_effect = (
+            SimpleNamespace(number=2, game=card),
+            SimpleNamespace(number=3, game=lobby),
+            SimpleNamespace(number=4, game=lobby),
+            SimpleNamespace(number=5, game=lobby),
+        )
+        with (patch("lobby_automation.time.monotonic", side_effect=[0, .55, .55, .65, .75]),
+              patch("lobby_automation.time.sleep"),
+              patch("lobby_automation.is_in_lobby", side_effect=lambda frame: frame[0, 0, 0] == 100),
+              patch.object(self.lobby, "_select_button_visible", return_value=True),
+              patch.object(self.lobby, "_verify_brawler_detail_card", return_value=True) as read,
+              patch.object(self.lobby, "_press_select_button") as tap):
+            self.assertTrue(self.lobby._confirm_phone_lobby("bull"))
+        read.assert_called_once()
+        tap.assert_not_called()
 
     def assert_click_within_tolerance(self, expected_x, expected_y, tolerance=50):
         """Check if any click was within tolerance of expected coordinates."""

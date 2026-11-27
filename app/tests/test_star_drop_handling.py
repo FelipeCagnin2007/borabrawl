@@ -31,6 +31,18 @@ class DummyDropWindowController:
 
 
 class StarDropHandlingTests(unittest.TestCase):
+    @patch("stage_manager.get_star_drop_type", return_value="standard")
+    def test_phone_does_not_tap_again_when_the_reward_frame_is_stale(self, _):
+        class PhoneDropWindow(DummyDropWindowController):
+            brawl_ball_vision = True
+
+        manager = object.__new__(StageManager)
+        manager.window_controller = PhoneDropWindow()
+        manager.runtime_control = None
+        with patch.object(manager, "_sleep_interruptible", return_value=False):
+            manager.handle_star_drop()
+        self.assertEqual(len(manager.window_controller.clicks), 1)
+
     def test_chaos_drop_requires_the_badge_and_a_rarity_title(self):
         image = np.full((456, 960, 3), (172, 80, 154), dtype=np.uint8)
         image[30:65, 440:570] = (10, 10, 10)

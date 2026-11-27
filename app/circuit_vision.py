@@ -24,6 +24,20 @@ def _objects(mask, bounds):
         yield (x0 + cx, y0 + cy), (x0 + x, y0 + y, width, height, area)
 
 
+def _ground_gems(hsv, bounds, occupied):
+    purple = cv2.inRange(hsv, (134, 130, 159), (167, 255, 255))
+    for point, (x, y, w, h, area) in _objects(purple, bounds):
+        if not (7 <= w <= 27 and 8 <= h <= 31 and h >= w * .74 and .43 <= area / (w * h) <= .90):
+            continue
+        if any(math.dist(point, other) <= 21 or
+               (abs(point[0] - other[0]) <= 23 and 45 <= other[1] - point[1] <= 120) for other in occupied):
+            continue
+        # Red attack effects and the mine's wide purple face can resemble gem sprites.
+        facet = cv2.inRange(hsv[y:y + h, x:x + w], (134, 130, 210), (155, 255, 255))
+        if cv2.countNonZero(facet) >= area * .14:
+            yield point
+
+
 def _percent(crop, maximum):
     value = _read_number(crop, "0123456789%")
     if re.fullmatch(r"\d{1,3}%?", value):
@@ -131,13 +145,7 @@ class CircuitVision:
         height, width = hsv.shape[:2]
         bounds = (round(width * .18), round(height * .12), round(width * .82), round(height * .90))
         if mode == GEMS:
-            mask = cv2.inRange(hsv, (134, 130, 159), (167, 255, 255))
-            occupied = (position, *allies, *enemies)
-            pickups = tuple(point for point, (_, _, w, h, area) in _objects(mask, bounds)
-                            if 7 <= w <= 27 and 8 <= h <= 31 and 0.43 * w * h <= area <= 0.90 * w * h
-                            and all(math.dist(point, other) > 21 and
-                                    not (abs(point[0] - other[0]) <= 23 and 45 <= other[1] - point[1] <= 120)
-                                    for other in occupied))
+            pickups = tuple(_ground_gems(hsv, bounds, (position, *allies, *enemies)))
             if allies and ((self._gems > 0 and any(math.dist(position, ally) < 138 for ally in allies))
                            or any(math.dist(position, item) < 52 and
                                   any(math.dist(position, ally) < 145 for ally in allies) for item in pickups)):

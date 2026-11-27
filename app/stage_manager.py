@@ -605,6 +605,11 @@ class StageManager:
         print("Prestige reward screen detected; clicking NEXT.")
         self.window_controller.keys_up(list("wasd"))
         self.window_controller.click(*next_button_center)
+        if getattr(type(self.window_controller), "brawl_ball_vision", False):
+            # Let the phone state loop recognize the next reward or lobby. One
+            # receipt can open another, and a generic Continue can skip it.
+            self.mark_reward_brawler_check()
+            return
         time.sleep(1.0)
 
         lobby_screenshot = self.wait_for_lobby_after_reward()
@@ -771,8 +776,22 @@ class StageManager:
         print("Pressed to start a match")
         time.sleep(2)
 
+    def _next_phone_reward_frame(self, previous, delay):
+        if self._sleep_interruptible(delay, poll_interval=.04):
+            return None
+        for _ in range(6):
+            frame = self.window_controller.screenshot()
+            if frame is not None and frame is not previous:
+                return frame
+            if self._sleep_interruptible(.04):
+                return None
+        return None
+
     def handle_star_drop(self):
         screenshot = self.window_controller.screenshot()
+        if screenshot is None:
+            return
+        phone = getattr(type(self.window_controller), "brawl_ball_vision", False)
         screenshot_bgr = cv2.cvtColor(screenshot, cv2.COLOR_RGB2BGR)
         drop_type = get_star_drop_type(screenshot_bgr)
         if drop_type is None:
@@ -795,47 +814,39 @@ class StageManager:
         x = int(965 * width_ratio)
         y = int(525 * height_ratio)
         if drop_type == "starr_nova_hold":
-            for duration in (5.0, 10.0):
-                if self._should_stop() or self._should_pause():
-                    return
-                if hasattr(self.window_controller, "long_press"):
-                    self.window_controller.long_press(x, y, duration=duration)
-                else:
-                    self.window_controller.click(x, y, delay=duration)
-                time.sleep(0.25)
-
-                followup = self.window_controller.screenshot()
-                followup_bgr = cv2.cvtColor(followup, cv2.COLOR_RGB2BGR)
-                if get_star_drop_type(followup_bgr) != "starr_nova_hold":
-                    break
-                if duration == 5.0:
-                    log_info("star_drop", "Starr Nova hold still detected after 5s; trying 10s hold.")
+            presses = (5.0, 10.0)
+            settle_time = .15
         elif drop_type in ("angelic", "demonic", "daily_hold"):
-            for _ in range(2):
-                if self._should_stop() or self._should_pause():
-                    return
-                if hasattr(self.window_controller, "long_press"):
-                    self.window_controller.long_press(x, y, duration=1.15)
-                else:
-                    self.window_controller.click(x, y, delay=1.15)
-                time.sleep(0.25)
-                followup = cv2.cvtColor(self.window_controller.screenshot(), cv2.COLOR_RGB2BGR)
-                if get_star_drop_type(followup) != drop_type:
-                    break
+            presses = (1.15, 1.15)
+            settle_time = .15
         else:
-            settle_time = 0.16
+            presses = (0,) * 5
+            settle_time = .10 if phone else .16
             if drop_type == "chaos":
                 x, y = round(current_width * 0.525), round(current_height * 0.557)
-                settle_time = 0.45
-            for _ in range(5):
-                if self._should_stop() or self._should_pause():
+                settle_time = .33 if phone else .45
+        for duration in presses:
+            if self._should_stop() or self._should_pause():
+                return
+            if duration and hasattr(self.window_controller, "long_press"):
+                sent = self.window_controller.long_press(x, y, duration=duration)
+            else:
+                sent = self.window_controller.click(x, y, delay=duration or .04)
+            if phone:
+                if sent is False:
                     return
-                self.window_controller.click(x, y, delay=0.04)
-                if self._sleep_interruptible(settle_time):
+                followup = self._next_phone_reward_frame(screenshot, settle_time)
+            else:
+                if duration:
+                    time.sleep(.25)
+                elif self._sleep_interruptible(settle_time):
                     return
-                followup = cv2.cvtColor(self.window_controller.screenshot(), cv2.COLOR_RGB2BGR)
-                if get_star_drop_type(followup) != drop_type:
-                    break
+                followup = self.window_controller.screenshot()
+            if followup is None or get_star_drop_type(cv2.cvtColor(followup, cv2.COLOR_RGB2BGR)) != drop_type:
+                return
+            screenshot = followup
+            if duration == 5.0:
+                log_info("star_drop", "Starr Nova hold still detected after 5s; trying 10s hold.")
 
     def click_star_drop(self, drop_type="regular"):
         if hasattr(self, '_star_drop_thread') and self._star_drop_thread.is_alive():

@@ -504,6 +504,20 @@ class BallStrategyTests(unittest.TestCase):
         self.strategy = BrawlBallStrategy()
         self.frame = np.zeros((456, 960, 3), dtype=np.uint8)
 
+    @patch("brawl_ball.locate_away_goal", return_value=None)
+    @patch("brawl_ball.locate_ball", return_value=(475, 239))
+    @patch("brawl_ball.shows_own_possession", return_value=True)
+    def test_carrier_exits_own_goal_through_confirmed_blue_posts(self, *_):
+        grass, blue = cv2.cvtColor(np.uint8([[[66, 150, 155], [110, 185, 175]]]), cv2.COLOR_HSV2RGB)[0]
+        self.frame[:] = grass
+        self.frame[198:205, 320:640] = blue
+        self.frame[205:285, 320:337] = blue
+        self.frame[205:285, 623:640] = blue
+        plan = self.strategy.decide(self.frame, (475, 245), [], [], lambda *_: True, 1.)
+        self.assertTrue(plan.holding)
+        self.assertEqual(plan.label, "Saindo pela abertura do próprio gol com a bola")
+        self.assertLess(plan.target[1], 198)
+
     @patch("brawl_ball.read_own_health", return_value=1.0)
     @patch("brawl_ball.locate_ball", return_value=(480, 230))
     def test_support_occupies_the_other_lane_when_a_teammate_covers_nearby(self, *_):

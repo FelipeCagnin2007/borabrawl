@@ -737,15 +737,16 @@ def pyla_main(data, *, managed=None):
                     self.pending_lobby_since = now
                     self.pending_lobby_notice = 0.0
                 pending_for = now - self.pending_lobby_since
-                if not should_accept_lobby_after_match(
-                    pending_for,
-                    self.lobby_after_match_confirm_seconds,
-                ):
+                confirm_seconds = self.lobby_after_match_confirm_seconds
+                if (self.rotation is not None and self.rotation.in_flight is None
+                        and not self.match_launch_pending and trophy_result_recorded):
+                    confirm_seconds = min(confirm_seconds, .75)
+                if not should_accept_lobby_after_match(pending_for, confirm_seconds):
                     if now - self.pending_lobby_notice >= 5.0:
                         runtime_log.log_info(
                             "state",
                             "Ignoring lobby detection until it is stable after match "
-                            f"({pending_for:.1f}/{self.lobby_after_match_confirm_seconds:.1f}s).",
+                            f"({pending_for:.1f}/{confirm_seconds:.1f}s).",
                         )
                         self.pending_lobby_notice = now
                     return "match"

@@ -319,7 +319,8 @@ class BallControl:
             action = decide(view, ball, tile, clear, path_clear, time_holding=since_charge,
                             can_probe=can_probe, candidate=self.policy != "reference", input_delay=input_delay,
                             retreat_percent=retreat_percent)
-        if own_profile and not own_profile.attack.pierces and own_profile.attack.aim != "lob":
+        gathering_gem = self.game_mode == GEMS and objective is not None and action.move in objective.pickups
+        if not gathering_gem and own_profile and not own_profile.attack.pierces and own_profile.attack.aim != "lob":
             flank = self._open_fire_lane(action, view, ball, tile, own_profile.attack.reach, clear, path_clear)
             if flank is not action:
                 action = flank
@@ -439,7 +440,7 @@ class BallControl:
             self.progress = self.route = self.heading = None
             return action
         goal = action.reason
-        if self.circuit_tuning is not None and action.action == "hold":
+        if self.circuit_tuning is not None and action.action == "hold" and self.game_mode != GEMS:
             goal = (self.game_mode, self.last_ball.objective if self.last_ball else "navigation")
         dx, dy = (target[0] - position[0]) / distance, (target[1] - position[1]) / distance
         if self.route:

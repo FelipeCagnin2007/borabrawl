@@ -24,7 +24,7 @@ _LABELS = {mode: spec.labels for mode, spec in EVENTS.items()}
 
 def _is_mode(label, mode):
     token = _text(label)
-    if any(variant in token for variant in ("5V5", "2V2", "RANQUEADO", "RANKED")):
+    if any(variant in token for variant in ("5V5", "5X5", "2V2", "2X2", "RANQUEADO", "RANKED")):
         return False
     return any(abs(len(token) - len(known)) <= 1 and SequenceMatcher(None, token, known).ratio() >= 0.88
                for known in _LABELS.get(mode, ()))
@@ -96,6 +96,7 @@ class EventMenu:
         self.controller = controller
         self.interrupted = interrupted
         self.learning = learning
+        self.unavailable = set()
 
     def _wait(self, seconds=0.42):
         deadline = time.monotonic() + seconds
@@ -131,9 +132,19 @@ class EventMenu:
         return False
 
     def select(self, mode, current=None):
+        return self.select_any((mode,), current)
+
+    def select_any(self, modes, current=None):
+        """Search the trophy carousel once and accept a mode verified in the lobby."""
+        self.unavailable.clear()
+        modes = tuple(dict.fromkeys(modes))
+        if not modes:
+            return None
         current = current or self._visible_event()
-        if current and current.mode == mode:
+        if current and current.mode == modes[0]:
             return current
+        fallback = current.mode if current and current.mode in modes else None
+        search = tuple(mode for mode in modes if mode != fallback)
         frame = self.controller.screenshot()
         if self.interrupted() or not is_in_lobby(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)):
             return None
@@ -148,27 +159,40 @@ class EventMenu:
             if not self._transition(menu, 0.58):
                 return None
         grouped = False
-        for page in range(10):
+        pages = 8
+        previous_page = None
+        same_page = 0
+        verified_menu = False
+        for page in range(pages):
             if self.interrupted():
                 return None
             frame = self.controller.screenshot()
             if is_in_lobby(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)):
                 event = lobby_event(frame)
-                return event if event and event.mode == mode else None
-            top = round(height * 0.22)
-            bottom = round(height * 0.72)
-            entries = extract_all_text_boxes(frame[top:bottom])
-            for entry in entries:
-                x, y = entry["box"]["center"]
-                entry["box"]["center"] = x, y + top
+                if event is None and self._wait(.25):
+                    event = self._visible_event()
+                return event if event and event.mode in modes else None
+            top, bottom = round(height * .17), round(height * .81)
+            crop = frame[top:bottom]
+            thumb = cv2.resize(crop, (40, 20), interpolation=cv2.INTER_AREA)
+            if previous_page is not None and cv2.absdiff(previous_page, thumb).mean() < 3:
+                same_page += 1
+            else:
+                same_page = 0
+            if verified_menu and same_page >= 2:
+                break
+            previous_page = thumb
+            entries = [{**item, "box": {**item["box"],
+                        "center": (item["box"]["center"][0], item["box"]["center"][1] + top)}}
+                       for item in extract_all_text_boxes(crop)]
             labels = [item for item in entries if item["confidence"] >= 0.37]
-            exact = next((item for item in labels if _is_mode(item["text"], mode)), None)
-            if exact is None and mode == BALL and tab is not None:
+            exact = next((item for mode in search for item in labels if _is_mode(item["text"], mode)), None)
+            if exact is None and BALL in search and tab is not None and not grouped:
                 # The compact card can be hard to read. The lobby still has to
                 # confirm the mode before the rotation is allowed to play.
                 exact = next((item for item in entries if item["confidence"] >= 0.22
-                              and _is_mode(_text(item["text"]).replace("BRAWIL", "BRAWL"), mode)), None)
-            if exact is None and mode == TRIO:
+                              and _is_mode(_text(item["text"]).replace("BRAWIL", "BRAWL"), BALL)), None)
+            if exact is None and TRIO in search:
                 choices = {"TRIPLO", "TRIO", "TRZO"} if grouped else {"COMBATE", "SHOWDOWN", "SUPERVIVENCIA"}
                 exact = next((item for item in labels if _text(item["text"]) in choices), None)
                 if exact is not None:
@@ -178,11 +202,13 @@ class EventMenu:
                 if 0.08 * height <= y <= 0.94 * height:
                     self.controller.click(x, y)
                     if self._transition(frame, 0.64):
+                        previous_page = None
                         continue
                     return None
             if not grouped and (unopened := _new_trophy_card(frame, tab, entries)) is not None:
                 self.controller.click(*unopened)
                 if self._transition(frame, 0.58):
+                    previous_page = None
                     continue
                 return None
             if grouped:
@@ -192,18 +218,24 @@ class EventMenu:
             tokens = {_text(item["text"]) for item in labels}
             heading = any("EVENTO" in token or "EVENT" in token for token in tokens)
             known_card = any(_is_mode(item["text"], candidate) for item in labels for candidate in _LABELS)
-            if tab is None and not heading and not known_card:
+            verified_menu = verified_menu or tab is not None or heading or known_card
+            if not verified_menu:
                 break
-            if page < 9:
+            if page < pages - 1:
                 # Keep adjacent cards in view even if the carousel coasts after release.
-                self.controller.swipe(width * 0.72, height * 0.50, width * 0.38, height * 0.50, duration=0.42)
-                if not self._wait():
+                self.controller.swipe(width * 0.72, height * 0.50, width * 0.38, height * 0.50, duration=0.32)
+                if not self._transition(frame, .5):
                     return None
-        if not self.interrupted():
+        if self.interrupted():
+            return None
+        final = self._visible_event()
+        if final is None and not is_in_lobby(cv2.cvtColor(self.controller.screenshot(), cv2.COLOR_RGB2BGR)):
+            self.controller.android_back()
+            if not self._transition(frame, .58):
+                return None
             final = self._visible_event()
-            if final and final.mode == mode:
-                return final
-            if not is_in_lobby(cv2.cvtColor(self.controller.screenshot(), cv2.COLOR_RGB2BGR)):
-                self.controller.android_back()
-                self._wait()
-        return None
+        if final and final.mode in search:
+            return final
+        if verified_menu:
+            self.unavailable.update(search)
+        return final if final and final.mode == fallback else None
