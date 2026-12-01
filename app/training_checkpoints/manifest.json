@@ -5,15 +5,15 @@
     {
       "round": "20261127T134659Z-c5e84ff8",
       "bundle": "rounds/20261127T134659Z-c5e84ff8.json.gz",
-      "sha256": "16c649fd82ed51b04e5a56025418dcad8941e12625e33c58d86df12a619b2def",
-      "cycle": 6402,
-      "experimental_cycle": 2134,
-      "episodes": 403,
-      "matches": 661,
-      "versions": 190,
-      "field_offers": 50,
+      "sha256": "fb4fe7eeaca1b1c020c87d2cd4937a00bdbd03bc194592ce222a3ee211ec914e",
+      "cycle": 7574,
+      "experimental_cycle": 2524,
+      "episodes": 531,
+      "matches": 1166,
+      "versions": 223,
+      "field_offers": 61,
       "device_policy": "9c3e823388cab7799531",
-      "simulation_policy": "4cb36f62f16c003c137e"
+      "simulation_policy": "30c7723e64ea7ad9634a"
     },
     {
       "round": "circuit-top3-20261127T133335Z",
