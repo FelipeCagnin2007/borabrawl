@@ -1,6 +1,7 @@
 """Private Telegram controls for the Linux dashboard."""
 import argparse
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import fcntl
 from html import escape
@@ -35,6 +36,8 @@ TITLES = {mode: event.title for mode, event in EVENTS.items()}
 PERIODS = {"all": "Todo o histórico", "current": "Rodada atual", "hoje": "Hoje (UTC)",
            "7d": "Últimos 7 dias (UTC)", "30d": "Últimos 30 dias (UTC)"}
 RESULTS = {"victory": "Vitória", "defeat": "Derrota", "draw": "Empate", "1st": "1º lugar", "2nd": "2º lugar"}
+MENU_TARGET = ContextVar("telegram_menu_target", default=None)
+COLLAB_DELIVERY_SECONDS = 600
 
 
 class ControlError(Exception):
@@ -42,9 +45,10 @@ class ControlError(Exception):
 
 
 class TelegramError(Exception):
-    def __init__(self, code, retry_after=0):
+    def __init__(self, code, retry_after=0, description=""):
         self.code = code
         self.retry_after = retry_after
+        self.description = description
 
 
 def authorized(message, sender, chat_id):
@@ -111,6 +115,7 @@ class TelegramPanel:
         self.client = client
         self.config = config
         self.cursor_path = state / "telegram-control-cursor.json"
+        self.delivery_path = state / "telegram-collab-delivery.json"
         self.panel_data = state / "circuit-top3" / "data"
         self.launcher = launcher
         self.pair = {}
@@ -118,6 +123,7 @@ class TelegramPanel:
         self.collab_sent = {}
         self.action = None
         self.connected = False
+        self.menu_message_id = None
 
     async def telegram(self, method, payload):
         try:
@@ -128,18 +134,35 @@ class TelegramPanel:
                 result = await response.json()
                 if not result.get("ok"):
                     raise TelegramError(result.get("error_code", response.status),
-                                        result.get("parameters", {}).get("retry_after", 0))
+                                        result.get("parameters", {}).get("retry_after", 0),
+                                        result.get("description", ""))
                 return result["result"]
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise TelegramError(0) from None
 
     async def send(self, content, buttons=None, *, formatted=False):
+        menu = MENU_TARGET.get()
         payload = {"chat_id": self.pair["chat"], "text": content[:4000]}
         if formatted and len(content) <= 4000:
             payload["parse_mode"] = "HTML"
+        if menu is not None and not any(button["callback_data"] == "menu" for row in buttons or () for button in row):
+            buttons = [*(buttons or ()), *keyboard((("Voltar ao painel", "menu"),))]
         if buttons:
             payload["reply_markup"] = {"inline_keyboard": buttons}
-        await self.telegram("sendMessage", payload)
+        if menu:
+            try:
+                result = await self.telegram("editMessageText", {**payload, "message_id": menu})
+                self.menu_message_id = menu
+                return result
+            except TelegramError as error:
+                if "message is not modified" in error.description.casefold():
+                    return None
+                if error.code not in (400, 403):
+                    raise
+        result = await self.telegram("sendMessage", payload)
+        if menu is not None and isinstance(result, dict):
+            self.menu_message_id = result.get("message_id")
+        return result
 
     async def panel(self, path, *, body=None, params=None, timeout=8):
         method = "GET" if body is None else "POST"
@@ -386,8 +409,12 @@ class TelegramPanel:
                                    f"Ciclo · {number(custom.get('cycle'))}",
                                    keyboard((("Iniciar", "ask:training:start"), ("Pausar", "ask:training:pause")),
                                             (("Retomar", "ask:training:resume"), ("Parar", "ask:training:stop"))))
-        await self.send("BoraBrawl", keyboard((("Status", "status"), ("Métricas", "metrics-menu"), ("Troféus", "trophies")),
-                                               (("Jogo", "game"), ("Live", "live"), ("Treino", "training"))))
+        state = await self.status()
+        current = PROFILES.get(state.get("profile"), "Jogo")
+        await self.send(f"BoraBrawl\n{current} · {label(state.get('phase'))}",
+                        keyboard((("Jogar", "game"), ("Status", "status")),
+                                 (("Troféus", "trophies"), ("Métricas", "metrics-menu")),
+                                 (("Treino", "training"), ("Live", "live"))))
 
     def confirmation(self, group, action, signature):
         now = time.monotonic()
@@ -520,20 +547,58 @@ class TelegramPanel:
             return
         now = time.time()
         self.collab_sent = {key: item for key, item in self.collab_sent.items() if item[0] > now}
-        if request := result.get("pending"):
+        saved = read_json(self.delivery_path, {}) or {}
+        deliveries = saved.get("entries", {}) if saved.get("chat") == pair["chat"] else {}
+        deliveries = {subject: item for subject, item in deliveries.items() if item.get("until", 0) > now}
+        request = None if result.get("in_team") else result.get("pending")
+        current_id = request.get("id") if request else None
+        changed = False
+        for item in deliveries.values():
+            if item.get("open") and item["id"] != current_id and item.get("chat_message"):
+                await self._close_approval(item["chat_message"])
+                item["open"] = False
+                changed = True
+        if request:
             key, expires = request["id"], request["expires_at"]
             if key not in self.collab_sent and expires > now:
                 subject = {"suggestion": f"Sugestão de {brawler_name(request.get('brawler'))}",
                            "party": (f"Equipe com código {code}" if (code := request.get('room_code')) else "Equipe aberta no jogo"),
                            "invite": "Convite de equipe"}[request["kind"]]
-                await self.send(f"{subject} no Samsung. Confirme se veio do BOT 1. Válido enquanto o pedido estiver na tela, por até 30 s.",
-                                keyboard((("Confirmar BOT 1", f"cb:{key}:accept"), ("Ignorar", f"cb:{key}:ignore"))))
+                contact = request.get("subject") or key
+                entry = deliveries.get(contact, {})
+                buttons = keyboard((("Confirmar BOT 1", f"cb:{key}:accept"), ("Ignorar", f"cb:{key}:ignore")))
+                message = entry.get("chat_message")
+                if message:
+                    try:
+                        if key != entry.get("id") or not entry.get("open"):
+                            await self.telegram("editMessageReplyMarkup", {"chat_id": pair["chat"],
+                                                "message_id": message, "reply_markup": {"inline_keyboard": buttons}})
+                    except TelegramError as error:
+                        if error.code not in (400, 403):
+                            raise
+                elif not entry:
+                    sent = await self.send(f"{subject} no Samsung. Confirme se veio do BOT 1.",
+                                           buttons)
+                    message = sent.get("message_id") if isinstance(sent, dict) else None
+                deliveries[contact] = {"id": key, "until": now + COLLAB_DELIVERY_SECONDS,
+                                       "chat_message": message, "open": True}
+                changed = True
                 self.collab_sent[key] = expires, result["revision"]
+        if changed:
+            save_json(self.delivery_path, {"chat": pair["chat"], "entries": deliveries})
         if notice := result.get("notification"):
             key = notice["id"]
             if key not in self.collab_sent and notice["expires_at"] > now:
                 await self.send(notice["text"])
                 self.collab_sent[key] = notice["expires_at"], None
+
+    async def _close_approval(self, message):
+        try:
+            await self.telegram("editMessageReplyMarkup", {"chat_id": self.pair["chat"], "message_id": message,
+                                                            "reply_markup": {"inline_keyboard": []}})
+        except TelegramError as error:
+            if error.code not in (400, 403):
+                raise
 
     async def poll_collab(self):
         while True:
@@ -548,6 +613,18 @@ class TelegramPanel:
             await asyncio.sleep(delay)
 
     async def handle(self, update):
+        query = update.get("callback_query") or {}
+        message = query.get("message") or update.get("message") or {}
+        value = query.get("data") or normalize(message.get("text") or "")
+        active_menu = not value.startswith("cb:") and not value.startswith(("/collab equipe ", "/collab configurar "))
+        target = (message.get("message_id") if query else self.menu_message_id) if active_menu else None
+        token = MENU_TARGET.set((target or 0) if active_menu else None)
+        try:
+            return await self._dispatch(update)
+        finally:
+            MENU_TARGET.reset(token)
+
+    async def _dispatch(self, update):
         if query := update.get("callback_query"):
             if not authorized(query.get("message") or {}, query.get("from") or {}, self.pair["chat"]):
                 return
@@ -555,10 +632,13 @@ class TelegramPanel:
             await self.telegram("answerCallbackQuery", {"callback_query_id": query["id"]})
             if value.startswith("cb:") and value.count(":") == 2:
                 _, key, decision = value.split(":")
-                request = self.collab_sent.pop(key, None)
+                request = self.collab_sent.get(key)
                 if not request or request[1] is None or request[0] <= time.time() or decision not in {"accept", "ignore"}:
                     return await self.send("Este pedido expirou ou já foi respondido.")
                 await self.panel(COLLAB_REQUEST, body={"id": key, "decision": decision, "revision": request[1]})
+                self.collab_sent.pop(key, None)
+                if (message := (query.get("message") or {}).get("message_id")) is not None:
+                    await self._close_approval(message)
                 return await self.send("Confirmação enviada ao Samsung." if decision == "accept" else "Pedido ignorado.")
             if value == "collab-help":
                 return await self.send("Envie /collab configurar #TAG com o Player Tag do BOT 1 e volte para /jogo.")
@@ -642,6 +722,7 @@ class TelegramPanel:
                     await asyncio.gather(self.action, return_exceptions=True)
                 self.pending.clear()
                 self.collab_sent.clear()
+                self.menu_message_id = None
                 self.pair = pair
                 cursor = read_json(self.cursor_path, {}) or {}
                 identity = [token.partition(":")[0], pair["chat"]]

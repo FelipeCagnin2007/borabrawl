@@ -613,10 +613,24 @@ def main():
     remaining = args.cycles
     cycle = read_json(args.state_dir / "training.json", {}).get("cycle", 0)
     extra = read_json(args.state_dir / "extras/training.json", {}).get("cycle", 0)
+    portfolio_turn = True
     try:
         while not args.cycles or remaining > 0:
             try:
                 plan = load_plan(args.state_dir) if args.queue == "mixed" else None
+                if plan and plan["kind"] == "top3" and portfolio_turn:
+                    from tools.train_modes import run as run_modes
+
+                    report = run_modes(args.state_dir, args.history, pool=pool)
+                    portfolio_turn = False
+                    if report is not None:
+                        if args.export:
+                            save_json(args.export, {"report": report})
+                        print(f"Treino geral · {report['focus']['mode']}/{report['focus']['brawler']} · "
+                              f"{len(report['coverage'])}/{report['total']} · {report['seconds']} s", flush=True)
+                        remaining -= 1
+                        continue
+                portfolio_turn = True
                 if plan and plan["kind"] == "custom":
                     report = custom_cycle(args.state_dir, plan, samples=args.samples, history=args.history, pool=pool)
                 elif args.queue == "extras" or (args.queue == "mixed" and cycle >= (extra + 1) * 3):

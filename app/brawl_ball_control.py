@@ -93,6 +93,74 @@ class BallControl:
         self.wall_seen = None
         self.late_aim = self.aim_completed = None
         self._combat_risk, self._next_risk_read = None, 0.0
+        self.coaching = None
+        self.tactical_snapshot = None
+        self.tactical_samples = []
+        self._tactical_next = 0.0
+        self._tactical_option = self._tactical_pending = None
+
+    def configure_coaching(self, model, *, enabled, version=None):
+        self.coaching = model, enabled, version
+        self.tactical_snapshot = None
+        self.tactical_samples = []
+        self._tactical_next = 0.0
+        self._tactical_option = self._tactical_pending = None
+
+    def _score_alternative(self, view, baseline, option, tile, clear, walk, now, *, protected, escape):
+        from tactical_policy import MIN_SCORE, eligible, features
+
+        model, enabled, version = self.coaching
+        usable = option != baseline and eligible(self.game_mode, view, option, baseline, tile, clear, walk,
+                                                   escape=escape, protected=protected)
+        vector = features(self.game_mode, view, baseline, option, tile) if usable else None
+        chance = model.score(vector) if model is not None and vector is not None else None
+        choose = usable and enabled and (chance is None or chance >= MIN_SCORE)
+        self._tactical_option = (baseline, option, usable, chance, choose, vector, version)
+        pending = self._tactical_pending
+        if pending and now - pending[0] >= .52:
+            _, track, hp, rival_hp, candidate, recorded = pending
+            rival = next((enemy for enemy in view.enemies if enemy.track_id == track and enemy.fraction is not None), None)
+            if (rival is not None and view.own.fraction is not None and now - pending[0] < 1.25
+                    and len(self.tactical_samples) < 32):
+                effect = int(rival_hp - rival.fraction >= .04 and hp - view.own.fraction <= .15)
+                self.tactical_samples.append({"features": recorded, "candidate": candidate, "effect": effect})
+            self._tactical_pending = None
+        return option if choose else baseline
+
+    def _show_tactical(self, action, executed, blocked, now):
+        if self.coaching is None or now < self._tactical_next or self.latest is None or self.last_phone_frame is None:
+            return
+        self._tactical_next = now + .25
+        view = self.latest
+        height, width = self.last_phone_frame.game.shape[:2]
+        point = lambda p: [round(p[0] / width, 3), round(p[1] / height, 3)] if p is not None else None
+        model, enabled, _ = self.coaching
+        if self._tactical_option is not None:
+            base, option, usable, chance, choose, vector, version = self._tactical_option
+            options = [{"action": base.reason, "score": round(1 - chance, 2) if chance is not None else None}]
+            if usable:
+                options.append({"action": option.reason, "score": round(chance, 2) if chance is not None else None})
+            candidate = option.reason if chance is not None and chance >= .58 else base.reason
+            if (usable and vector is not None and executed in {"attack", "quick_shot", "super"} and not blocked
+                    and action.reason in {base.reason, option.reason} and view.own.fraction is not None
+                    and self._tactical_pending is None and action.target and view.enemies):
+                rival = min(view.enemies, key=lambda enemy: math.dist(enemy.position, action.target))
+                if (rival.track_id is not None and rival.fraction is not None
+                        and math.dist(rival.position, action.target) <= width * .06):
+                    self._tactical_pending = (now, rival.track_id, view.own.fraction, rival.fraction,
+                                              bool(choose), vector.tolist())
+        else:
+            options, candidate, version = [{"action": action.reason, "score": None}], None, None
+        self.tactical_snapshot = {"frame": self.last_phone_frame.number, "at": now, "mode": self.game_mode,
+                                  "brawler": self.profile_name, "own": point(view.own.position),
+                                  "allies": [point(item.position) for item in view.allies[:4]],
+                                  "enemies": [point(item.position) for item in view.enemies[:8]],
+                                  "target": point(action.target), "move": point(action.move),
+                                  "options": options, "suggestion": candidate, "action": action.reason,
+                                  "executed": executed, "blocked": bool(blocked),
+                                  "latency_ms": self.input_ages[-1] if self.input_ages else None,
+                                  "model": model.version if model else None, "policy": version,
+                                  "evaluation": bool(enabled)}
 
     def configure_match(self, mode, policy, brawler, *, tuning=None, combat_features=()):
         if self.vision.catalog.get(brawler) is None:
@@ -101,6 +169,8 @@ class BallControl:
         self.circuit_tuning = tuning
         self.circuit_vision = None
         self.circuit_episode = None
+        self.coaching = None
+        self.tactical_snapshot = None
         self.adaptation = CombatAdaptation(combat_features) if tuning is not None else None
         self.combat_trace = CombatTrace(self.adaptation) if self.adaptation is not None else None
         self.wall_route = self.adaptation.wall_route if self.adaptation is not None else None
@@ -429,12 +499,18 @@ class BallControl:
                             can_probe=can_probe, candidate=self.policy != "reference", input_delay=input_delay,
                             retreat_percent=retreat_percent, objective_play=objective_play)
         role_decision = None
-        if tuning and tuning.role_play:
+        if tuning and (tuning.role_play or self.coaching is not None):
             from circuit_tactics import specialize
 
             baseline = action
-            action = specialize(self.game_mode, self.profile_name, view, action, tile, clear, path_clear,
-                                ball=ball, objective=objective, cubes=cubes, escape=escape)
+            options = {"ball": ball, "objective": objective, "cubes": cubes, "escape": escape}
+            if tuning.role_play:
+                action = specialize(self.game_mode, self.profile_name, view, action, tile, clear, path_clear, **options)
+            if self.coaching is not None and (self.coaching[1] or now >= self._tactical_next):
+                alternative = specialize(self.game_mode, self.profile_name, view, baseline, tile, clear, path_clear,
+                                         include_roster=True, **options)
+                action = self._score_alternative(view, action, alternative, tile, clear, path_clear, now,
+                                                 protected=bool(ball and (ball.holding or ball.defensive)), escape=escape)
             if action is not baseline:
                 self.counts["role_decisions"] += 1
                 role_decision = action
@@ -925,6 +1001,7 @@ class BallControl:
                                         command=sent_movement, camera=camera,
                                         geometry_age_ms=self._geometry_age(now), risk=self._combat_risk)
         self.aim_completed = None
+        self._show_tactical(action, executed, blocked or uncertain, now)
         return movement
 
     def cancel_aim(self, play):

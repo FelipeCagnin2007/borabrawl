@@ -100,3 +100,15 @@ python -B -m tools.compare_role_play \
   --history ~/.local/state/borabrawl/circuit-top3/logs/gameplay_matches.jsonl \
   --report ~/.local/state/borabrawl/reports/estrategias-top3-arena.json
 ```
+
+## Treino dos sete modos
+
+Na fila padrão do Ubuntu, os ciclos completos dos modos alternam com os ciclos do Circuito Top 3 e a fila experimental. Para iniciar ou retomar a campanha local, use o interpretador do BoraBrawl a partir de `app`.
+
+```sh
+python -B -m tools.train_modes --activate --state ~/.local/state/borabrawl/circuit-top3/data/circuit
+```
+
+O treino começa com o elenco confirmado do Samsung. Cada oferta de campo passa por 128 sementes reservadas. O modelo tático aprende a pontuar alternativas com cenários pareados e observações de combate confirmadas. Os pesos têm versão própria e são avaliados na arena antes de entrar em campo. O painel mostra a ação real e a sugestão da rede em **Decisões ao vivo**.
+
+No Prestígio, uma partida de validação pode entrar a cada sete partidas, conforme a rotação, a carga e a disponibilidade da live. A cobertura exige partida confirmada. A promoção exige pelo menos 20 comparações com recibos para cada combinação, e os resultados inconclusivos continuam em revisão. Uma versão aprovada se aplica aos contextos em que foi ensaiada. Os pesos portáteis, as políticas e a cobertura fazem parte do checkpoint do GitHub.

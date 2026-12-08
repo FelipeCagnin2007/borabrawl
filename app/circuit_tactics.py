@@ -264,26 +264,89 @@ def _heist(name, state, action, profile, objective):
     return action
 
 
-def specialize(mode, name, view, action, tile, clear, path_clear, *, ball=None, objective=None, cubes=(), escape=None):
+def _roster_tactics(mode, state, action, profile, ball, objective, cubes):
+    own, tile, view = state.own, state.tile, state.view
+    if (own.fraction is None or own.fraction < .55 or own.taking_damage or not view.allies
+            or action.action != "hold" or action.objective_priority):
+        return action
+    score = objective.score if objective else None
+    if mode == TRIO:
+        drops = cubes.get("drops", ()) if isinstance(cubes, dict) else cubes
+        for point in sorted(drops, key=lambda value: math.dist(state.origin, value)):
+            if (math.dist(state.origin, point) <= 4.5 * tile and state.allies_near(point, 3.8)
+                    and all(math.dist(point, enemy.position) > 3.3 * tile for enemy in view.enemies)
+                    and state.safe(point, .23)):
+                return _move(action, point, "Recolhendo o cubo com cobertura do trio")
+        if profile.super.aim == "jump" and (landing := _isolated_jump(
+                state, profile.attack, profile.super, return_to_team=True)) is not None:
+            return _super("Finalizando com o Super e caminho de volta ao trio", landing, profile.super)
+    if mode == GEMS and objective is not None and score and score[0] >= 10 and score[0] > score[1]:
+        if objective.gems:
+            ally = max(view.allies, key=lambda fighter: fighter.position[1], default=None)
+            if ally and ally.position[1] >= state.origin[1] + .8 * tile:
+                point = _at_distance(state.origin, ally.position, tile * 2.5)
+                if state.safe(point, .24):
+                    return _move(action, point, "Recuando com as gemas pela faixa coberta")
+        return action
+    if mode == ZONE and objective and objective.zones:
+        target = min(objective.zones, key=lambda point: math.dist(state.origin, point))
+        point = _at_distance(state.origin, target, tile * 2.1)
+        if (math.dist(state.origin, point) >= .75 * tile and state.allies_near(point, 4.0) and state.safe(point, .28)):
+            return _move(action, point, "Retomando a zona com um aliado em alcance")
+        return action
+    if mode == HEIST and objective and objective.enemy_safe and objective.own_safe and score:
+        intruder = any(math.dist(enemy.position, objective.own_safe) <= 3.5 * tile for enemy in view.enemies)
+        target = objective.own_safe if intruder and score[0] <= score[1] + 12 else objective.enemy_safe
+        point = _at_distance(state.origin, target, 2.0 * tile)
+        if (math.dist(state.origin, target) > profile.attack.reach * tile and state.allies_near(point, 4.5)
+                and state.safe(point, .24)):
+            return _move(action, point, "Cobrindo o acesso ao cofre" if target == objective.own_safe else
+                         "Abrindo uma janela ao cofre junto da equipe")
+        return action
+    if mode == BALL and (ball is None or ball.holding or ball.defensive or ball.suppress_combat):
+        return action
+    if not view.enemies or not own.ammo or own.ammo[0] < 1:
+        return action
+    target = min(view.enemies, key=lambda enemy: (enemy.fraction if enemy.fraction is not None else 1.0,
+                                                  math.dist(state.origin, enemy.position)))
+    lead = (mode == BOUNTY and score and score[0] > score[1] and objective.seconds is not None
+            and objective.seconds <= 45)
+    reach = profile.attack.reach
+    if (mode == TRIO and not target.shield and target.health is not None and target.super == "unready"
+            and own.fraction >= .70 and own.ammo[0] >= 1 and math.dist(state.origin, target.position) > reach * tile):
+        point = _at_distance(target.position, state.origin, tile * max(1.3, reach * .76))
+        if (math.dist(state.origin, point) <= 2.6 * tile and state.allies_near(point, 5.5)
+                and state.safe(point, .30) and math.isfinite(forecast(
+                    profile.attack, point, target, own.levels[0], own.ammo[0], tile, state.clear,
+                    horizon=.90, damage_multiplier=own.damage_multiplier).kill_time)):
+            return _move(action, point, "Encurtando com apoio para finalizar")
+    if not state.clear(state.origin, target.position):
+        point = state.angle(target.position, reach=reach, limit=.22 if lead else .29, back=bool(lead))
+        return _move(action, point, "Protegendo a vantagem com cobertura" if lead else
+                     "Abrindo um ângulo de tiro com cobertura")
+    return action
+
+
+def specialize(mode, name, view, action, tile, clear, path_clear, *, ball=None, objective=None, cubes=(), escape=None,
+               include_roster=False):
     name = normalize_brawler_name(name or "")
     retarget_super = action.action == "super" and (mode, name) in RETARGET_SUPER
-    if (mode not in EVENTS or name not in EVENTS[mode].brawlers or not view.own.profiles or action.retreat or escape is not None
+    if (mode not in EVENTS or not view.own.profiles or action.retreat or escape is not None
             or action.action not in {"hold", "attack"} and not retarget_super):
         return action
     profile = view.own.profiles[0]
     state = Position(view, tile, clear, path_clear)
-    if mode == BALL:
-        return _ball(name, state, action, profile, ball)
-    if mode == TRIO:
-        return _trio(name, state, action, profile, cubes)
-    if mode == KNOCKOUT:
-        return _knockout(name, state, action, profile)
-    if objective is None:
-        return action
-    if mode == GEMS:
-        return _gems(name, state, action, profile, objective)
-    if mode == ZONE:
-        return _zone(name, state, action, profile, objective)
-    if mode == BOUNTY:
-        return _bounty(name, state, action, profile, objective)
-    return _heist(name, state, action, profile, objective)
+    result = action
+    if name in EVENTS[mode].brawlers:
+        if mode == BALL:
+            result = _ball(name, state, action, profile, ball)
+        elif mode == TRIO:
+            result = _trio(name, state, action, profile, cubes)
+        elif mode == KNOCKOUT:
+            result = _knockout(name, state, action, profile)
+        elif objective is not None:
+            result = {GEMS: _gems, ZONE: _zone, BOUNTY: _bounty, HEIST: _heist}[mode](
+                name, state, action, profile, objective)
+    if result is action and include_roster:
+        result = _roster_tactics(mode, state, action, profile, ball, objective, cubes)
+    return result

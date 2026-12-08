@@ -1,6 +1,7 @@
 """Allow the paired Telegram chat to answer requests observed by the phone worker."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import threading
 import time
 from uuid import uuid4
@@ -18,6 +19,7 @@ class Approval:
     expires: float
     decision: str | None = None
     room_code: str | None = None
+    subject: str = ""
 
 
 class CollabControl:
@@ -27,6 +29,8 @@ class CollabControl:
         self._pending = None
         self._notice = None
         self._expected_room = None
+        self._team_active = False
+        self._departed = None
         self._status = {"phase": "starting", "notice": "Preparando o lobby do Collab.", "observed_at": None}
 
     def publish(self, phase, notice, *, observed_at=None):
@@ -38,10 +42,15 @@ class CollabControl:
             return "ignore"
         key = (geometry, party, request.key)
         with self._lock:
+            if self._team_active:
+                return "ignore"
             now = time.time()
             if self._pending is None or self._pending.key != key:
+                subject = "|".join(str(field or "").casefold() for field in (
+                    self.tag, self._departed, request.kind, request.tag or request.sender, request.room_code,
+                ))
                 self._pending = Approval(uuid4().hex, key, request.kind, request.brawler, now + APPROVAL_SECONDS,
-                                         room_code=request.room_code)
+                                         room_code=request.room_code, subject=sha256(subject.encode()).hexdigest()[:20])
             pending = self._pending
             if pending.expires <= now or pending.decision == "consumed":
                 return "ignore"
@@ -49,6 +58,13 @@ class CollabControl:
                 result, pending.decision = pending.decision, "consumed"
                 return result
             return None
+
+    def set_team_active(self, active):
+        with self._lock:
+            if self._team_active and not active:
+                self._departed = uuid4().hex
+            self._team_active = active
+            self._pending = None
 
     def clear(self):
         with self._lock:
@@ -96,11 +112,12 @@ class CollabControl:
             detail = dict(self._status)
             if not private:
                 return detail
+            detail["in_team"] = self._team_active
             now = time.time()
             pending = self._pending
-            if pending is not None and pending.decision is None and pending.expires > now:
+            if not self._team_active and pending is not None and pending.decision is None and pending.expires > now:
                 detail["pending"] = {"id": pending.id, "kind": pending.kind, "brawler": pending.brawler,
-                                     "expires_at": pending.expires}
+                                     "expires_at": pending.expires, "subject": pending.subject}
                 if pending.room_code:
                     detail["pending"]["room_code"] = pending.room_code.upper()
             if self._notice is not None and self._notice["expires_at"] > now:

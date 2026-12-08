@@ -1241,7 +1241,7 @@ class Session:
                     or run.stopping_at_lobby or run.finishing_for_battery or not self.available.is_set()):
                 return {}
             current = run.collab_control.status(private=True)
-            return {key: current[key] for key in ("pending", "notification") if key in current} | {
+            return {key: current[key] for key in ("pending", "notification", "in_team") if key in current} | {
                 "revision": self.control_revision()}
 
     def authorize_collab_room(self, payload):

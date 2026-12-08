@@ -81,8 +81,10 @@ class Actor:
 
 class Arena:
     def __init__(self, mode, brawler, tuning, seed, *, frame_delay_ms=125, heldout=False, rival_tuning=None, case=None,
-                 combat_features=(), measure_combat=False):
+                 combat_features=(), measure_combat=False, portfolio=False, coached=False, coach_model=None,
+                 coach_trace=None):
         self.mode, self.tuning, self.rival_tuning = mode, tuning, rival_tuning
+        self.portfolio, self.coached, self.coach_model, self.coach_trace = portfolio, coached, coach_model, coach_trace
         self.rng = rng = Random(seed)
         self.delay = frame_delay_ms
         self.layout = rng.randrange(4) + (4 if heldout else 0)
@@ -94,6 +96,8 @@ class Arena:
                 self.walls += ((420 - opening, goal_y, 60, 24), (480 + opening, goal_y, 60, 24))
         self.bushes = ((275 + 17 * (self.layout % 3), 189, 56, 58), (597, 221 - 12 * (self.layout % 2), 72, 55))
         self.limit = 54 if mode in {KNOCKOUT, TRIO} else 44
+        if portfolio and mode == TRIO:
+            self.limit = 84
         catalog = load_catalog()
         avatar = catalog.get(brawler)
         if avatar is None:
@@ -246,7 +250,7 @@ class Arena:
         return x0 < target[0] < x1 and y0 < target[1] < y1 and _clear(origin, target, self.walls, padding=7)
 
     def gas_radius(self):
-        return 305 - 246 * (self.tick / self.limit) ** 1.55
+        return 305 - (302 if self.portfolio else 246) * (self.tick / self.limit) ** 1.55
 
     def _visible(self, viewer, actor):
         if math.dist(viewer.position, actor.position) < TILE * 2.1 or self.tick - actor.last_hit < 4:
@@ -341,15 +345,31 @@ class Arena:
             own_safe, enemy_safe = ((BLUE_GOAL, RED_GOAL) if actor.side == 0 else (RED_GOAL, BLUE_GOAL))
             objective = Objective(tuple(self.pickups), self.zones, own_safe, enemy_safe, view.score, view.seconds, actor.gems)
             action = team_decision(self.mode, view, objective, TILE, self.projectile, self.passable, tuning=tuning, **timing)
-        if tuning.role_play:
+        coached = self.coached and actor is self.hero
+        if tuning.role_play or coached:
             from circuit_tactics import specialize
 
             def walk(origin, target):
                 return ((self.mode != TRIO or math.dist(target, CENTER) <= self.gas_radius() - 8)
                         and self.passable(origin, target))
 
-            action = specialize(self.mode, actor.profile.name, view, action, TILE, self.projectile, walk,
-                                ball=plan, objective=objective, cubes=cubes, escape=escape)
+            options = {"ball": plan, "objective": objective, "cubes": cubes, "escape": escape}
+            baseline = specialize(self.mode, actor.profile.name, view, action, TILE, self.projectile, walk,
+                                 **options) if tuning.role_play else action
+            if coached:
+                from tactical_policy import MIN_SCORE, eligible, features
+
+                alternative = specialize(self.mode, actor.profile.name, view, action, TILE, self.projectile, walk,
+                                         include_roster=True, **options)
+                protected = bool(plan and (plan.holding or plan.defensive))
+                if alternative != baseline and eligible(self.mode, view, alternative, baseline, TILE, self.projectile,
+                                                        walk, escape=escape, protected=protected):
+                    vector = features(self.mode, view, baseline, alternative, TILE)
+                    if self.coach_trace is not None and self.tick % 3 == 0 and len(self.coach_trace) < 12:
+                        self.coach_trace.append(vector.tolist())
+                    if self.coach_model is None or self.coach_model.score(vector) >= MIN_SCORE:
+                        baseline = alternative
+            action = baseline
         action = self._avoid_area(actor, action, tuning)
         protected = bool(plan and (plan.holding or plan.defensive))
         leaving_area = action.reason == "Saindo de dano em área"
@@ -806,9 +826,11 @@ class Arena:
             self.area_exposure_ms += round(STEP_SECONDS * 1000)
 
     def outcome(self):
+        placement_confirmed = True
         if self.mode == TRIO:
             alive = {actor.side for actor in self.actors if actor.hp > 0}
             placement = self.trio_placement
+            placement_confirmed = placement is not None or alive == {0}
             if placement is None:
                 life = {side: sum(actor.hp / actor.maximum for actor in self.actors if actor.side == side) for side in alive}
                 placement = 1 + sum(life[other] >= life.get(0, 0) for other in alive - {0})
@@ -836,14 +858,15 @@ class Arena:
                        result=result, objective_value=objectives.get(self.mode, 0), combat_shots=self.combat_shots,
                        combat_hits=self.combat_hits, combat_active_ms=motion["observed_ms"] if motion else 0,
                        combat_stalled_ms=motion["stalled_ms"] if motion else 0,
-                       combat_command_ms=motion["command_ms"] if motion else 0)
+                       combat_command_ms=motion["command_ms"] if motion else 0, placement_confirmed=placement_confirmed)
 
 
 def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=None, heldout=False, rival_tuning=None,
-                   case=None, combat_features=(), measure_combat=False):
+                   case=None, combat_features=(), measure_combat=False, portfolio=False, coached=False, coach_model=None,
+                   coach_trace=None):
     settings = {"frame_delay_ms": frame_delay_ms, "heldout": heldout, "case": case}
     teams = None
-    if rival_tuning is not None and not (combat_features or measure_combat):
+    if rival_tuning is not None and not (combat_features or measure_combat or portfolio):
         try:
             teams = make_parallel_env(mode, brawler, tuning, **settings)
             arena = teams.begin(seed)
@@ -851,7 +874,8 @@ def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=
             teams = None
     if teams is None:
         arena = Arena(mode, brawler, tuning, seed, rival_tuning=rival_tuning,
-                      combat_features=combat_features, measure_combat=measure_combat, **settings)
+                      combat_features=combat_features, measure_combat=measure_combat, portfolio=portfolio,
+                      coached=coached, coach_model=coach_model, coach_trace=coach_trace, **settings)
     while not arena.done:
         action = arena.decision() if arena.hero.hp > 0 else Decision("Fora da rodada")
         view = arena.view() if recorder is not None else None

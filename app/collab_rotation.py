@@ -155,7 +155,7 @@ class CollabRotation(UsbRotation):
         self._unknown_party_at = None
         self._checked_room = None
         self.join_until = self.host_seen_at = 0
-        self.control.clear()
+        self.control.set_team_active(False)
         self._proofs.clear()
         self._event_read = None
         self._host_ready_at = None
@@ -275,6 +275,7 @@ class CollabRotation(UsbRotation):
 
     def _authorize_party(self, lobby, frame):
         self.party = uuid4().hex
+        self.control.set_team_active(True)
         self.team_code = lobby.code or self.vision.room_code(self._image(frame))
         self._host_side = lobby.host_side or self.vision.crowned_neighbor(self._image(frame))
         self._host_label = TeamVision.host_signature(self._image(frame), self._host_side) if self._host_side else None

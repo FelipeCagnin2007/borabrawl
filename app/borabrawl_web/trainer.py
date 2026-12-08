@@ -90,6 +90,16 @@ class TrainingClient:
                          **results.get(f"{event['mode']}/{brawler}", {})}
                         for event in plan["events"] for brawler in event["brawlers"]],
         }
+        from mode_training import campaign, directory
+
+        if mode_run := campaign(self.path):
+            folder = directory(self.path)
+            simulation = read_json(folder / "simulation.json", {}) or {}
+            device = read_json(folder / "device.json", {}) or {}
+            status["all_modes"] = {**device, "id": mode_run["id"], "simulated": len(simulation.get("coverage", {})),
+                                   "simulation_total": simulation.get("total", 0), "model": simulation.get("model"),
+                                   "simulation_rate": simulation.get("simulations_per_hour"),
+                                   "focus": simulation.get("focus"), "simulations": simulation.get("matches", 0)}
         status["device_versions"] = sorted(path.stem for path in (self.path / "device_versions").glob("*.json")
                                            if path.stem != status["device_policy"])
         version = status.get("field_offer")

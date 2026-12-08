@@ -180,9 +180,14 @@ class PrestigeRanking:
         own = [r for r in history if (r.get("prestige_account") or r.get("trophy_account")) == account
                and normalize_brawler_name(r.get("brawler") or "") == brawler
                and (r.get("profile") == "prestige" or r.get("trophy_adjusts") or r.get("reconciles_attempt"))
-               and not r.get("trial")]
+               and not r.get("trial") and (r.get("mode_training") or {}).get("stage") != "trial"]
         self.attempts = reconciled_matches(own)
         self.rows = [r for r in self.attempts if r["confirmed"]]
+        changes = sorted(row["prestige_navigation"]["event_seconds"] for row in own[-160:]
+                         if (row.get("prestige_navigation") or {}).get("route") == "event_switch"
+                         and type(row["prestige_navigation"].get("event_seconds")) in (int, float)
+                         and 0 <= row["prestige_navigation"]["event_seconds"] <= 90)
+        self.switch_seconds = changes[len(changes) // 2] if changes else 0
         self.queue_cost = defaultdict(float)
         seen_failures = set()
         for row in own:
@@ -251,6 +256,7 @@ class PrestigeRanking:
                 payouts[row["result"]].append(row["observed_delta"])
         balance = elapsed = observed_elapsed = observed_balance = 0
         verified = comparable = 0
+        sessions = set()
         for row in rows:
             seconds = row.get("prestige_cycle_seconds") or _match_seconds(row)
             if type(seconds) not in (int, float) or not 5 <= seconds <= 600:
@@ -260,6 +266,8 @@ class PrestigeRanking:
             if type(delta) is int and -100 <= delta <= 100:
                 verified += 1
                 comparable += self._same_band(row)
+                if self._same_band(row):
+                    sessions.add(row.get("session") or int(row.get("completed_at", 0)) // 3600)
                 observed_elapsed += seconds
                 observed_balance += delta
             elif type(delta) is int:
@@ -274,7 +282,9 @@ class PrestigeRanking:
             "rate": round(3600 * balance / (elapsed + failed_seconds), 1) if elapsed else None,
             "observed_balance": observed_balance if verified else None, "verified": verified, "matches": len(rows),
             "observed_rate": round(3600 * observed_balance / observed_elapsed, 1) if observed_elapsed else None,
-            "established": comparable >= 8 and verified >= .6 * len(rows),
+            "sessions": len(sessions),
+            "cycle_seconds": round(observed_elapsed / verified, 1) if verified else None,
+            "established": comparable >= 12 and len(sessions) >= 2 and verified >= .6 * len(rows),
         }
 
     def order(self, current=None, *, explore=False, blocked=()):
@@ -298,9 +308,11 @@ class PrestigeRanking:
                 and (current not in self.bad) == (leader not in self.bad)):
             best = self.details[leader]
             current_rate = self.details[current]["rate"]
+            horizon = 3 * (best.get("cycle_seconds") or 120)
+            adjusted = best["rate"] * horizon / (horizon + self.switch_seconds) if best["rate"] is not None else None
             if current_rate is not None and (best["rate"] is None
-                    or (current_rate >= 0 and not best["established"])
-                    or best["rate"] - current_rate < max(10, .15 * abs(current_rate))):
+                    or (current_rate >= 0 and best["verified"] < 8)
+                    or adjusted - current_rate < max(10, .15 * abs(current_rate))):
                 modes.remove(current)
                 modes.insert(0, current)
         available = [mode for mode in modes if mode not in blocked]

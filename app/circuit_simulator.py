@@ -51,6 +51,7 @@ class Outcome:
     combat_active_ms: int = 0
     combat_stalled_ms: int = 0
     combat_command_ms: int = 0
+    placement_confirmed: bool = True
 
     @property
     def score(self):

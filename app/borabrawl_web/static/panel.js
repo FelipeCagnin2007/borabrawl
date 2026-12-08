@@ -45,6 +45,9 @@ let dirty = false;
 let busy = false;
 let online = false;
 let activeTab = 'gameplay';
+let decisionSocket;
+let decisionTimer;
+let decisionVisible = true;
 let videoMode = localStorage.getItem('borabrawl-video') || 'open';
 let socket;
 let frame;
@@ -680,6 +683,7 @@ function renderTraining() {
   const custom = training.plan?.kind === 'custom';
   const arena = custom ? training.custom || {} : training;
   renderTrainingPlan(training, running);
+  renderAllModeTraining(training.all_modes);
   ui['start-training'].disabled = !online || busy || running || trainingDirty;
   ui['pause-training'].disabled = !online || busy || !running;
   ui['pause-training'].textContent = training.phase === 'paused' || training.manually_paused ? 'Retomar treino' : 'Pausar treino';
@@ -756,6 +760,40 @@ function renderTraining() {
   ui['impact-note'].textContent = 'Amostras com treino ' + value(impact.with_training?.samples || 0)
     + ' · sem treino ' + value(impact.without_training?.samples || 0);
 }
+
+function renderAllModeTraining(program) {
+  ui['all-mode-training'].hidden = !program;
+  if (!program) return;
+  displayMetrics(ui['all-mode-totals'], [
+    ['Simulados', value(program.simulated) + ' / ' + value(program.simulation_total || program.total)],
+    ['No Samsung', value(program.covered || 0) + ' / ' + value(program.total || program.simulation_total)],
+    ['Simulações/h', value(program.simulation_rate)],
+    ['Modelo em treino', program.model?.version ? short(program.model.version) : 'Coletando evidências'],
+  ]);
+  ui['all-mode-coverage'].replaceChildren(...(program.modes || []).map(row => tableRow(
+    modeName(row.mode), value(row.tested) + ' / ' + value(row.total), value(row.verified)
+  )));
+  const history = Object.entries(program.returns || {}).map(([key, row]) => {
+    const [mode, brawler] = key.split('/');
+    return {...row, mode, brawler};
+  });
+  const names = [...new Set(history.map(row => row.brawler))].sort();
+  const picker = ui['all-mode-brawler'];
+  const name = picker.value;
+  if (picker.dataset.portfolioOptions !== JSON.stringify(names)) {
+    options(picker, [['', 'Todos os brawlers'], ...names.map(key => [key, brawlerName(key)])], name);
+    picker.dataset.portfolioOptions = JSON.stringify(names);
+  }
+  const rows = history.filter(row => !picker.value || picker.value === row.brawler).sort((a, b) =>
+    Number(b.established) - Number(a.established) || b.rate - a.rate || b.matches - a.matches);
+  ui['all-mode-returns'].replaceChildren(...rows.slice(0, 24).map(row => tableRow(
+    brawlerName(row.brawler), modeName(row.mode), value(row.matches),
+    (row.rate > 0 ? '+' : '') + value(row.rate) + (row.established ? '' : ' · em avaliação'),
+    row.best_map ? row.best_map.map + ' · ' + signed(row.best_map.rate) + '/h' : '—'
+  )));
+}
+
+ui['all-mode-brawler'].addEventListener('change', () => renderAllModeTraining(status.circuit?.training?.all_modes));
 
 function renderBotHealth(health) {
   ui['bot-health'].hidden = !health;
@@ -1040,6 +1078,7 @@ function stopVideo() {
 }
 
 function syncVideo() {
+  syncDecisions();
   const viewport = ui['video-viewport'];
   ui['gameplay-grid'].dataset.video = videoMode;
   viewport.hidden = videoMode === 'closed';
@@ -1052,6 +1091,101 @@ function syncVideo() {
   if (socket && socket.view === wanted) return;
   stopVideo();
   if (wanted) connectVideo(wanted);
+}
+
+function drawDecision(data) {
+  const map = ui['decision-chart'];
+  const ctx = map.getContext('2d');
+  const w = map.width, h = map.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#f0eafa';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = '#d5cfdf';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < w; x += w / 12) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+  for (let y = 0; y < h; y += h / 7) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+  ctx.stroke();
+  ui['decision-state'].textContent = data ? modeName(data.mode) + ' · ' + brawlerName(data.brawler) : 'Aguardando partida';
+  ui['decision-action'].textContent = data?.action || 'A próxima decisão aparece durante a partida.';
+  ui['decision-suggested'].textContent = data?.model && data.suggestion
+    ? (data.evaluation ? 'Modelo em campo · ' : 'Modelo em observação · ') + data.suggestion : '';
+  ui['decision-meta'].textContent = data ? [
+    data.blocked ? 'Linha bloqueada ou incerta' : null,
+    data.executed ? 'Gesto enviado' : null,
+    Number.isFinite(data.latency_ms) ? data.latency_ms + ' ms de latência' : null,
+    data.model ? 'Rede ' + short(data.model) : null,
+  ].filter(Boolean).join(' · ') : '';
+  ui['decision-options'].replaceChildren(...(data?.options || []).map((option, index) => {
+    const item = node('li');
+    item.append(node('span', option.action));
+    if (Number.isFinite(option.score)) {
+      const score = node('meter');
+      score.min = 0;
+      score.max = 1;
+      score.value = option.score;
+      score.setAttribute('aria-label', 'Pontuação da opção ' + (index + 1));
+      item.append(score, node('span', Math.round(option.score * 100) + '%', 'decision-score'));
+    }
+    return item;
+  }));
+  if (!data?.own) return;
+  const to = ([x, y]) => [Math.max(0, Math.min(w, x * w)), Math.max(0, Math.min(h, y * h))];
+  const dot = (p, color, radius, ring = false) => {
+    const [x, y] = to(p);
+    ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    if (ring) ctx.stroke(); else ctx.fill();
+  };
+  const line = (p, color, dashed) => {
+    if (!p) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(dashed ? [5, 4] : []);
+    ctx.beginPath(); ctx.moveTo(...to(data.own)); ctx.lineTo(...to(p)); ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  line(data.move, '#633baf', false);
+  line(data.target, data.blocked ? '#7d4a0a' : '#a51232', true);
+  (data.allies || []).forEach(p => dot(p, '#286a1b', 5));
+  (data.enemies || []).forEach(p => dot(p, '#a51232', 5));
+  dot(data.own, '#633baf', 7);
+  if (data.target) dot(data.target, '#a51232', 10, true);
+  if (data.move) dot(data.move, '#633baf', 4, true);
+}
+
+function syncDecisions() {
+  const wanted = activeTab === 'gameplay' && !document.hidden && decisionVisible && ui['decision-monitor'].open;
+  clearTimeout(decisionTimer);
+  if (!wanted) {
+    const old = decisionSocket;
+    decisionSocket = undefined;
+    old?.close();
+    return;
+  }
+  if (decisionSocket) return;
+  const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const channel = new WebSocket(protocol + location.host + '/ws?view=decisions');
+  decisionSocket = channel;
+  channel.addEventListener('message', event => {
+    if (decisionSocket !== channel || typeof event.data !== 'string') return;
+    try { drawDecision(JSON.parse(event.data).decision); } catch {}
+  });
+  channel.addEventListener('close', () => {
+    if (decisionSocket !== channel) return;
+    decisionSocket = undefined;
+    drawDecision(null);
+    decisionTimer = setTimeout(syncDecisions, 1800);
+  });
+}
+
+ui['decision-monitor'].addEventListener('toggle', syncDecisions);
+if ('IntersectionObserver' in window) {
+  new IntersectionObserver(entries => {
+    decisionVisible = entries[0].isIntersecting;
+    syncDecisions();
+  }).observe(ui['decision-monitor']);
 }
 
 async function paint(buffer, connection) {

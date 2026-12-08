@@ -159,12 +159,14 @@ class EpisodeRecorder:
                 "rewards": rewards, "terminations": terminations, "truncations": truncations,
                 "infos": infos}
 
-    def save(self, path, metadata, *, won=False, confirmed=False, combat_trace=None):
+    def save(self, path, metadata, *, won=False, confirmed=False, combat_trace=None, tactical_samples=()):
         payload = self.payload(metadata, won=won, confirmed=confirmed)
         if payload is None:
             return False
         if combat_trace is not None:
             payload["combat_trace"] = combat_trace
+        if tactical_samples:
+            payload["tactical_samples"] = list(tactical_samples)
         save_json(path, payload)
         previous = sorted(path.parent.glob("*.json"), key=lambda item: item.stat().st_mtime_ns)
         for older in previous[:-128]:

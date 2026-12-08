@@ -16,6 +16,11 @@ CLIPS = {
     HEIST: (_SEMI + "100s", "O corredor de ataque ao cofre concentra a pressão", "torneio"),
 }
 _EDGAR = "https://www.youtube.com/watch?v=8_4JChSCPG4"
+WORLD_FINAL = "https://www.youtube.com/watch?v=CEEFBI6bI5w"
+WORLD_MAPS = {
+    GEMS: "Hard Rock Mine", BALL: "Pinhole Punt", BOUNTY: "Layer Cake",
+    ZONE: "Open Business", KNOCKOUT: "Out in the Open", HEIST: "Safe Zone",
+}
 
 
 def role_opening(mode, brawler):
@@ -86,3 +91,35 @@ def role_opening(mode, brawler):
                          for index, point in enumerate(enemies)),
         **extras,
     }
+
+
+def practice_openings(mode, brawler):
+    """Synthetic variations of the annotated situation for the search split."""
+    original = role_opening(mode, brawler)
+    position, _, ammo, charged = original["own"][0]
+    routes = (
+        ("abertura", 0, .85, ammo, charged, (0, 0)),
+        ("disputa-lateral", 5, .82, 2, True, (-13, 4)),
+        ("vantagem", 16, .72, 2, False, (18, -6)),
+        ("desvantagem", 20, .59, 1, False, (-25, 10)),
+        ("retomada", 25, .80, 3, True, (17, 16)),
+        ("fim", 36, .64, 1, True, (0, -16)),
+    )
+    cases = []
+    for phase, elapsed, health, cartridges, ready, (dx, dy) in routes:
+        case = {**original, "scenario": f"{mode}/{brawler}/{phase}", "elapsed": elapsed,
+                "own": (((position[0] + dx, position[1] + dy), health, cartridges, ready),),
+                "world_final": WORLD_FINAL if mode in WORLD_MAPS else None, "world_map": WORLD_MAPS.get(mode)}
+        if mode == TRIO:
+            case["absent_teams"] = (2, 3) if phase == "fim" else (3,) if elapsed >= 20 else ()
+        if phase == "desvantagem":
+            if "score" in case:
+                case["score"] = tuple(reversed(case["score"]))
+            if "safes" in case:
+                case["safes"] = (.39, .67)
+        if phase == "abertura":
+            case.pop("carrier", None)
+            case.pop("ally_gems", None)
+            case.pop("area", None)
+        cases.append(case)
+    return tuple(cases)

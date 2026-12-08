@@ -1,6 +1,8 @@
 """Archive the circuit's policies and de-identified training evidence."""
 
 import argparse
+import base64
+import binascii
 import gzip
 from hashlib import sha256
 import json
@@ -17,6 +19,8 @@ STATE_FILES = frozenset({
     "round.json", "policy.json", "device_policy.json", "training.json", "certification.json", "lobby_timings.json",
     "automatic_trial.json", "field_watch.json",
     "extras/training.json", "extras/overrides.json", "custom/plan.json", "custom/training.json",
+    "all-modes/campaign.json", "all-modes/simulation.json", "all-modes/device.json",
+    "all-modes/examples.json", "all-modes/champions.json", "all-modes/field-decisions.json",
 })
 HISTORY_FILES = {
     "cycles": r"\d+\.json", "extras/cycles": r"\d+\.json", "extras/archives": r"cycle-\d+\.json",
@@ -24,9 +28,12 @@ HISTORY_FILES = {
     "versions": r"[a-f0-9]{20}\.json", "device_versions": r"[a-f0-9]{20}\.json",
     "field_offers": r"[a-f0-9]{20}\.json", "field_checks": r"[a-f0-9]{20}\.json",
     "episodes": r"[a-f0-9]{32}\.json",
+    "all-modes/candidates": r"[a-z0-9-]+--[a-z0-9]+\.json",
+    "all-modes/offers": r"[a-f0-9]{20}\.json",
 }
+MODEL_FILE = re.compile(r"all-modes/models/([a-f0-9]{20})\.npz")
 ROUND_ID = re.compile(r"(?:circuit-top3-)?\d{8}T\d{6}Z(?:-[a-f0-9]{8})?")
-EPISODE_FIELDS = ("schema", "observations", "actions", "rewards", "terminations", "truncations", "infos")
+EPISODE_FIELDS = ("schema", "observations", "actions", "rewards", "terminations", "truncations", "infos", "tactical_samples")
 EPISODE_METADATA = (
     "source", "mode", "brawler", "map_id", "strategy", "game_build", "loadout", "catalog",
     "statistics_confirmed", "session", "training_round", "map", "result", "trophies_observed", "trophy_delta",
@@ -40,6 +47,7 @@ MATCH_FIELDS = (
     "skin", "source", "started", "started_at", "started_trophies", "statistics", "statistics_confirmed", "strategy",
     "supers", "objective_metrics", "training_round", "trophies", "trophies_observed", "trophy_delta", "tuning", "useful_actions",
     "validation", "venue", "verified_start", "win_streak", "trial", "boundary", "reconciles_attempt", "trophy_adjusts",
+    "mode_training", "prestige_cycle_seconds", "prestige_choice", "prestige_trophies_before", "profile",
 )
 
 
@@ -75,7 +83,7 @@ def _read_bundle(path):
 
 def _files(state, previous, *, current):
     # Keep previously published samples after the local retention window expires.
-    files = {key: data for key, data in previous.items() if _history_file(key)}
+    files = {key: data for key, data in previous.items() if _history_file(key) or MODEL_FILE.fullmatch(key)}
     report = read_json(state / "training.json", {})
     if report:
         files["training.json"] = report
@@ -83,6 +91,15 @@ def _files(state, previous, *, current):
         path = state / key
         if not path.is_symlink() and (data := read_json(path)) is not None:
             files[key] = data
+    model_dir = state / "all-modes/models"
+    if not model_dir.is_symlink():
+        for path in model_dir.glob("*.npz"):
+            key = path.relative_to(state).as_posix()
+            match = MODEL_FILE.fullmatch(key)
+            if match and not path.is_symlink() and path.stat().st_size <= 65536:
+                raw = path.read_bytes()
+                if sha256(raw).hexdigest()[:20] == match[1]:
+                    files[key] = base64.b64encode(raw).decode("ascii")
     last_cycle = {"cycles": report.get("cycle"), "extras/cycles": files.get("extras/training.json", {}).get("cycle"),
                   "custom/cycles": files.get("custom/training.json", {}).get("cycle")}
     for directory in HISTORY_FILES:
@@ -144,6 +161,8 @@ def _archive(root, destination, round_info, *, current):
         "field_offers": sum(key.startswith("field_offers/") for key in files),
         "device_policy": revision(files["device_policy.json"]) if "device_policy.json" in files else None,
         "simulation_policy": revision(files["policy.json"]) if "policy.json" in files else None,
+        "mode_coverage": files.get("all-modes/device.json", {}).get("covered", 0),
+        "tactical_models": sum(MODEL_FILE.fullmatch(key) is not None for key in files),
     }
 
 
@@ -174,13 +193,24 @@ def restore_checkpoint(bundle, destination):
         raise ValueError("Restaure a rodada em um diretório vazio.")
     data = _read_bundle(Path(bundle))
     files = data["files"]
-    if any(key not in STATE_FILES and not _history_file(key) for key in files):
+    if any(key not in STATE_FILES and not _history_file(key) and not MODEL_FILE.fullmatch(key) for key in files):
         raise ValueError("O checkpoint contém um caminho de treinamento inválido.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as scratch:
         staged = Path(scratch) / "round"
         for key, artifact in files.items():
-            save_json(staged / "data/circuit" / key, artifact)
+            path = staged / "data/circuit" / key
+            match = MODEL_FILE.fullmatch(key)
+            if match:
+                try:
+                    model = base64.b64decode(artifact, validate=True)
+                except (binascii.Error, TypeError, ValueError) as error:
+                    raise ValueError("Checkpoint contém pesos táticos inválidos.") from error
+                if len(model) > 65536 or sha256(model).hexdigest()[:20] != match[1]:
+                    raise ValueError("Checkpoint contém pesos táticos inválidos.")
+                _write_bytes(path, model)
+            else:
+                save_json(path, artifact)
         matches = "".join(encode(row) + "\n" for row in data["matches"])
         _write_bytes(staged / "logs/gameplay_matches.jsonl", matches.encode())
         staged.replace(destination)

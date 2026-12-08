@@ -295,7 +295,37 @@ class Panel:
                 await asyncio.to_thread(self.session.controller.release_manual)
                 self._touch_owner = None
 
+    async def send_decisions(self, ws):
+        last = object()
+        try:
+            while not ws.closed:
+                run = getattr(self.session, "run", None)
+                decision = getattr(run, "gameplay", {}).get("decision")
+                if (getattr(run, "game_state", None) != "match" or getattr(run, "phase", None) != "running"
+                        or not decision or time.time() - decision["at"] > 1.2):
+                    decision = None
+                if decision is not last:
+                    await asyncio.wait_for(ws.send_json({"decision": decision}), timeout=2)
+                    last = decision
+                await asyncio.sleep(.25)
+        except (ConnectionError, TimeoutError):
+            await ws.close()
+
     async def websocket(self, request):
+        if request.query.get("view") == "decisions":
+            ws = web.WebSocketResponse(heartbeat=6, max_msg_size=256)
+            await ws.prepare(request)
+            self.viewers.add(ws)
+            sender = asyncio.create_task(self.send_decisions(ws))
+            try:
+                async for _ in ws:
+                    pass
+            finally:
+                sender.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sender
+                self.viewers.discard(ws)
+            return ws
         game_only = request.query.get("source") == "game"
         timestamps = game_only and request.query.get("timestamps") == "1"
         shorts = game_only and request.query.get("shorts") == "1"

@@ -23,6 +23,10 @@ from validation_campaign import ValidationCampaign
 
 
 class UsbRotation:
+    mode_program = None
+    mode_trial = None
+    mode_coach = None
+    last_decision = None
     collab = False
     circuit = False
     custom = False
@@ -47,6 +51,10 @@ class UsbRotation:
         self.validating = getattr(runtime, "validation", False) is True
         self.circuit = bool(getattr(runtime, "circuit_venue", None))
         self.state = getattr(runtime, "training_state", None)
+        if self.state is not None:
+            from mode_training import campaign
+
+            self.mode_program = campaign(self.state)
         self.round = getattr(runtime, "training_round", None)
         self.prestige = getattr(runtime, "prestige", None)
         self.prestige_adaptive = self.prestige is not None and os.getenv("BORABRAWL_PRESTIGE_LEGACY") != "1"
@@ -129,6 +137,10 @@ class UsbRotation:
     def observe_combat(self, adaptive, frame):
         if self.in_flight is None or adaptive.last_phone_frame is not frame:
             return
+        decision = getattr(adaptive, "tactical_snapshot", None)
+        if decision is not None and decision is not self.last_decision:
+            self.last_decision = decision
+            self.publish(decision=decision)
         if getattr(self.runtime, "game_state", None) == "match" and (shorts := getattr(self.runtime, "shorts_match", None)) is not None:
             shorts.observe(adaptive, frame.timestamp)
         if (self.circuit or self.custom or self.prestige is not None or self.collab) and frame.timestamp >= self.next_reaction_report:
@@ -463,6 +475,11 @@ class UsbRotation:
                                               prestige_strategy=PRESTIGE_STRATEGY)
                     self.queue_attempt["prestige_navigation"] = ({"route": "replay"} if replay else
                                                                  self.prestige_navigation or {"route": "lobby"})
+                if self.mode_program:
+                    self.queue_attempt["mode_training"] = (dict(self.mode_trial[0]) if self.mode_trial else
+                        {"generation": self.mode_program["id"], "stage": "farm", "arm": "reference"})
+                    if self.mode_coach and not self.mode_trial:
+                        self.queue_attempt["mode_training"]["active_version"] = self.mode_coach["version"]
             if self.state is not None:
                 from circuit_campaign import engine_revision
                 from circuit_policy import revision
@@ -517,8 +534,16 @@ class UsbRotation:
             self.prestige_roster_check_at = time.monotonic() + self.prestige_roster_refresh_seconds
             # The inventory scan may have taken long enough to invalidate lobby evidence.
             return False
+        self.mode_trial = None
+        if self.mode_program and self._launch_mode_probe(now):
+            return True
         name = self.prestige.next_brawler()
         if name is None:
+            if self.mode_program:
+                self.try_after = now + 8
+                self.publish(prestige=self.prestige.summary(),
+                             notice="Prestígio 1 concluído. Aguardando uma partida de validação na rotação.")
+                return False
             self.publish(prestige=self.prestige.summary(), notice="Prestígio 1 confirmado em todo o elenco.")
             self.runtime.request_stop()
             return False
@@ -593,6 +618,56 @@ class UsbRotation:
             runtime_log.log_info("prestige", f"Lobby · brawler {self.prestige_navigation['brawler_seconds']:.2f}s · "
                                             f"evento {self.prestige_navigation['event_seconds']:.2f}s")
         return self._launch(MatchSlot(name, event.mode), event, replay=False)
+
+    def _launch_mode_probe(self, now):
+        from mode_training import next_probe
+
+        visible = self._visible_prestige_event()
+        if visible is None:
+            return False
+        rows = {normalize_brawler_name(row["brawler"]): row for row in self.stage.brawlers_pick_data}
+        names = tuple(name for name in getattr(self.prestige, "roster", ()) or rows
+                      if name in rows and now >= self.brawler_retry.get(name, 0))
+        if not names:
+            return False
+        farm = self.prestige.next_brawler()
+        balance = self.prestige.progress(farm).get("trophies") if farm else None
+        if type(balance) is int and balance >= PRESTIGE_TROPHIES - 40:
+            return False
+        allowed = {mode for mode in self.schedule.modes if mode == visible.mode or now >= self.mode_retry.get(mode, 0)}
+        probe = next_probe(self.state, self.review.rows, names, allowed, visible.mode,
+                           build=self.controller.game_build, farming=farm is not None)
+        if probe is None:
+            return False
+        allowed_now = getattr(self.runtime, "field_trials_allowed", None)
+        if not callable(allowed_now) or not allowed_now() or self.runtime.stopping_at_lobby or self.interrupted():
+            return False
+        slot, info, option = probe
+        event_at = time.monotonic()
+        event = self._verified_event(slot.mode, (slot.mode,), order=(slot.mode,), current=visible)
+        if event is None or self.interrupted():
+            return False
+        selection_at = time.monotonic()
+        changed = self.worker.active_lobby_brawler != slot.brawler
+        if not self._verify_brawler(rows[slot.brawler], slot) or not allowed_now():
+            return False
+        observed = self.lobby_trophies
+        if observed and observed[0] == slot.brawler:
+            self.prestige.observe(slot.brawler, observed[1], self.worker.lobby_automator.last_verified_prestige)
+        if option and option.get("model"):
+            from mode_training import directory
+            from tactical_policy import load_model
+
+            model = load_model(directory(self.state) / "models" / f"{option['model']}.npz")
+            if model is None or model.version != option["model"]:
+                return False
+        self.prestige_choice = "test"
+        self.prestige_navigation = {"route": "mode_validation", "brawler_selected": changed,
+                                    "brawler_seconds": round(time.monotonic() - selection_at, 3),
+                                    "event_seconds": round(selection_at - event_at, 3)}
+        self.mode_trial = info, option
+        self.publish(notice=f"Validação dos modos · {slot.brawler} · {slot.mode}.")
+        return self._launch(slot, event, replay=False)
 
     def _prestige_ranking(self, name):
         now = time.time()
@@ -893,14 +968,48 @@ class UsbRotation:
                                                  combat_features=self.match_features)
         elif self.state is not None:
             from circuit_field import active_policy
-            from circuit_policy import effective, revision
+            from circuit_policy import Tuning, effective, read_json, revision
 
             current = active_policy(self.state)
             self.policy_revision = revision(current)
             self.circuit_tuning = effective(current, slot.mode, slot.brawler)
+            self.mode_coach = None
+            model = None
+            if self.mode_program:
+                from mode_training import champion, directory
+                from tactical_policy import load_model
+
+                observed = self.lobby_trophies
+                total = observed[1] if observed and observed[0] == slot.brawler else None
+                if total is None and replay and self.prestige:
+                    total = self.prestige.progress(slot.brawler).get("trophies")
+                self.mode_coach = (self.mode_trial[1] if self.mode_trial and self.mode_trial[0]["arm"] == "candidate" else
+                                   champion(self.state, slot.mode, slot.brawler, self.controller.game_build, event,
+                                            total, self.controller.brawler_power_level) if not self.mode_trial else None)
+                if self.mode_trial and self.mode_trial[1] and self.mode_trial[0]["arm"] == "reference":
+                    self.circuit_tuning = Tuning(**self.mode_trial[1]["reference_tuning"])
+                models = directory(self.state) / "models"
+                if self.mode_coach:
+                    version = self.mode_coach.get("model")
+                    if version:
+                        model = load_model(models / f"{version}.npz")
+                        if model is None or model.version != version:
+                            self.mode_coach = None
+                    if self.mode_coach:
+                        self.circuit_tuning = Tuning(**self.mode_coach["tuning"])
+                        self.policy_revision = self.mode_coach["version"]
+                if self.mode_coach is None:
+                    report = read_json(directory(self.state) / "simulation.json", {}) or {}
+                    version = (report.get("model") or {}).get("version")
+                    model = load_model(models / f"{version}.npz") if version else None
             self.match_features = enabled_features(self.state, slot)
             self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler,
                                                  tuning=self.circuit_tuning, combat_features=self.match_features)
+            if self.mode_program:
+                self.worker.Play.adaptive_ball.configure_coaching(
+                    model, enabled=self.mode_coach is not None,
+                    version=self.mode_coach["version"] if self.mode_coach else None,
+                )
         else:
             self.worker.Play.configure_usb_match(slot.mode, policy, script, brawler=slot.brawler)
         self.controller.configure_match_attack(slot.mode, slot.brawler, policy)
@@ -934,12 +1043,14 @@ class UsbRotation:
         self.result_image = None
         self.result_recognized_at = None
         self.replayed = replay
+        self.last_decision = None
         if self.prestige is not None:
             self.prestige_replays = self.prestige_replays + 1 if replay else 0
             self.prestige_replay_result = None
         self.worker.match_launch_pending = True
         next_match = self.campaign.results[slot]["current"] if self.campaign else self.schedule.completed[slot]
         self.publish(mode=slot.mode, brawler=slot.brawler, map=event.map_name, policy=policy, notice="", reaction_live=None,
+                     decision=None,
                      block=next_match + 1, review=self.review.summary(slot.mode))
         command = "Jogar de novo" if replay else "Pronto" if self.collab else "Jogar"
         runtime_log.log_info("queue", f"{slot.brawler} · {slot.mode} · {command}")
@@ -1105,7 +1216,8 @@ class UsbRotation:
                 episode_file = state / "episodes" / f"{entry['attempt_id']}.json"
                 adaptive.circuit_episode.save(episode_file, {"source": "device", **metadata},
                                               won=won(slot.mode, entry["result"]), confirmed=True,
-                                              combat_trace=adaptive.combat_trace.payload() if adaptive.combat_trace else None)
+                                              combat_trace=adaptive.combat_trace.payload() if adaptive.combat_trace else None,
+                                              tactical_samples=getattr(adaptive, "tactical_samples", ()))
             self.publish(last_result=entry["result"], last_trophies=entry["trophy_delta"],
                          last_attempt=entry["attempt_id"], review=summary)
             delta = entry.get("trophy_delta")
@@ -1169,7 +1281,7 @@ class UsbRotation:
         return self._launch(slot, self.event, replay=True)
 
     def _play_again_prestige(self, slot, entry):
-        if (self.interrupted() or self.runtime.stopping_at_lobby
+        if (self.mode_trial or self.interrupted() or self.runtime.stopping_at_lobby
                 or self.stage.validation_roster_changed or self.stage.last_match_crossed_1000
                 or self.stage.requires_brawler_reselection(slot.brawler)
                 or self.manual_epoch != self.runtime.manual_epoch

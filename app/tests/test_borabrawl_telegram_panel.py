@@ -42,6 +42,35 @@ class TelegramPanelTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Live: ativo", self.bot.send.call_args.args[0])
         self.bot.ensure_panel.assert_not_awaited()
 
+    async def test_menu_navigation_edits_the_message(self):
+        del self.bot.send
+        self.bot.status = AsyncMock(return_value={"profile": "prestige", "phase": "running"})
+        self.message["message_id"] = 84
+        await self.bot.handle(self.callback("menu"))
+        method, payload = self.bot.telegram.call_args.args
+        self.assertEqual(method, "editMessageText")
+        self.assertEqual(payload["message_id"], 84)
+        self.assertIn("Prestígio", payload["text"])
+
+    async def test_same_team_approval_does_not_send_again_after_restart(self):
+        from circuit_policy import save_json
+
+        save_json(self.bot.config / "telegram.json", self.bot.pair)
+        request = {"id": "a", "kind": "party", "subject": "same-room", "expires_at": time.time() + 25}
+        self.bot.panel = AsyncMock(return_value={"pending": request, "revision": "first"})
+        self.bot.send.return_value = {"message_id": 123}
+        await self.bot.notify_collab()
+        self.bot.send.assert_awaited_once()
+        self.bot.collab_sent.clear()
+        self.bot.panel.return_value = {"pending": {**request, "id": "b"}, "revision": "second"}
+        await self.bot.notify_collab()
+        self.bot.send.assert_awaited_once()
+        self.assertIn("b", self.bot.collab_sent)
+        self.bot.panel.return_value["in_team"] = True
+        await self.bot.notify_collab()
+        self.bot.send.assert_awaited_once()
+        self.assertEqual(self.bot.telegram.call_args.args[1]["reply_markup"], {"inline_keyboard": []})
+
     async def test_cold_start_and_battery_wait(self):
         self.bot.signature = AsyncMock(return_value=None)
         self.bot.status = AsyncMock(return_value={"offline": True})
