@@ -15,7 +15,9 @@ from circuit_review import calibration_rows, holdout, replay_openings
 from circuit_rules import EVENTS, TRIO
 from circuit_scenarios import practice_openings
 from gameplay_review import read_records
-from mode_training import DEFAULT_SAMPLES, best_returns, campaign, directory, finish_review, pair_key, roster, start
+from mode_training import (
+    DEFAULT_SAMPLES, PORTFOLIO_ARENA, best_returns, campaign, directory, finish_review, pair_key, roster, start,
+)
 from tactical_policy import FEATURES, load_model, train_model
 
 
@@ -106,6 +108,8 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     if not names:
         return None
     saved = read_json(folder / "simulation.json", {}) or {}
+    if saved.get("arena") != PORTFOLIO_ARENA:
+        saved = {}
     cycle = saved.get("cycle", 0) + 1
     coverage = saved.get("coverage", {})
     history = read_records(history_path) if history_path and history_path.exists() else []
@@ -125,7 +129,7 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     run = partial(_pair, mode=mode, brawler=name, reference=reference, candidate=candidate, model=None)
     batches = list(map(run, search))
     examples_path = folder / "examples.json"
-    examples = read_json(examples_path, []) or []
+    examples = (read_json(examples_path, []) or []) if saved else []
     for seed, before, after, trace in batches:
         gain = after.score - before.score
         if gain and after.placement_confirmed and before.placement_confirmed:
@@ -144,23 +148,23 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     baseline = _stats([before for _, before, _, _ in tests])
     proposed = _stats([after for _, _, after, _ in tests])
     passes = samples >= DEFAULT_SAMPLES and _offered(baseline, proposed, mode)
-    payload = {"slot": key, "tuning": vars(candidate), "model": model.version if model else None,
+    payload = {"slot": key, "arena": PORTFOLIO_ARENA, "tuning": vars(candidate), "model": model.version if model else None,
                "reference_tuning": vars(reference), "reference": baseline, "candidate": proposed,
                "seed_start": base_seed + 128, "reserved_maps": sorted(str(m) for m in reserved_maps),
                "reserved_sessions": len(reserved_sessions), "offered": passes}
-    payload["version"] = revision({field: payload[field] for field in ("slot", "tuning", "model", "reference_tuning")})
+    payload["version"] = revision({field: payload[field] for field in ("slot", "arena", "tuning", "model", "reference_tuning")})
     if passes:
         target = folder / "candidates" / (key.replace("/", "--") + ".json")
         previous = read_json(target, {}) or {}
         decisions = read_json(folder / "field-decisions.json", {}) or {}
-        if payload["version"] != previous.get("version") and (not previous or previous.get("version") in decisions):
+        if payload["version"] != previous.get("version") and (previous.get("arena") != PORTFOLIO_ARENA or previous.get("version") in decisions):
             # Prior offers retain their rows while this new version collects comparable matches.
             save_json(folder / "offers" / (payload["version"] + ".json"), payload)
             save_json(target, payload)
     coverage[key] = {**payload, "cycle": cycle, "iterations": variant + 1}
     count = (len(search) + len(seeds)) * 2
     elapsed = time.monotonic() - started
-    status = {"source": "simulation-all-modes", "cycle": cycle, "focus": {"mode": mode, "brawler": name},
+    status = {"source": "simulation-all-modes", "arena": PORTFOLIO_ARENA, "cycle": cycle, "focus": {"mode": mode, "brawler": name},
               "coverage": coverage, "total": len(EVENTS) * len(names), "model": latest_model,
               "matches": saved.get("matches", 0) + count, "last_count": count, "seconds": round(elapsed, 1),
               "simulations_per_hour": round(count * 3600 / max(.001, elapsed)), "accepted": passes}

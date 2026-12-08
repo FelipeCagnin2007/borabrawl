@@ -12,6 +12,7 @@ from gameplay_review import MatchSlot
 from utils import normalize_brawler_name
 
 
+PORTFOLIO_ARENA = "reactive-portfolio-v2"
 MIN_PAIRS = 20
 MAX_PAIRS = 40
 DEFAULT_SAMPLES = 128
@@ -183,7 +184,7 @@ def candidate_files(state):
     candidates = {}
     for path in sorted(folder.glob("*.json")):
         row = read_json(path, {}) or {}
-        if row.get("slot") and row.get("version"):
+        if row.get("arena") == PORTFOLIO_ARENA and row.get("slot") and row.get("version"):
             candidates[row["slot"]] = row
     return candidates
 

@@ -6,6 +6,8 @@ import numpy as np
 
 from brawl_ball_combat import Decision
 from brawl_ball_vision import CombatFrame, Fighter
+from circuit_arena import Arena
+from circuit_policy import Tuning
 from circuit_rules import BALL, TRIO
 from mode_training import compare, next_probe, start
 from tactical_policy import FEATURES, LAYERS, eligible, features, load_model, save_model
@@ -45,6 +47,18 @@ class ModeTrainingTest(unittest.TestCase):
         self.assertEqual(compare(before + better, TRIO)["state"], "accepted")
         self.assertEqual(compare(before + [{**row, "trophy_delta": 3} for row in better], TRIO)["state"], "collecting")
         self.assertEqual(compare(before + [{**row, "map_id": 97} for row in better], TRIO)["paired"], 0)
+
+    def test_damaging_utility_attacks_apply_hit_damage_in_the_portfolio(self):
+        arena = Arena(TRIO, "bo", Tuning(), 7, portfolio=True)
+        arena.walls = ()
+        hero, victim = arena.hero, arena.actors[3]
+        hero.position, victim.position = (480, 300), (480, 180)
+        ability = hero.profile.attack
+        self.assertTrue(ability.utility)
+        before = victim.hp
+        shot = Decision("Disparo", action="attack", target=victim.position, ability=ability)
+        self.assertEqual(arena._cast(hero, shot, 0), ("attack", False))
+        self.assertLess(victim.hp, before)
 
     def test_portable_numpy_scorer_and_movement_guard(self):
         own = Fighter((480, 300), fraction=.8, ammo=(2, 2))

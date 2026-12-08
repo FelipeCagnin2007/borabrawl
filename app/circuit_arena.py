@@ -530,6 +530,7 @@ class Arena:
             ability = active_hyper.super if active_hyper and is_super and active_hyper.super else decision.ability
             if ability is None:
                 return None, False
+            damaging_utility = self.portfolio and (ability.damage or ability.percent_current or ability.percent_max)
             through = ability.pierces or ability.aim in {"lob", "jump", "self"}
             if not through and not self.projectile(actor.position, target):
                 return None, True
@@ -549,7 +550,7 @@ class Arena:
                 damage = ability.per_hit(actor.level, distance, 7200, 7200) * .48 * (1 + actor.cubes / 10)
                 self.ground.append((actor, Area(target, radius * TILE), self.tick + math.ceil(seconds / STEP_SECONDS),
                                     damage))
-            elif ability.heal or ability.utility or ability.aim == "self":
+            elif ability.heal or ability.aim == "self" or (ability.utility and not damaging_utility):
                 if (is_super and ability.utility and actor.profile.name.casefold() in {"jessie", "8-bit"}
                         and self.passable(target, target)):
                     self.deployments = [entry for entry in self.deployments if entry[0] is not actor]

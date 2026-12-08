@@ -5,6 +5,7 @@ from hashlib import sha256
 import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -102,7 +103,7 @@ def load_model(path):
                for array, shape in zip(weights, LAYERS)):
             return None
         return TacticalModel(sha256(payload).hexdigest()[:20], weights)
-    except (OSError, ValueError, KeyError, EOFError):
+    except (OSError, ValueError, KeyError, EOFError, BadZipFile):
         return None
 
 
