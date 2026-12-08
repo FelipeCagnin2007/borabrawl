@@ -1,15 +1,17 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from brawl_ball_combat import Decision
 from brawl_ball_vision import CombatFrame, Fighter
+from borabrawl_web.circuit_training import CircuitTraining
 from circuit_arena import Arena
 from circuit_policy import Tuning
 from circuit_rules import BALL, TRIO
-from mode_training import compare, next_probe, start
+from mode_training import best_returns, compare, next_probe, start
 from tactical_policy import FEATURES, LAYERS, eligible, features, load_model, save_model
 
 
@@ -47,6 +49,29 @@ class ModeTrainingTest(unittest.TestCase):
         self.assertEqual(compare(before + better, TRIO)["state"], "accepted")
         self.assertEqual(compare(before + [{**row, "trophy_delta": 3} for row in better], TRIO)["state"], "collecting")
         self.assertEqual(compare(before + [{**row, "map_id": 97} for row in better], TRIO)["paired"], 0)
+
+    def test_processing_fps_can_throttle_with_no_gesture_samples(self):
+        trainer = CircuitTraining(self.state, self.state / "history.jsonl")
+        with patch.object(trainer, "_has_space", return_value=True), patch.object(trainer, "_signal") as signal:
+            for _ in range(15):
+                trainer.tick(playing=True, fps=59, processed_fps=10, paused=True)
+            trainer._phase = "training"
+            trainer._process = Mock()
+            trainer._process.poll.return_value = None
+            for _ in range(3):
+                trainer.tick(playing=True, fps=59, processed_fps=7)
+        status = trainer.runtime_status()
+        self.assertEqual(status["phase"], "throttled")
+        self.assertEqual(status["device_impact"]["with_training"]["processed_fps"], 7)
+        self.assertNotIn("gesture_p95", status["device_impact"]["without_training"])
+        signal.assert_called_once()
+
+    def test_returns_use_verified_corrections_without_counting_a_second_match(self):
+        match = {**self.result("reference", 10, win=True), "attempt_id": "match", "prestige_cycle_seconds": 120,
+                 "trophies_observed": False, "mode_training": {"stage": "farm"}}
+        receipt = {"trophy_adjusts": "match", "trophy_delta": 5}
+        row = best_returns([match, receipt], now=20)["showdown-trio/bull"]
+        self.assertEqual((row["matches"], row["trophies"], row["rate"]), (1, 5, 150))
 
     def test_damaging_utility_attacks_apply_hit_damage_in_the_portfolio(self):
         arena = Arena(TRIO, "bo", Tuning(), 7, portfolio=True)

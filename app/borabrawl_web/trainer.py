@@ -141,7 +141,7 @@ def main():
             health = raw if 0 <= time.time() - raw.get("updated_at", 0) < HEARTBEAT_SECONDS else {}
             paused = read_json(state / "trainer_control.json", {}).get("paused") is True
             trainer.tick(playing=bool(health.get("playing")),
-                         fps=health.get("fps"), p95=health.get("p95"),
+                         fps=health.get("fps"), processed_fps=health.get("processed_fps"), p95=health.get("p95"),
                          connected=health.get("connected", True), paused=paused, phone_busy=health.get("phone_busy", False))
             status = trainer.runtime_status()
             save_json(state / "trainer_status.json", {**status, "updated_at": time.time()})

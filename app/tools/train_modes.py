@@ -107,6 +107,10 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     names = tuple(name for name in roster(state) if catalog.get(name))
     if not names:
         return None
+    roster_path = folder / "roster.json"
+    snapshot = {"brawlers": list(names)}
+    if read_json(roster_path) != snapshot:
+        save_json(roster_path, snapshot)
     saved = read_json(folder / "simulation.json", {}) or {}
     if saved.get("arena") != PORTFOLIO_ARENA:
         saved = {}

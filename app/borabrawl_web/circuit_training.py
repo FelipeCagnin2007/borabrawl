@@ -14,6 +14,16 @@ from circuit_policy import read_json, save_json
 
 
 GIB = 1024 ** 3
+DEVICE_METRICS = ("fps", "processed_fps", "gesture_p95")
+
+
+def _metric_medians(samples, minimum=1):
+    result = {}
+    for metric in DEVICE_METRICS:
+        values = [row[metric] for row in samples if metric in row]
+        if len(values) >= minimum:
+            result[metric] = round(median(values), 1)
+    return result
 
 
 class CircuitTraining:
@@ -118,7 +128,8 @@ class CircuitTraining:
             elif phase != "complete":
                 self._complete = False
 
-    def tick(self, *, playing=False, fps=None, p95=None, connected=True, complete=False, paused=False, phone_busy=False):
+    def tick(self, *, playing=False, fps=None, processed_fps=None, p95=None, connected=True, complete=False,
+             paused=False, phone_busy=False):
         with self._lock:
             if self._closed:
                 return
@@ -131,10 +142,12 @@ class CircuitTraining:
                 self._stop_process()
                 self._phase = "complete" if complete else "storage"
                 return
-            if (playing and isinstance(fps, (int, float)) and fps > 0 and isinstance(p95, (int, float))):
+            sample = {name: value for name, value in zip(DEVICE_METRICS, (fps, processed_fps, p95))
+                      if type(value) in (int, float) and value > 0}
+            if playing and sample:
                 active = self._process is not None and self._phase == "training" and not paused
                 group = self._device_samples["with_training" if active else "without_training"]
-                group.append((round(fps, 1), int(p95)))
+                group.append(sample)
                 del group[:-120]
             if paused:
                 if self._process is not None and self._phase not in {"paused", "throttled"}:
@@ -152,10 +165,11 @@ class CircuitTraining:
             if playing:
                 active = self._process is not None and self._phase == "training"
                 low = not connected or isinstance(fps, (int, float)) and 0 < fps < 36 or isinstance(p95, (int, float)) and p95 > 300
-                baseline = self._device_samples["without_training"]
-                if active and len(baseline) >= 15 and isinstance(fps, (int, float)) and isinstance(p95, (int, float)):
-                    low |= fps < .95 * median(row[0] for row in baseline)
-                    low |= p95 > 1.10 * median(row[1] for row in baseline)
+                baseline = _metric_medians(self._device_samples["without_training"], minimum=15) if active else {}
+                low |= "fps" in sample and "fps" in baseline and fps < .95 * baseline["fps"]
+                low |= ("processed_fps" in sample and "processed_fps" in baseline
+                        and processed_fps < .85 * baseline["processed_fps"])
+                low |= "gesture_p95" in sample and "gesture_p95" in baseline and p95 > 1.10 * baseline["gesture_p95"]
                 self._pressure = self._pressure + 1 if low else 0
             else:
                 self._pressure = 0
@@ -212,8 +226,7 @@ class CircuitTraining:
         self._permit.release()
 
     def _runtime_status(self):
-        impact = {key: {"samples": len(rows), "fps": round(median(row[0] for row in rows), 1),
-                        "gesture_p95": round(median(row[1] for row in rows), 1)}
+        impact = {key: {"samples": len(rows), **_metric_medians(rows)}
                   for key, rows in self._device_samples.items() if rows}
         return {"phase": self._phase, "workers": self._workers if self._phase == "training" else 0,
                 "device_impact": impact}

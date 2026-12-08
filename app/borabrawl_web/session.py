@@ -781,8 +781,10 @@ class Session:
                 not run or run.phase == "stopped" or self.dashboard and run.game_state == "lobby")
             connection = self.available.is_set() and fresh_capture
             if self.dashboard:
-                self.circuit_training.tick(playing=playing, fps=self._capture_fps, p95=sample.get("p95"),
-                                           connected=connection, live=self._encoder_status in {"active", "activating"},
+                processed_fps = (read_metrics(self.metrics) or {}).get("feed_fps") if playing else None
+                self.circuit_training.tick(playing=playing, fps=self._capture_fps, processed_fps=processed_fps,
+                                           p95=sample.get("p95"), connected=connection,
+                                           live=self._encoder_status in {"active", "activating"},
                                            phone_busy=bool(run and run.phase in {"starting", "running", "pausing"}))
             else:
                 self.circuit_training.tick(playing=playing, fps=self._capture_fps, p95=sample.get("p95"),

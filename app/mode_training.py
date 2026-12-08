@@ -8,7 +8,7 @@ import time
 
 from circuit_policy import read_json, revision, save_json
 from circuit_rules import BOUNTY, EVENTS, KNOCKOUT, TRIO, qualifying_failure, series_complete
-from gameplay_review import MatchSlot
+from gameplay_review import MatchSlot, observed_trophy_delta, trophy_adjustments
 from utils import normalize_brawler_name
 
 
@@ -39,7 +39,8 @@ def campaign(state):
 
 
 def roster(state):
-    data = read_json(state.parent / "validation_roster.json", {}) or {}
+    data = (read_json(state.parent / "validation_roster.json") or
+            read_json(directory(state) / "roster.json", {}) or {})
     return tuple(sorted({normalize_brawler_name(name) for name in data.get("brawlers", ())
                          if isinstance(name, str) and normalize_brawler_name(name)}))
 
@@ -71,10 +72,19 @@ def observed(row):
             and type(row.get("prestige_cycle_seconds")) in (int, float) and 5 <= row["prestige_cycle_seconds"] <= 600)
 
 
+def _with_verified_receipts(history):
+    adjustments = trophy_adjustments(history)
+    for row in history:
+        if row.get("attempt_id") in adjustments:
+            yield {**row, "trophy_delta": observed_trophy_delta(row, adjustments), "trophies_observed": True}
+        else:
+            yield row
+
+
 def best_returns(history, *, now=None):
     now = now if now is not None else time.time()
     grouped = defaultdict(list)
-    for row in history:
+    for row in _with_verified_receipts(history):
         details = row.get("mode_training") or {}
         if (row.get("profile") == "prestige" and observed(row) and row.get("mode") in EVENTS and row.get("brawler")
                 and not row.get("trial") and details.get("stage") != "trial"
@@ -202,7 +212,7 @@ def champion(state, mode, name, build, event=None, trophies=None, power=None):
 
 
 def _rollup(state, generation, history, owned, candidates):
-    all_rows = matches_in(history, generation)
+    all_rows = matches_in(_with_verified_receipts(history), generation)
     coverage = Counter(pair_key(row["mode"], row["brawler"]) for row in all_rows)
     returns = best_returns(history)
     priorities = leaders(returns, owned)

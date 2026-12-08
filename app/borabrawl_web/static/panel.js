@@ -753,7 +753,8 @@ function renderTraining() {
   ui['field-details'].replaceChildren(...(messages.length ? messages : ['Aguardando uma candidata elegível.']).map(text => node('p', text)));
   const impact = training.device_impact || {};
   displayMetrics(ui['impact-metrics'], [
-    ['FPS com treino', value(impact.with_training?.fps)], ['FPS sem treino', value(impact.without_training?.fps)],
+    ['Captura com treino', value(impact.with_training?.fps, ' FPS')], ['Captura sem treino', value(impact.without_training?.fps, ' FPS')],
+    ['Visão com treino', value(impact.with_training?.processed_fps, ' FPS')], ['Visão sem treino', value(impact.without_training?.processed_fps, ' FPS')],
     ['Gesto p95 com treino', value(impact.with_training?.gesture_p95, ' ms')],
     ['Gesto p95 sem treino', value(impact.without_training?.gesture_p95, ' ms')],
   ]);

@@ -19,7 +19,7 @@ STATE_FILES = frozenset({
     "round.json", "policy.json", "device_policy.json", "training.json", "certification.json", "lobby_timings.json",
     "automatic_trial.json", "field_watch.json",
     "extras/training.json", "extras/overrides.json", "custom/plan.json", "custom/training.json",
-    "all-modes/campaign.json", "all-modes/simulation.json", "all-modes/device.json",
+    "all-modes/campaign.json", "all-modes/simulation.json", "all-modes/device.json", "all-modes/roster.json",
     "all-modes/examples.json", "all-modes/champions.json", "all-modes/field-decisions.json",
 })
 HISTORY_FILES = {
