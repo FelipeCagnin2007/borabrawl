@@ -88,6 +88,14 @@ class RewardUnlockTests(unittest.TestCase):
         with patch("state_finder._confirm_phone_text", return_value=True):
             self.assertIsNone(get_phone_alternative_reward_button(alternate))
 
+    def test_phone_skin_reward_recognizes_super_rare_cyan_title(self):
+        skin = self.draw_skin_reward_equip_screen()
+        skin[160:270, 1020:1770] = (232, 205, 30)
+        with patch("state_finder._confirm_phone_text", side_effect=[True, True]):
+            self.assertEqual(get_phone_skin_reward_continue_button(skin), (1095, 925))
+        with patch("state_finder._confirm_phone_text", side_effect=[True, False]):
+            self.assertIsNone(get_phone_skin_reward_continue_button(skin))
+
     def test_stage_reads_confirmed_result_after_reward_without_tapping(self):
         manager = StageManager.__new__(StageManager)
         frame = np.zeros((64, 64, 3), dtype=np.uint8)

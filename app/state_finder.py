@@ -983,11 +983,11 @@ def get_phone_skin_reward_continue_button(image):
     title = crop_scaled_region(image, [950, 155, 910, 180])
     if title.size == 0:
         return None
-    green = cv2.inRange(cv2.cvtColor(title, cv2.COLOR_BGR2HSV), (42, 110, 155), (85, 255, 255))
-    if cv2.countNonZero(green) < green.size * .10:
+    accent = cv2.inRange(cv2.cvtColor(title, cv2.COLOR_BGR2HSV), (42, 110, 155), (106, 255, 255))
+    if cv2.countNonZero(accent) < accent.size * .10:
         return None
-    letters = cv2.cvtColor(cv2.bitwise_not(green), cv2.COLOR_GRAY2BGR)
-    if not _confirm_phone_text(letters, "dual-skin-title", {"novovisual", "newskin", "newrareskin"},
+    letters = cv2.cvtColor(cv2.bitwise_not(accent), cv2.COLOR_GRAY2BGR)
+    if not _confirm_phone_text(letters, "dual-skin-title", {"novovisual", "newskin", "newrareskin", "newsuperrareskin"},
                                scale=(2, 2), prefix=True):
         return None
     label = crop_scaled_region(image, [970, 900, 300, 108])
