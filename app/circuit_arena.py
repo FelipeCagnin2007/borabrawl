@@ -364,16 +364,23 @@ class Arena:
                 alternative = specialize(self.mode, actor.profile.name, view, action, TILE, self.projectile, walk,
                                          include_roster=True, **options)
                 protected = bool(plan and (plan.holding or plan.defensive))
-                if alternative != baseline and eligible(self.mode, view, alternative, baseline, TILE, self.projectile,
-                                                        walk, escape=escape, protected=protected):
-                    vector = features(self.mode, view, baseline, alternative, TILE)
-                    if self.coach_trace is not None and self.coach_checks < 6:
+                usable = alternative != baseline and eligible(
+                    self.mode, view, alternative, baseline, TILE, self.projectile, walk,
+                    escape=escape, protected=protected,
+                )
+                if self.coach_trace is not None and self.coach_checks < 6 and not protected and escape is None:
+                    probe = alternative if usable else self._exploratory_action(view, baseline, walk)
+                    if probe is not None:
                         self.coach_checks += 1
-                        effect = self._compare_coaching_actions(baseline, alternative)
+                        effect = self._compare_coaching_actions(baseline, probe)
                         if effect is not None:
-                            self.coach_trace.append((vector.tolist(), effect))
-                    if self.coach_model is None or self.coach_model.score(vector) >= MIN_SCORE:
-                        baseline = alternative
+                            self.coach_trace.extend((
+                                (features(self.mode, view, baseline, probe, TILE).tolist(), effect),
+                                (features(self.mode, view, probe, baseline, TILE).tolist(), 1 - effect),
+                            ))
+                if usable and (self.coach_model is None or
+                               self.coach_model.score(features(self.mode, view, baseline, alternative, TILE)) >= MIN_SCORE):
+                    baseline = alternative
             action = baseline
         action = self._avoid_area(actor, action, tuning)
         protected = bool(plan and (plan.holding or plan.defensive))
@@ -410,6 +417,15 @@ class Arena:
             target = min(view.enemies, key=lambda rival: math.dist(actor.position, rival.position)).position
             return replace(action, action="gadget", target=target)
         return action
+
+    def _exploratory_action(self, view, baseline, walk):
+        from tactical_policy import eligible
+
+        if (baseline.objective_priority or baseline.retreat or baseline.move is None
+                or math.dist(view.own.position, baseline.move) < TILE * .65):
+            return None
+        probe = replace(baseline, move=None)
+        return probe if eligible(self.mode, view, probe, baseline, TILE, self.projectile, walk) else None
 
     def _compare_coaching_actions(self, baseline, alternative):
         """Branch the same state and random stream for one action, then replay the reference."""

@@ -144,7 +144,7 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     examples = examples[-4600:]
     save_json(examples_path, examples)
     latest_model = saved.get("model") or {}
-    if cycle % 8 == 0 and len(examples) >= 92:
+    if len(examples) >= 92 and (cycle % 8 == 0 or saved.get("examples", 0) < 92):
         learned = train_model([*examples, *_real_samples(state, history)], folder / "models", seed=cycle)
         latest_model = learned or latest_model
     model_path = folder / "models" / f"{latest_model.get('version', '')}.npz"
