@@ -1,5 +1,6 @@
 """An original, deterministic arena for testing the USB policy in feedback loops."""
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 import math
 from random import Random
@@ -85,6 +86,7 @@ class Arena:
                  coach_trace=None):
         self.mode, self.tuning, self.rival_tuning = mode, tuning, rival_tuning
         self.portfolio, self.coached, self.coach_model, self.coach_trace = portfolio, coached, coach_model, coach_trace
+        self.coach_checks = 0
         self.rng = rng = Random(seed)
         self.delay = frame_delay_ms
         self.layout = rng.randrange(4) + (4 if heldout else 0)
@@ -365,8 +367,11 @@ class Arena:
                 if alternative != baseline and eligible(self.mode, view, alternative, baseline, TILE, self.projectile,
                                                         walk, escape=escape, protected=protected):
                     vector = features(self.mode, view, baseline, alternative, TILE)
-                    if self.coach_trace is not None and self.tick % 3 == 0 and len(self.coach_trace) < 12:
-                        self.coach_trace.append(vector.tolist())
+                    if self.coach_trace is not None and self.coach_checks < 6:
+                        self.coach_checks += 1
+                        effect = self._compare_coaching_actions(baseline, alternative)
+                        if effect is not None:
+                            self.coach_trace.append((vector.tolist(), effect))
                     if self.coach_model is None or self.coach_model.score(vector) >= MIN_SCORE:
                         baseline = alternative
             action = baseline
@@ -405,6 +410,35 @@ class Arena:
             target = min(view.enemies, key=lambda rival: math.dist(actor.position, rival.position)).position
             return replace(action, action="gadget", target=target)
         return action
+
+    def _compare_coaching_actions(self, baseline, alternative):
+        """Branch the same state and random stream for one action, then replay the reference."""
+        values = []
+        for action in (baseline, alternative):
+            branch = deepcopy(self)
+            branch.coached, branch.coach_trace = False, None
+            branch.step(branch._avoid_area(branch.hero, action, branch.tuning))
+            for _ in range(3):
+                if branch.done:
+                    break
+                branch.step(branch.decision())
+            values.append(branch._coaching_value())
+        gain = values[1] - values[0]
+        return int(gain > 0) if abs(gain) >= .25 else None
+
+    def _coaching_value(self):
+        own = self.hero
+        health = sum((1 if actor.side == 0 else -.5) * actor.hp / actor.maximum
+                     for actor in self.actors)
+        value = 2 * own.hp / own.maximum + health + 4 * self.kills - 13 * self.deaths - 4 * self.blocked
+        if self.mode == TRIO:
+            return value + .8 * own.cubes
+        if self.mode == HEIST:
+            return value + (self.safes[0] - self.safes[1]) / 840
+        if self.mode == KNOCKOUT:
+            return value + 5 * (self.rounds[0] - self.rounds[1])
+        weight = {BALL: 10, BOUNTY: 1, GEMS: 1.75, ZONE: .45}[self.mode]
+        return value + weight * (self.score[0] - self.score[1]) + .35 * self.gems
 
     def hazards(self, actor):
         return tuple(area for owner, area, ends, _ in self.ground if owner.side != actor.side and self.tick < ends)

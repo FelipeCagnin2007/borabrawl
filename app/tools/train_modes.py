@@ -21,6 +21,9 @@ from mode_training import (
 from tactical_policy import FEATURES, load_model, train_model
 
 
+EVIDENCE_KIND = "paired-actions-1"
+
+
 def _pair(task, *, mode, brawler, reference, candidate, model):
     seed, delay, held_out, case = task
     options = {"portfolio": True, "heldout": held_out, "case": case,
@@ -64,7 +67,7 @@ def _focus(names, coverage, returns, cycle):
     else:
         group = matrix
     unfinished = [slot for slot in matrix if pair_key(*slot) not in coverage]
-    if unfinished:
+    if unfinished and (course >= 5 or not group):
         group = [slot for slot in group if slot in unfinished] or unfinished
     counts = {mode: sum(key.startswith(mode + "/") for key in coverage) for mode in EVENTS}
     return min(group or matrix, key=lambda slot: (coverage.get(pair_key(*slot), {}).get("cycle", 0),
@@ -133,11 +136,11 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     run = partial(_pair, mode=mode, brawler=name, reference=reference, candidate=candidate, model=None)
     batches = list(map(run, search))
     examples_path = folder / "examples.json"
-    examples = (read_json(examples_path, []) or []) if saved else []
-    for seed, before, after, trace in batches:
-        gain = after.score - before.score
-        if gain and after.placement_confirmed and before.placement_confirmed:
-            examples.extend((str(seed), vector, int(gain > 0)) for vector in trace)
+    examples = (read_json(examples_path, []) or []) if saved.get("evidence") == EVIDENCE_KIND else []
+    batch_seeds = {str(seed) for seed, _, _, _ in batches}
+    examples = [row for row in examples if row[0] not in batch_seeds]
+    for seed, _, _, trace in batches:
+        examples.extend((str(seed), vector, effect) for vector, effect in trace)
     examples = examples[-4600:]
     save_json(examples_path, examples)
     latest_model = saved.get("model") or {}
@@ -168,7 +171,8 @@ def _cycle(state, folder, plan, history_path, samples, pool):
     coverage[key] = {**payload, "cycle": cycle, "iterations": variant + 1}
     count = (len(search) + len(seeds)) * 2
     elapsed = time.monotonic() - started
-    status = {"source": "simulation-all-modes", "arena": PORTFOLIO_ARENA, "cycle": cycle, "focus": {"mode": mode, "brawler": name},
+    status = {"source": "simulation-all-modes", "arena": PORTFOLIO_ARENA, "evidence": EVIDENCE_KIND,
+              "examples": len(examples), "cycle": cycle, "focus": {"mode": mode, "brawler": name},
               "coverage": coverage, "total": len(EVENTS) * len(names), "model": latest_model,
               "matches": saved.get("matches", 0) + count, "last_count": count, "seconds": round(elapsed, 1),
               "simulations_per_hour": round(count * 3600 / max(.001, elapsed)), "accepted": passes}

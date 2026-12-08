@@ -13,6 +13,7 @@ from circuit_policy import Tuning
 from circuit_rules import BALL, TRIO
 from mode_training import best_returns, compare, next_probe, start
 from tactical_policy import FEATURES, LAYERS, eligible, features, load_model, save_model
+from tools.train_modes import _focus
 
 
 class ModeTrainingTest(unittest.TestCase):
@@ -49,6 +50,23 @@ class ModeTrainingTest(unittest.TestCase):
         self.assertEqual(compare(before + better, TRIO)["state"], "accepted")
         self.assertEqual(compare(before + [{**row, "trophy_delta": 3} for row in better], TRIO)["state"], "collecting")
         self.assertEqual(compare(before + [{**row, "map_id": 97} for row in better], TRIO)["paired"], 0)
+
+    def test_coverage_can_advance_between_repeat_trials_for_high_return_modes(self):
+        coverage = {"showdown-trio/bull": {"cycle": 1}}
+        returns = {"showdown-trio/bull": {"established": True, "rate": 180}}
+        self.assertEqual(_focus(("bull",), coverage, returns, 2), (TRIO, "bull"))
+        self.assertNotEqual(_focus(("bull",), coverage, returns, 8), (TRIO, "bull"))
+
+    def test_alternative_labels_are_measured_without_mutating_the_parent_game(self):
+        arena = Arena(TRIO, "bo", Tuning(), 7, portfolio=True)
+        arena.limit, arena.walls = 1, ()
+        hero, victim = arena.hero, arena.actors[3]
+        arena.actors = [hero, victim]
+        arena.rng.seed(1)
+        hero.position, victim.position, victim.hp = (480, 300), (480, 180), 200
+        shot = Decision("Disparo", action="attack", target=victim.position, ability=hero.profile.attack)
+        self.assertEqual(arena._compare_coaching_actions(Decision("Segurando"), shot), 1)
+        self.assertEqual((arena.tick, arena.kills, victim.hp), (0, 0, 200))
 
     def test_processing_fps_can_throttle_with_no_gesture_samples(self):
         trainer = CircuitTraining(self.state, self.state / "history.jsonl")
