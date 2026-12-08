@@ -24,7 +24,7 @@ MODE_IDS = {
     "brawl-ball": 48000005, "showdown-trio": 48000038, "gem-grab": 48000000, "knockout": 48000020,
     "hot-zone": 48000017, "bounty": 48000003, "heist": 48000002,
 }
-CELL_SIZE = 64
+CELL_SIZE = 48
 COLUMNS = 12
 
 
@@ -74,7 +74,7 @@ def refresh(output):
             sheet.alpha_composite(image, (x * CELL_SIZE + (CELL_SIZE - image.width) // 2,
                                           y * CELL_SIZE + (CELL_SIZE - image.height) // 2))
     packed = BytesIO()
-    sheet.save(packed, format="WEBP", lossless=True, method=4)
+    sheet.save(packed, format="WEBP", quality=78, method=6)
     content = packed.getvalue()
     filename = sha256(content).hexdigest()[:16] + ".webp"
     output.mkdir(parents=True, exist_ok=True)

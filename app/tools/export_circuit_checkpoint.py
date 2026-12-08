@@ -15,6 +15,7 @@ from gameplay_review import read_records
 
 STATE_FILES = frozenset({
     "round.json", "policy.json", "device_policy.json", "training.json", "certification.json", "lobby_timings.json",
+    "automatic_trial.json", "field_watch.json",
     "extras/training.json", "extras/overrides.json", "custom/plan.json", "custom/training.json",
 })
 HISTORY_FILES = {
@@ -28,7 +29,8 @@ ROUND_ID = re.compile(r"(?:circuit-top3-)?\d{8}T\d{6}Z(?:-[a-f0-9]{8})?")
 EPISODE_FIELDS = ("schema", "observations", "actions", "rewards", "terminations", "truncations", "infos")
 EPISODE_METADATA = (
     "source", "mode", "brawler", "map_id", "strategy", "game_build", "loadout", "catalog",
-    "statistics_confirmed", "session", "training_round",
+    "statistics_confirmed", "session", "training_round", "map", "result", "trophies_observed", "trophy_delta",
+    "objective_metrics",
 )
 MATCH_FIELDS = (
     "attempt_id", "mode", "brawler", "catalog", "circuit", "combat", "area_hazard", "combat_mode", "completed_at", "confirmed",
@@ -36,7 +38,7 @@ MATCH_FIELDS = (
     "goal_source", "last_visible_score", "launch", "loadout", "map", "map_id", "own_gems_collected", "own_goals",
     "policy", "policy_version", "power", "powers", "respawns_seen", "result", "revision", "seconds", "session",
     "skin", "source", "started", "started_at", "started_trophies", "statistics", "statistics_confirmed", "strategy",
-    "supers", "training_round", "trophies", "trophies_observed", "trophy_delta", "tuning", "useful_actions",
+    "supers", "objective_metrics", "training_round", "trophies", "trophies_observed", "trophy_delta", "tuning", "useful_actions",
     "validation", "venue", "verified_start", "win_streak", "trial", "boundary", "reconciles_attempt", "trophy_adjusts",
 )
 

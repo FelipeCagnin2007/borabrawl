@@ -3,12 +3,35 @@ import unittest
 from main import (
     apply_in_match_overlay_guard,
     normalize_detected_state,
+    observe_phone_prestige_reward,
     protect_usb_match_from_reward,
     should_accept_lobby_after_match,
 )
 
 
 class StateTransitionGuardTests(unittest.TestCase):
+    def test_phone_prestige_receipt_needs_consecutive_new_frames(self):
+        first, confirmed = observe_phone_prestige_reward(None, "prestige_reward", 10.0)
+        self.assertFalse(confirmed)
+        self.assertEqual(observe_phone_prestige_reward(first, "prestige_reward", 10.0), (first, False))
+        self.assertEqual(observe_phone_prestige_reward(first, "match", 11.0), (None, False))
+        self.assertFalse(observe_phone_prestige_reward(first, "prestige_reward", 15.0)[1])
+        self.assertTrue(observe_phone_prestige_reward(first, "prestige_reward", 11.5)[1])
+        next_state = "phone_prestige_brawler_reward"
+        self.assertFalse(observe_phone_prestige_reward(first, next_state, 11.5)[1])
+        self.assertTrue(observe_phone_prestige_reward((next_state, 11.5), next_state, 13.0)[1])
+        self.assertEqual(protect_usb_match_from_reward("prestige_reward", match_pending=True), "match")
+        self.assertEqual(protect_usb_match_from_reward("prestige_reward", match_pending=True,
+                                                     confirmed_prestige=True), "prestige_reward")
+
+    def test_confirmed_daily_drop_can_follow_an_expired_disconnect(self):
+        self.assertEqual(protect_usb_match_from_reward("daily_star_drop", match_pending=True,
+                                                     after_expired_disconnect=True), "daily_star_drop")
+        self.assertEqual(protect_usb_match_from_reward("resource_reward", match_pending=True,
+                                                     after_expired_disconnect=True), "resource_reward")
+        self.assertEqual(protect_usb_match_from_reward("reward_unlock", match_pending=True,
+                                                     after_expired_disconnect=True), "match")
+
     def test_pending_usb_match_keeps_rewards_out_until_result_is_settled(self):
         for state in ("reward_unlock", "resource_reward", "daily_star_drop", "trophy_milestone"):
             with self.subTest(state=state):
@@ -16,6 +39,15 @@ class StateTransitionGuardTests(unittest.TestCase):
                 self.assertEqual(protect_usb_match_from_reward(state, match_pending=False), state)
         self.assertEqual(protect_usb_match_from_reward("end_trio_showdown_0", match_pending=True),
                          "end_trio_showdown_0")
+
+    def test_confirmed_daily_claim_can_displace_a_launch_without_gameplay(self):
+        state = "phone_daily_series"
+        self.assertEqual(protect_usb_match_from_reward(state, match_pending=True, match_started=False), state)
+        self.assertEqual(protect_usb_match_from_reward(state, match_pending=True, match_started=True), "match")
+        self.assertEqual(protect_usb_match_from_reward(state, match_pending=False), state)
+        self.assertEqual(protect_usb_match_from_reward(state, match_pending=True, after_expired_disconnect=True), state)
+        self.assertEqual(protect_usb_match_from_reward("resource_reward", match_pending=True, match_started=False),
+                         "match")
 
     def test_out_of_match_rewards_are_ignored_until_result_or_lobby_was_seen(self):
         for state in ("prestige_reward", "trophy_reward", "reward_unlock"):

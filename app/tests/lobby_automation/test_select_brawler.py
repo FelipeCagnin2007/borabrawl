@@ -1,3 +1,4 @@
+from itertools import chain, repeat
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -168,7 +169,7 @@ class TestLobbyAutomation(unittest.TestCase):
         self.assertEqual(self.lobby._phone_brawler_search_state(initial), (False, False))
         self.assertEqual(self.lobby._phone_brawler_search_state(keyboard), (True, False))
         self.assertEqual(self.lobby._phone_brawler_search_state(result), (False, True))
-        self.mock_window_controller.screenshot.side_effect = (initial, initial, keyboard, result)
+        self.mock_window_controller.screenshot.side_effect = chain((initial, initial, keyboard), repeat(result))
         found = [{"text": "EL PRIMO", "confidence": .93, "box": {"center": (300, 191)}}]
 
         with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True,
@@ -180,6 +181,34 @@ class TestLobbyAutomation(unittest.TestCase):
         self.assertEqual(submit.call_args.args[0].lower(), "el primo")
         self.assertIs(read.call_args.args[0], result)
         self.assertEqual(pick.call_args.args[3][0][1], "elprimo")
+
+    def test_phone_search_waits_for_the_card_and_uses_a_localization_safe_query(self):
+        self.lobby.phone_grid_vertical_scale = 16 / 19
+        transition = np.zeros((540, 960, 3), dtype=np.uint8)
+        filtered = transition.copy()
+        filtered[192:219, 184:217] = (226, 155, 26)
+        detail = np.full_like(filtered, 100)
+        self.mock_window_controller.screenshot.side_effect = (transition, filtered)
+        with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True,
+                           return_value=True) as submit,
+              patch.object(self.lobby, "_clear_phone_brawler_search", return_value=True),
+              patch.object(self.lobby, "_wait_for_phone_search", return_value=transition),
+              patch.object(self.lobby, "_phone_brawler_search_state", return_value=(False, True)),
+              patch.object(self.lobby, "_wait_for_phone_detail", return_value=detail) as read_detail,
+              patch.object(self.lobby, "_verified_phone_detail", return_value=detail),
+              patch.object(self.lobby, "_select_verified_phone_card", return_value=True) as select,
+              patch("lobby_automation.time.sleep")):
+            self.assertTrue(self.lobby._search_phone_brawler("larrylawrie"))
+        submit.assert_called_once_with("Larry")
+        self.assertIs(read_detail.call_args.kwargs["previous"], filtered)
+        select.assert_called_once_with(detail, "larrylawrie")
+
+    def test_phone_search_retries_surge_with_its_portuguese_name(self):
+        with (patch.object(type(self.mock_window_controller), "submit_lobby_search", create=True),
+              patch.object(self.lobby, "_search_phone_brawler_query", side_effect=(False, True)) as query):
+            self.assertTrue(self.lobby._search_phone_brawler("surge"))
+        self.assertEqual([call.args for call in query.call_args_list],
+                         [("surge", "surge", "Surge"), ("surge", "surge", "Wattson")])
 
     def test_phone_clears_a_filter_that_contains_no_matching_card(self):
         self.lobby.phone_grid_vertical_scale = 16 / 19

@@ -148,6 +148,7 @@ chmod 644 "$unit_dir/borabrawl-training.service"
 cat > "$unit_dir/borabrawl-live.service" <<EOF
 [Unit]
 Description=Transmissão do BoraBrawl para o YouTube
+Wants=borabrawl-shorts.service
 
 [Service]
 Type=notify
@@ -164,6 +165,47 @@ TimeoutStartSec=40
 TimeoutStopSec=18
 EOF
 chmod 644 "$unit_dir/borabrawl-live.service"
+
+cat > "$unit_dir/borabrawl-shorts.service" <<EOF
+[Unit]
+Description=Seleção e publicação de Shorts do BoraBrawl
+Wants=borabrawl-shorts-model.service
+
+[Service]
+Type=simple
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -u -m borabrawl_web.shorts --state-dir $(unit_path "$state_dir") --config-dir $(unit_path "$config_dir")
+RuntimeDirectory=borabrawl-shorts
+RuntimeDirectoryMode=0700
+Nice=12
+CPUQuota=90%
+CPUWeight=10
+IOWeight=10
+MemoryMax=550M
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+EOF
+chmod 644 "$unit_dir/borabrawl-shorts.service"
+
+cat > "$unit_dir/borabrawl-shorts-model.service" <<EOF
+[Unit]
+Description=Ollama local para os textos do BoraBrawl
+ConditionPathIsExecutable=$data_dir/ollama/bin/ollama
+PartOf=borabrawl-shorts.service
+
+[Service]
+ExecStart=$(unit_path "$data_dir/ollama/bin/ollama") serve
+Environment=OLLAMA_HOST=127.0.0.1:11439 OLLAMA_NO_CLOUD=1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1
+Environment=$(unit_path "OLLAMA_MODELS=$data_dir/ollama-models")
+Nice=12
+CPUQuota=90%
+CPUWeight=10
+MemoryMax=3G
+UMask=0077
+EOF
+chmod 644 "$unit_dir/borabrawl-shorts-model.service"
 
 cat > "$unit_dir/borabrawl-operations.service" <<EOF
 [Unit]
@@ -194,6 +236,39 @@ AccuracySec=5s
 WantedBy=timers.target
 EOF
 chmod 644 "$unit_dir/borabrawl-operations.timer"
+
+cat > "$unit_dir/borabrawl-watchdog.service" <<EOF
+[Unit]
+Description=Detecta travas do Samsung e aciona o Codex no BoraBrawl
+
+[Service]
+Type=oneshot
+WorkingDirectory=${repo//%/%%}/app
+ExecStart=$(unit_path "$venv/bin/python") -B -m borabrawl_web.watchdog --repo $(unit_path "$repo") --state-dir $(unit_path "$state_dir/circuit-top3")
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+Nice=12
+CPUWeight=10
+IOWeight=10
+UMask=0077
+TimeoutStartSec=8min
+EOF
+chmod 644 "$unit_dir/borabrawl-watchdog.service"
+
+cat > "$unit_dir/borabrawl-watchdog.timer" <<'EOF'
+[Unit]
+Description=Observa o avanço do circuito no Samsung
+
+[Timer]
+OnActiveSec=10s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+EOF
+chmod 644 "$unit_dir/borabrawl-watchdog.timer"
+
 systemctl --user daemon-reload
-systemctl --user enable --now borabrawl-operations.timer
+systemctl --user enable --now borabrawl-operations.timer borabrawl-watchdog.timer
+"$here/install-telegram.sh"
 echo 'BoraBrawl instalado. Use bora-brawl para iniciar e chega-brawl para encerrar.'

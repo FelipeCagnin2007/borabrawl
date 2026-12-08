@@ -44,6 +44,13 @@ class Outcome:
     reaction_ms: int
     area_exposure_ms: int = 0
     area_deaths: int = 0
+    result: str | None = None
+    objective_value: int = 0
+    combat_shots: int = 0
+    combat_hits: int = 0
+    combat_active_ms: int = 0
+    combat_stalled_ms: int = 0
+    combat_command_ms: int = 0
 
     @property
     def score(self):

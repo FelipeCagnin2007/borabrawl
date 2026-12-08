@@ -6,7 +6,22 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/borabrawl"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/borabrawl"
 key_file="$config_dir/youtube-stream-key"
 live=false
+prestige=false
 panel_service=borabrawl.service
+
+if [[ $# -eq 1 && $1 == --telegram-panel ]]; then
+    for unit in borabrawl.service borabrawl-circuit.service; do
+        case $(systemctl --user show "$unit" -p ActiveState --value) in
+            active|activating|reloading) exit 0 ;;
+            deactivating) exit 1 ;;
+        esac
+    done
+    if ! systemd-run --user --scope --quiet /usr/bin/adb start-server; then
+        echo 'O ADB não iniciou.' >&2
+        exit 1
+    fi
+    exec systemctl --user start --job-mode=fail borabrawl.service
+fi
 
 if [[ $# -eq 2 && $1 == alertas && ( $2 == configurar || $2 == testar ) ]]; then
     if [[ $2 == configurar && ! -t 0 ]]; then
@@ -51,8 +66,10 @@ elif [[ $# -eq 1 && $1 == live ]]; then
     fi
 elif [[ $# -eq 1 && $1 == circuito ]]; then
     panel_service=borabrawl-circuit.service
+elif [[ $# -eq 1 && $1 == prestigio ]]; then
+    prestige=true
 elif [[ $# -ne 0 ]]; then
-    echo 'Uso: bora-brawl [circuito | live [configurar] | alertas configurar|testar]' >&2
+    echo 'Uso: bora-brawl [circuito | prestigio | live [configurar] | alertas configurar|testar]' >&2
     exit 2
 fi
 
@@ -64,6 +81,10 @@ if [[ $panel_service == borabrawl-circuit.service ]]; then
         panel_service=borabrawl.service
     fi
 elif systemctl --user is-active --quiet borabrawl-circuit.service; then
+    if $prestige; then
+        echo 'Encerre a sessão do circuito dedicado para iniciar o Prestígio no painel principal.' >&2
+        exit 1
+    fi
     panel_service=borabrawl-circuit.service
 fi
 
@@ -104,5 +125,13 @@ if $live; then
         exit 1
     fi
     echo 'Solicitação enviada ao encoder. Confira a conexão no painel e no YouTube Studio.'
+fi
+if $prestige; then
+    if ! curl -fsS --retry 4 --retry-connrefused --max-time 4 -X POST -H 'Origin: http://127.0.0.1:8765' \
+        http://127.0.0.1:8765/api/bot/start-prestige >/dev/null; then
+        echo 'O Prestígio não iniciou. Confira a conexão do Samsung e a sessão em execução no painel.' >&2
+        exit 1
+    fi
+    echo 'Prestígio 1 solicitado. Acompanhe a conferência do elenco no painel.'
 fi
 echo 'Painel BoraBrawl disponível em http://127.0.0.1:8765. No Mac, abra o túnel com ssh -NT borabrawl-web.'

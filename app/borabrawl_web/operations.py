@@ -5,7 +5,9 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import fcntl
 from getpass import getpass
+from hashlib import sha256
 import html
+import hmac
 from pathlib import Path
 import re
 import secrets
@@ -23,6 +25,14 @@ ORIGINS = {"git@github.com:FelipeCagnin2007/borabrawl.git", "https://github.com/
 CHECKPOINTS = "app/training_checkpoints"
 LIVE_LOCK = "live-publication.lock"
 TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")
+TELEGRAM_LOCAL_HEADER = "X-BoraBrawl-Telegram"
+
+
+def telegram_local_key(pair):
+    token, chat = pair.get("token"), pair.get("chat")
+    if not isinstance(token, str) or not TOKEN.fullmatch(token) or type(chat) is not int:
+        return None
+    return hmac.new(token.encode(), f"BoraBrawl Collab {chat}".encode(), sha256).hexdigest()
 
 
 def _git(repo, *args, timeout=25):
@@ -107,8 +117,9 @@ def backup(repo, root, state):
 
 def _alert_text(row):
     heading = "Lobby recuperado" if row["phase"] == "recovered" else "Lobby precisa de atenção"
+    screen = "Presente de evento" if row["screen"] == "phone_event_gift" else row["screen"]
     return html.escape(
-        f"BoraBrawl · {heading}\nIncidente {row['id']} · {row['screen']}\n"
+        f"BoraBrawl · {heading}\nIncidente {row['id']} · {screen}\n"
         f"{row['seconds']:.0f} s sem avanço · {row['retries']} tentativas locais\n{row['detail']}"
     )
 
@@ -132,18 +143,20 @@ async def alerts(root, state, config_dir):
         by_id.setdefault(row["id"], []).append(row)
     state_label = "ready"
     for incident, events in by_id.items():
-        latest = events[-1]
-        if (latest["phase"] == "reopening" or latest["at"] < time.time() - 86400
-                or latest["phase"] == "recovered" and not any(row["phase"] == "blocked" for row in events)):
-            continue
-        key = incident + "/" + latest["phase"]
-        if key in handled:
-            continue
-        if not await _send(config, _alert_text(latest)):
-            state_label = "retry"
+        blocked = next((row for row in reversed(events) if row["phase"] == "blocked"), None)
+        for row in (blocked, events[-1] if blocked and events[-1]["phase"] == "recovered" else None):
+            if row is None or row["at"] < time.time() - 86400:
+                continue
+            key = incident + "/" + row["phase"]
+            if key in handled:
+                continue
+            if not await _send(config, _alert_text(row)):
+                state_label = "retry"
+                break
+            handled.append(key)
+            save_json(path, {"state": "ready", "handled": handled[-160:], "sent_at": time.time()})
+        if state_label == "retry":
             break
-        handled.append(key)
-        save_json(path, {"state": "ready", "handled": handled[-160:], "sent_at": time.time()})
     current = read_json(path, {})
     if current.get("state") != state_label:
         save_json(path, {**current, "state": state_label, "handled": handled[-160:]})
@@ -161,14 +174,33 @@ async def _telegram_request(client, token, method, payload):
         raise RuntimeError("A comunicação com o Telegram falhou.") from None
 
 
-async def pair(config_dir):
-    token = getpass("Token do bot criado no BotFather: ").strip()
-    if not TOKEN.fullmatch(token):
+async def pair_telegram(config_dir, token, show_code):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise ValueError("O token informado não tem o formato esperado.")
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (config_dir / "telegram-pair-intent.lock").open("ab") as intent:
+        try:
+            fcntl.flock(intent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Já há um pareamento do Telegram em andamento.") from None
+        deadline = time.monotonic() + 18
+        with (config_dir / "telegram-pair.lock").open("ab") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("O receptor do Telegram está ocupado. Tente parear novamente.") from None
+                    await asyncio.sleep(.2)
+            await _pair_telegram(config_dir, token, show_code)
+
+
+async def _pair_telegram(config_dir, token, show_code):
     code = secrets.token_hex(4)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=14)) as client:
         info = await _telegram_request(client, token, "getMe", {})
-        print(f"Abra @{info['username']} no Telegram e envie /start {code} no chat privado.", flush=True)
+        show_code(info["username"], code)
         offset = 0
         deadline = time.monotonic() + 175
         while time.monotonic() < deadline:
@@ -183,6 +215,15 @@ async def pair(config_dir):
                     save_json(config_dir / "telegram.json", config)
                     return
     raise RuntimeError("O prazo de pareamento acabou. Inicie a configuração novamente.")
+
+
+async def pair(config_dir):
+    token = getpass("Token do bot criado no BotFather: ").strip()
+
+    def show_code(username, code):
+        print(f"Abra @{username} no Telegram e envie /start {code} no chat privado.", flush=True)
+
+    await pair_telegram(config_dir, token, show_code)
 
 
 def main():

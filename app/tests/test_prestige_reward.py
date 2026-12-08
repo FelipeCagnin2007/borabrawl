@@ -7,6 +7,7 @@ import numpy as np
 
 from stage_manager import StageManager
 from state_finder import (
+    get_phone_prestige_brawler_button,
     get_prestige_next_button_center,
     is_in_prestige_reward,
 )
@@ -230,6 +231,40 @@ class PrestigeRewardTests(unittest.TestCase):
 
         self.assertEqual(manager.window_controller.clicks, [])
         self.assertEqual(manager.window_controller.presses, [])
+
+    def test_verified_phone_receipt_advances_without_recent_trophy_reading(self):
+        class Phone(DummyWindowController):
+            brawl_ball_vision = True
+
+        manager = object.__new__(StageManager)
+        manager.brawlers_pick_data = [{"type": "trophies", "brawler": "bo", "trophies": 993}]
+        manager.runtime_control = None
+        manager.window_controller = Phone()
+        manager.handle_prestige_reward(confirmed_on_phone=True)
+        self.assertEqual(manager.window_controller.clicks, [])
+
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        self.draw_prestige_screen(image, button_box=(1140, 840, 280, 105))
+        manager.window_controller.screenshot = lambda: cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        manager.handle_prestige_reward(confirmed_on_phone=True)
+        self.assertEqual(manager.window_controller.clicks, [(1280, 892)])
+        self.assertTrue(manager.reward_brawler_check)
+        self.assertEqual(manager.brawlers_pick_data[0]["trophies"], 993)
+
+    def test_phone_brawler_receipt_requires_badge_and_trophy_headings_for_corner_button(self):
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        green = (0, 220, 0)
+        purple = (148, 29, 100)
+        white = (240, 240, 240)
+        image[925:1020, 1620:1895] = green
+        image[955:981, 1680:1835] = white
+        self.assertIsNone(get_phone_prestige_brawler_button(image))
+        image[260:740, 1020:1467] = purple
+        image[440:530, 1130:1300] = white
+        image[108:165, 1050:1400] = white
+        self.assertIsNone(get_phone_prestige_brawler_button(image))
+        image[45:110, 77:400] = white
+        self.assertEqual(get_phone_prestige_brawler_button(image), (1757, 972))
 
     def test_prestige_reward_handler_allows_recent_trophy_result_without_1000_crossing(self):
         manager = object.__new__(StageManager)

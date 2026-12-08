@@ -20,6 +20,26 @@ class BatterySample:
     plugged: bool
 
 
+def read_ubuntu_battery(root=Path("/sys/class/power_supply")):
+    try:
+        supplies = sorted(root.iterdir())
+    except OSError:
+        return None
+    for supply in supplies:
+        try:
+            if (supply / "type").read_text().strip() != "Battery":
+                continue
+            if (supply / "present").exists() and (supply / "present").read_text().strip() == "0":
+                continue
+            percent = int((supply / "capacity").read_text())
+            state = (supply / "status").read_text().strip().lower().replace(" ", "-")
+        except (OSError, ValueError):
+            continue
+        if 0 <= percent <= 100:
+            return {"percent": percent, "state": state}
+    return None
+
+
 def parse_battery_dump(output):
     fields = {}
     for line in output.splitlines():

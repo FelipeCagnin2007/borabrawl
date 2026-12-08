@@ -15,9 +15,28 @@ Em **Treinamento → Plano de treino**, escolha **Personalizado**, adicione até
 
 Para receber incidentes no Telegram, crie um bot no [BotFather](https://t.me/BotFather) e, no terminal do Ubuntu, execute `bora-brawl alertas configurar`. Cole o token no prompt oculto e envie o comando exibido no chat privado. Use `bora-brawl alertas testar` para enviar uma mensagem de teste. O pareamento fica na configuração privada do Ubuntu. O painel registra ocorrências mesmo durante falha de entrega.
 
+Em **Gameplay → Saúde do bot**, o campo **Codex** acompanha as travas. Durante a automação no Samsung, o monitor verifica a tela, o relógio e as transições do lobby. A partir de três minutos sem avanço confirmado, ele abre uma investigação no Codex autenticado no Ubuntu. Pausas manuais e recarga suspendem a monitoração. O chamado verifica a tela novamente, preserva partidas e a live e registra o resultado no painel.
+
 O painel serve uma cópia local dos ícones retornados pela BrawlAPI. Para atualizar as imagens, execute `python -B -m tools.refresh_panel_icons` em `app` com o Python do BoraBrawl. [Catálogo da BrawlAPI](https://brawlapi.com/icons).
 
 O estado fica em `~/.local/state/borabrawl/circuit-top3` por padrão. Rodadas anteriores ficam no diretório irmão `archives`. O arquivo `data/circuit/round.json` identifica a rodada. O treinador salva políticas e relatórios por versão em `data/circuit`. A promoção no Samsung exige ao menos 20 resultados por versão em condições comparáveis. O ensaio inicial de seis pares pode reprovar uma candidata com regressão acentuada.
+
+## Shorts da live
+
+Enquanto o encoder do BoraBrawl conecta, transmite e encerra, o treinador libera os recursos para a live. O painel mostra **Pausado pela live**. Encerrar apenas a transmissão permite retomar a simulação. A pausa manual e o comando `chega-brawl` mantêm seus controles próprios.
+
+Na aba **Shorts**, escolha o link da transmissão, os lances, a duração e o limite de até 30 envios por dia no horário de Brasília. Um link em branco ativa a busca pela única live aberta no canal conectado. Para uma transmissão do BoraBrawl em outro canal seu, informe a URL dessa transmissão manualmente. O vídeo vem do encoder do Ubuntu e os trechos confirmados de partida ficam em RAM. O histórico guarda o estado do envio e o link do YouTube.
+
+1. Na instalação compartilhada, rode `bash linux/configurar-shorts-boletim` na raiz do BoraBrawl para usar o publicador do Boletim Binário. O comando lê a versão Git do publicador para uma cópia isolada e aponta para a configuração OAuth existente. Em outras instalações, importe o JSON de um cliente OAuth **App para computador** de um projeto dedicado em **Credenciais OAuth do BoraBrawl**. [Configurar OAuth para desktop](https://developers.google.com/identity/protocols/oauth2/native-app)
+2. Com o túnel SSH aberto, acesse o painel por `http://127.0.0.1:8765`. Clique em **Conectar pelo Google**, escolha o canal de Brawl e confirme o nome e o ID exibidos.
+3. Salve a audiência e os demais ajustes. Clique em **Enviar próximo corte como teste privado**. Inicie a live e aguarde um lance qualificado. Confira o resultado em **Envios recentes**.
+4. Autorize os envios e clique em **Ativar publicação automática**. O padrão é **Público**. Alterar visibilidade, audiência ou notificações de inscritos exige nova autorização de envio.
+
+Com o projeto compartilhado, o BoraBrawl começa com cinco tentativas de envio por dia e aguarda operações editoriais do Boletim. A cota é comum ao projeto e renova à meia-noite no horário do Pacífico. **Desconectar do painel** remove a autorização local do canal de Brawl. Revogar a autorização no Google pode invalidar os acessos ao mesmo projeto concedidos pela mesma conta. [Cotas do YouTube](https://developers.google.com/youtube/data/determine_quota_cost) · [Revogação OAuth](https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke)
+
+No Ubuntu x86_64, depois de instalar os serviços do BoraBrawl, `bash linux/install-shorts-model.sh` instala o Ollama no diretório do BoraBrawl e baixa `qwen3:1.7b`. O serviço usa somente a interface local. Se o modelo demorar ou retornar texto inválido, o corte recebe texto baseado no lance confirmado. Em **Título e descrição**, você pode fornecer modelos de texto próprios.
+
+Em **Gameplay → Saúde do bot → Configurar Telegram**, você pode parear pelo painel e enviar um teste. O chat em uso continua recebendo alertas até a confirmação de um novo pareamento.
 
 ## Checkpoints no GitHub
 
@@ -56,3 +75,28 @@ Na amostra em partidas no Samsung, um worker produziu 57,7 FPS de mediana em set
 O PettingZoo expõe a arena por `make_parallel_env`. A execução automática com políticas de rivais usa o critério de calibração em sessões reservadas no treinador. O exportador `tools.export_circuit_episodes` gera um conjunto Minari local com os episódios da rodada.
 
 O desvio de dano em área combina contorno, cor, movimento do cenário e persistência. O painel mostra exposição e tempo de saída observados. Mortes próximas a uma área são uma indicação para revisão da cena. O ensaio de políticas novas roda fora da live. O simulador pode continuar em paralelo com prioridade baixa.
+
+## Auditoria e validação por modo
+
+A aba **Desempenho** consolida o histórico do Samsung e permite baixar o CSV com os filtros ativos. A taxa de vitória usa os resultados confirmados. O saldo e os troféus por partida usam os recibos observados, e a taxa por hora usa o tempo das partidas com recibo e duração. As comparações usam o mesmo mapa, brawler, equipamento, faixa de troféus e versão registrada.
+
+O comando abaixo gera o CSV no Ubuntu pelo ambiente do BoraBrawl.
+
+```sh
+python -B -m tools.review_gameplay --audit \
+  --history ~/.local/state/borabrawl/circuit-top3/logs/gameplay_matches.jsonl \
+  --csv ~/.local/state/borabrawl/reports/auditoria-por-modo.csv
+```
+
+A arena usa aberturas dos replays fora dos mapas e sessões reservados. O saldo estimado depende da cobertura dos recibos por resultado e faixa de troféus. A promoção no Samsung exige pelo menos 20 pares reais com recibo, com extensão até 40 quando a comparação fica inconclusiva. A versão entra no lobby se preservar as duas métricas e demonstrar ganho em uma delas. Quando há cobertura suficiente, o ensaio também verifica o tempo na zona ou o saldo dos cofres. O acompanhamento dos 20 pares seguintes pode reverter a mudança no lobby.
+
+Os cenários dos 21 pares incluem posições sintéticas inspiradas em trechos anotados da Brawl Cup, da semifinal HMBLE contra Reply Totem e da fila pública do Combate Triplo. A busca usa essas posições e as dos replays liberados para treino. A confirmação usa outros mapas e sementes. O ajuste `role_play` vale para um brawler em um evento e entra no Samsung pelo mesmo ensaio de campo das demais calibrações.
+
+O comando abaixo reproduz a comparação e guarda as decisões nas cenas, os resultados dos dois lotes reservados e a elegibilidade para ensaio no aparelho. Use o ambiente Python do BoraBrawl, a partir de `app`.
+
+```sh
+python -B -m tools.compare_role_play \
+  --state-dir ~/.local/state/borabrawl/circuit-top3/data/circuit \
+  --history ~/.local/state/borabrawl/circuit-top3/logs/gameplay_matches.jsonl \
+  --report ~/.local/state/borabrawl/reports/estrategias-top3-arena.json
+```

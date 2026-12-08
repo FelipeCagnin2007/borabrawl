@@ -7,6 +7,9 @@ if [[ $(systemctl --user show borabrawl-live.service -p LoadState --value 2>/dev
         live_stopped=false
     fi
 fi
+if [[ $(systemctl --user show borabrawl-shorts.service -p LoadState --value 2>/dev/null || true) == loaded ]]; then
+    systemctl --user stop borabrawl-shorts.service
+fi
 for panel_service in borabrawl-circuit.service borabrawl.service; do
     if [[ $(systemctl --user show "$panel_service" -p LoadState --value 2>/dev/null || true) != loaded ]]; then
         continue

@@ -6,23 +6,19 @@ import math
 from pathlib import Path
 import re
 
+from circuit_audit import audit_csv, compare_outcomes, history_roots, load_audit, outcome, receipt_metrics
 from circuit_policy import read_json
-from circuit_rules import CIRCUIT, qualifying_failure
-from gameplay_review import observed_trophy_delta, read_records, trophy_adjustments, won
+from circuit_rules import CIRCUIT, EVENTS, qualifying_failure
 from utils import resolve_project_path
 
 
-ARCHIVE_NAME = re.compile(r"circuit-top3-\d{8}T\d{6}Z")
 REPLAY_NAME = re.compile(r"\d{10,16}")
 SCENE_NAME = re.compile(r"[a-z0-9_-]{1,60}\.jpg")
 
 
 def archive_roots():
     root = Path(resolve_project_path("logs/gameplay_matches.jsonl")).parent.parent
-    archive_dir = root.parent / "archives"
-    archives = {path.name: path for path in sorted(archive_dir.glob("circuit-top3-*"), reverse=True)
-                if ARCHIVE_NAME.fullmatch(path.name) and path.is_dir() and not path.is_symlink()}
-    return {"current": root, **archives}
+    return history_roots(root)
 
 
 def replay_scene(round_name, match, scene):
@@ -54,6 +50,9 @@ def _summary(rows):
     verified = [row for row in rows if row["confirmed"]]
     stats = [row["statistics"] for row in verified if row["statistics"] is not None]
     area = [row["area_hazard"] for row in verified if isinstance(row.get("area_hazard"), dict)]
+    objectives = [row["objective"] for row in verified if row.get("objective")]
+    zone = [row for row in objectives if "zone_ms" in row]
+    placements = [row for row in verified if row["outcome"] == "second"]
     streaks = defaultdict(int)
     best = 0
     for row in rows:
@@ -63,10 +62,18 @@ def _summary(rows):
         streaks[key] = streaks[key] + 1 if row["win"] and row["confirmed"] else 0
         best = max(best, streaks[key])
     return {"matches": len(rows), "confirmed": len(verified), "wins": _metric(verified, "win"), "best_streak": best,
+            "losses": sum(row["outcome"] == "loss" for row in verified),
+            "second": sum(row["outcome"] == "second" for row in verified),
+            "draws": sum(row["outcome"] == "draw" for row in verified),
             "qualified": _metric(rows, "qualified"), "goals": _metric(verified, "goals"),
             "gems": _metric(verified, "gems"), "kills": _metric(stats, "eliminations"), "deaths": _metric(stats, "deaths"),
-            "stat_matches": len(stats), "trophy_delta": _metric(verified, "trophy_delta"),
-            "trophy_matches": sum(type(row["trophy_delta"]) is int for row in verified),
+            "stat_matches": len(stats), **receipt_metrics(verified, delta_key="trophy_delta"),
+            "second_trophies": receipt_metrics(placements, delta_key="trophy_delta")["trophy_delta"] if placements else None,
+            "zone_ms": _metric(zone, "zone_ms") if zone else None,
+            "gem_carrier_deaths": _metric(objectives, "gem_carrier_deaths") if any(
+                "gem_carrier_deaths" in item for item in objectives) else None,
+            "goal_matches": sum(type(item.get("goals")) is int for item in verified),
+            "gem_matches": sum(type(item.get("gems")) is int for item in verified),
             "supers": _metric(verified, "supers"), "gadgets": _metric(verified, "gadgets"),
             "hypercharges": _metric(verified, "hypercharges"),
             "area_samples": len(area), "area_encounters": _metric(area, "encounters"),
@@ -75,29 +82,19 @@ def _summary(rows):
             "reaction_ms": _p95(row["reaction_ms"] for row in verified)}
 
 
-def performance(query):
+def _selection(query):
     roots = archive_roots()
     name = query.get("round", "current")
-    if name not in roots:
+    if name != "all" and name not in roots:
         raise ValueError("Rodada indisponível.")
-    root = roots[name]
     start, end = _timestamp(query.get("from")), _timestamp(query.get("to"), exclusive_end=True)
     if start is not None and end is not None and end <= start:
         raise ValueError("A data final precisa ser posterior à inicial.")
-    history = read_records(root / "logs/gameplay_matches.jsonl")
-    patches = trophy_adjustments(history)
-    reconciled = {row["reconciles_attempt"]: row["result"] for row in history if row.get("reconciles_attempt")
-                  and row.get("confirmed") is True}
-    axes = {key: set() for key in ("mode", "brawler", "map", "version")}
-    groups = defaultdict(list)
+    axes = {"mode": set(EVENTS), "brawler": set(), "map": set(), "version": set()}
     selected = []
-    for row in history:
-        timestamp = row.get("completed_at")
-        if (not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp) or not row.get("attempt_id")
-                or row.get("trophy_adjusts") or row.get("reconciles_attempt") or row.get("boundary")
-                or row.get("started") is False):
-            continue
-        fields = {"mode": row["mode"], "brawler": row.get("brawler", ""), "map": row.get("map") or "",
+    for row in load_audit(roots["current"], name):
+        timestamp = row["completed_at"]
+        fields = {"mode": row.get("mode"), "brawler": row["brawler"], "map": row.get("map") or "",
                   "version": row.get("policy_version") or row.get("strategy") or row.get("revision") or ""}
         for key, value in fields.items():
             if value:
@@ -105,32 +102,60 @@ def performance(query):
         if (any(query.get(key) and query[key] != value for key, value in fields.items())
                 or start is not None and timestamp < start or end is not None and timestamp >= end):
             continue
-        if row.get("confirmed") is not True and row["attempt_id"] in reconciled:
-            row = {**row, "confirmed": True, "result": reconciled[row["attempt_id"]]}
+        selected.append((row, fields))
+    return name, roots, axes, selected
+
+
+def performance_csv(query):
+    return audit_csv(row for row, _ in _selection(query)[-1])
+
+
+def performance(query):
+    name, roots, axes, selected = _selection(query)
+    rows = []
+    by_pair, by_mode, by_version = defaultdict(list), defaultdict(list), defaultdict(list)
+    evidence = defaultdict(list)
+    for row, fields in selected:
         powers = row.get("powers") or {}
-        item = {**fields, "id": row["attempt_id"], "at": timestamp, "result": row.get("result"),
-                "confirmed": row.get("confirmed") is True, "trophy_delta": observed_trophy_delta(row, patches),
-                "win": won(row["mode"], row.get("result")), "trial": (row.get("trial") or {}).get("group"),
+        result = outcome(row)
+        item = {**fields, "id": row.get("attempt_id"), "at": row["completed_at"], "result": row.get("result"),
+                "confirmed": row.get("confirmed") is True, "trophy_delta": row.get("observed_delta"),
+                "outcome": result, "win": result == "win", "trial": (row.get("trial") or {}).get("group"),
                 "qualified": row.get("circuit") == CIRCUIT and not qualifying_failure(row["mode"], row),
                 "goals": row.get("own_goals"), "gems": row.get("own_gems_collected"),
+                "seconds": row.get("seconds"), "audit_source": row["audit_source"],
                 "statistics": row.get("statistics") if row.get("statistics_confirmed") is True else None,
+                "objective": row.get("objective_metrics"),
                 "area_hazard": row.get("area_hazard"),
                 "reaction_ms": (row.get("gesture_ms") or {}).get("p95"),
                 "supers": (row.get("supers") or {}).get("consumed", 0), "gadgets": powers.get("gadget_consumed", 0),
                 "hypercharges": powers.get("hypercharge_consumed", 0)}
-        selected.append(item)
-        groups[(fields["mode"], fields["brawler"])].append(item)
-    recent = sorted(selected, key=lambda row: row["at"], reverse=True)[:50]
+        rows.append(item)
+        if mode := fields["mode"]:
+            by_pair[(mode, fields["brawler"])].append(item)
+            by_mode[mode].append(item)
+            evidence[mode].append(row)
+            if fields["version"]:
+                by_version[(mode, fields["version"])].append(item)
+    recent = [item for item in reversed(rows) if item["id"] and item["audit_source"] in roots][:50]
     for item in recent:
         match = str(round(item["at"] * 1000))
-        folder = root / "logs/gameplay_replays" / match
-        item["scenes"] = [{"label": path.stem, "url": f"/api/replay/{name}/{match}/{path.name}"}
+        replay_root = item["audit_source"]
+        folder = roots[replay_root] / "logs/gameplay_replays" / match
+        item["scenes"] = [{"label": path.stem, "url": f"/api/replay/{replay_root}/{match}/{path.name}"}
                           for path in sorted(folder.glob("*.jpg")) if SCENE_NAME.fullmatch(path.name)]
+    root = roots["current" if name == "all" else name]
     lobby = read_json(root / "data/circuit/lobby_timings.json", {})
     lobby_report = [{"action": key, "samples": len(rows), "confirmed": sum(row["confirmed"] for row in rows),
                      "unavailable": sum(row.get("outcome") == "fora da rotação" for row in rows),
                      "seconds_p95": _p95(row["seconds"] for row in rows if row["confirmed"])}
                     for key, rows in sorted(lobby.items())]
-    return {"source": "Samsung", "rounds": list(roots), "round": name, "filters": {key: sorted(values)
-            for key, values in axes.items()}, "summary": _summary(selected), "recent": recent, "lobby": lobby_report,
-            "pairs": [{"mode": key[0], "brawler": key[1], **_summary(rows)} for key, rows in sorted(groups.items())]}
+    return {"source": "Samsung", "rounds": ["all", *roots], "round": name, "filters": {key: sorted(values)
+            for key, values in axes.items()}, "summary": _summary(rows), "recent": recent, "lobby": lobby_report,
+            "unclassified": sum(item["mode"] is None for item in rows),
+            "pairs": [{"mode": mode, "brawler": brawler, **_summary(items)}
+                      for (mode, brawler), items in sorted(by_pair.items())],
+            "modes": [{"mode": mode, **_summary(by_mode[mode]), "contrast": compare_outcomes(evidence[mode])}
+                      for mode in EVENTS if not query.get("mode") or query["mode"] == mode],
+            "versions": [{"mode": mode, "version": version, **_summary(items)}
+                         for (mode, version), items in sorted(by_version.items())]}

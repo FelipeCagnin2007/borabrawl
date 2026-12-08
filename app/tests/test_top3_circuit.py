@@ -112,6 +112,34 @@ class CircuitTests(unittest.TestCase):
         self.assertAlmostEqual(current.pickups[0][0], 490, delta=1)
         self.assertAlmostEqual(current.pickups[0][1], 310, delta=1)
 
+    def test_gem_pickup_after_respawn_counts_even_below_the_old_badge(self):
+        from concurrent.futures import Future
+
+        game = np.zeros((540, 960, 3), dtype=np.uint8)
+        vision = CircuitVision()
+
+        def show_badge(number, now):
+            scanned = Future()
+            scanned.set_result(((4, 3), 60, number))
+            vision._pending = (now - 0.1, scanned, game)
+            vision._ocr_at = now
+            frame = SimpleNamespace(timestamp=now, game=game, raw=game)
+            return vision.observe(GEMS, frame, (410, 330), (), ())
+
+        show_badge(3, 1)
+        self.assertEqual(show_badge(3, 2).gems, 3)
+        outdated = Future()
+        vision._pending = (2.1, outdated, game)
+        vision.support = True
+        vision.gem_carrier_respawned()
+        self.assertTrue(outdated.cancelled())
+        self.assertIsNone(vision.frame.gems)
+        self.assertEqual(vision.collected, 3)
+        show_badge(1, 3)
+        self.assertEqual(show_badge(1, 4).gems, 1)
+        self.assertEqual(vision.collected, 4)
+        self.assertTrue(vision.support)
+
     def test_gem_vision_ignores_the_mine_face_and_magenta_combat_effects(self):
         hsv = np.zeros((540, 960, 3), dtype=np.uint8)
         cv2.ellipse(hsv, (400, 240), (8, 11), 0, 0, 360, (146, 190, 244), -1)
@@ -232,6 +260,9 @@ class CircuitTests(unittest.TestCase):
                     review.append(record(slot, f"{group}-{number}", trial={"group": group, "candidate": identity},
                                          tuning=asdict(effective(settings, slot.mode, slot.brawler)),
                                          own_goals=int(group == "candidate"),
+                                         completed_at=100 + number * 2 + int(group == "candidate"),
+                                         started_trophies=450, trophies_observed=True,
+                                         trophy_delta=7 if group == "candidate" else 5,
                                          map_id=42, gesture_ms={"p95": 245 if group == "reference" else 217}))
                 if number == 5:
                     self.assertFalse(promote_candidate(state, history, identity)["passed"])
@@ -399,10 +430,27 @@ class CircuitTests(unittest.TestCase):
         rotation.campaign.sent.assert_called_once()
         rotation.controller.press.assert_called_once_with("proceed")
 
+    def test_circuit_keeps_the_power_confirmed_on_the_character_card(self):
+        rotation = object.__new__(UsbRotation)
+        rotation.circuit = True
+        rotation.campaign = SimpleNamespace(combat_study=object())
+        rotation.manual_epoch = 0
+        rotation.runtime = SimpleNamespace(manual_epoch=0)
+        rotation.controller = Mock(brawler_power_level=7, lobby_player="Player")
+        rotation.controller.read_lobby_trophies.return_value = None
+        row = {"brawler": "8-Bit"}
+        rotation.worker = SimpleNamespace(active_lobby_brawler="8bit")
+        rotation.stage = SimpleNamespace(reward_brawler_check=False, pending_brawler_reselection=False,
+                                         brawlers_pick_data=[row], Trophy_observer=Mock(last_screen_trophies=None))
+        with patch("phone_trophies.read_lobby_power_level", return_value=1) as lobby_read:
+            self.assertTrue(rotation._verify_brawler(row, MatchSlot("8bit", HEIST)))
+            lobby_read.assert_not_called()
+        self.assertEqual(rotation.controller.brawler_power_level, 7)
+
     def test_queue_return_without_match_evidence_preserves_the_series(self):
         rotation = object.__new__(UsbRotation)
         rotation.schedule = SimpleNamespace(in_flight=SLOTS[0])
-        rotation.runtime = SimpleNamespace(finishing_for_battery=False, stopping_at_lobby=True, request_stop=Mock())
+        rotation.runtime = SimpleNamespace(finishing_for_battery=False, stopping_at_lobby=True, finish_at_lobby=Mock(return_value=True))
         rotation.interrupted = Mock(return_value=False)
         rotation.worker = SimpleNamespace(lobby_automator=Mock(), lobby_start_retry_interval=8.0)
         rotation.try_after, rotation.launch_at, rotation.match_started_at = 0, 10, None
@@ -415,6 +463,7 @@ class CircuitTests(unittest.TestCase):
             self.assertFalse(rotation.launch_next())
         self.assertIsNone(rotation.in_flight)
         rotation._record_unconfirmed.assert_called_once_with("Jogar não abriu uma partida confirmada.", no_match=True)
+        rotation.runtime.finish_at_lobby.assert_called_once_with()
 
     def test_circuit_plays_verified_brawlers_while_other_names_are_pending(self):
         with TemporaryDirectory() as folder:
@@ -497,6 +546,8 @@ class CircuitTests(unittest.TestCase):
                 settings = proposed if group == "candidate" else baseline
                 review.append(record(slot, f"trial-{index}", trial=trial, map_id=81,
                                      own_goals=int(group == "candidate"),
+                                     completed_at=100 + index, started_trophies=450, trophies_observed=True,
+                                     trophy_delta=7 if group == "candidate" else 5,
                                      tuning=asdict(effective(settings, slot.mode, slot.brawler)),
                                      gesture_ms={"p95": 160 if group == "candidate" else 180}))
             trial, result = automatic_trial(state, history, progress, {slot.mode}, context)

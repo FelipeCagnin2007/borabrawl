@@ -17,7 +17,7 @@ GIB = 1024 ** 3
 
 
 class CircuitTraining:
-    def __init__(self, path, history, *, persistent=False):
+    def __init__(self, path, history, *, persistent=False, live_root=None):
         self.path = Path(path)
         self.history = Path(history)
         self._process = None
@@ -36,6 +36,11 @@ class CircuitTraining:
         self._monitor = read_json(self.path / "monitor.json", {})
         self._next_review_at = 0.0
         self._complete = (self.path / "certification.json").is_file()
+        self._permit = None
+        if live_root is not None:
+            from .live_training import TrainingPermit
+
+            self._permit = TrainingPermit(live_root)
 
     def _has_space(self):
         now = time.monotonic()
@@ -69,7 +74,7 @@ class CircuitTraining:
         process, self._process = self._process, None
         self._workers = 0
         if process is not None and process.poll() is None:
-            self._signal(process, signal.SIGTERM)
+            self._signal(process, signal.SIGKILL if self._phase == "paused-live" else signal.SIGTERM)
             if self._phase in {"paused", "throttled"}:
                 self._signal(process, signal.SIGCONT)
             try:
@@ -117,6 +122,11 @@ class CircuitTraining:
         with self._lock:
             if self._closed:
                 return
+            if self._permit is not None and not self._permit.acquire():
+                self._pause_for_live()
+                return
+            if self._phase == "paused-live":
+                self._phase = "paused" if self._process is not None or paused else "waiting"
             if complete or not self._has_space():
                 self._stop_process()
                 self._phase = "complete" if complete else "storage"
@@ -162,7 +172,7 @@ class CircuitTraining:
             workers = 1
             if self._persistent:
                 benchmark = read_json(self.path / "worker_limits.json", {})
-                cap = 2 if playing else 1 if phone_busy else 3
+                cap = 1 if playing or phone_busy else 3
                 limit = benchmark.get("playing" if playing else "idle", 1)
                 if type(limit) is int:
                     workers = max(1, min(cap, limit))
@@ -189,6 +199,17 @@ class CircuitTraining:
                 self._phase = "training"
                 self._launches += 1
                 self._workers = workers
+
+    def _pause_for_live(self):
+        from .live_training import group_stopped
+
+        process = self._process
+        if process is not None:
+            self._signal(process, signal.SIGSTOP)
+            if not group_stopped(process.pid):
+                return
+        self._phase = "paused-live"
+        self._permit.release()
 
     def _runtime_status(self):
         impact = {key: {"samples": len(rows), "fps": round(median(row[0] for row in rows), 1),
@@ -224,3 +245,5 @@ class CircuitTraining:
         with self._lock:
             self._closed = True
             self._stop_process()
+            if self._permit is not None:
+                self._permit.release()

@@ -82,7 +82,10 @@ from runtime_control import (
 )
 from runtime_metrics import metrics_path_for_pid, write_metrics
 from stage_manager import StageManager
-from state_finder import PHONE_CONNECTION_STATES, get_state, is_in_brawl_pass, is_in_star_road
+from state_finder import (
+    PHONE_CONNECTION_STATES, PHONE_REWARD_CONFIRMATIONS, POST_DISCONNECT_REWARDS, get_state, is_in_brawl_pass,
+    is_in_star_road, PRESTIGE_REWARD_STATES,
+)
 from telegram_control import TelegramControlServer
 from time_management import TimeManagement
 from core.integration import (
@@ -159,7 +162,7 @@ def apply_play_order(queue_data):
     return ordered
 
 
-OUT_OF_MATCH_REWARD_STATES = {"prestige_reward", "trophy_reward", "trophy_milestone"}
+OUT_OF_MATCH_REWARD_STATES = PRESTIGE_REWARD_STATES | {"trophy_reward", "trophy_milestone"}
 TROPHY_REWARD_FOLLOWUP_STATES = {"reward_unlock", "resource_reward"}
 STAR_DROP_STATES = {
     "star_drop",
@@ -231,6 +234,8 @@ def normalize_detected_state(
     if detected_state in OUT_OF_MATCH_REWARD_STATES:
         if detected_state == "trophy_milestone":
             return detected_state
+        if detected_state == "phone_prestige_brawler_reward":
+            return previous_state or "match"
         if detected_state == "prestige_reward" and not prestige_reward_allowed:
             return previous_state or "match"
         allowed_context = (
@@ -252,7 +257,24 @@ def should_accept_lobby_after_match(pending_for, confirm_seconds):
     return pending_for >= confirm_seconds
 
 
-def protect_usb_match_from_reward(state, *, match_pending):
+def observe_phone_prestige_reward(previous, state, frame_time):
+    """Confirm the visually detected receipt on distinct, consecutive frames."""
+    if state not in PRESTIGE_REWARD_STATES or frame_time <= 0:
+        return None, False
+    confirmed = previous is not None and previous[0] == state and 0.35 <= frame_time - previous[1] <= 4.0
+    return (state, frame_time), confirmed
+
+
+def protect_usb_match_from_reward(state, *, match_pending, match_started=True, after_expired_disconnect=False,
+                                  confirmed_prestige=False):
+    if state in PRESTIGE_REWARD_STATES and confirmed_prestige:
+        return state
+    if state == "phone_prestige_brawler_reward":
+        return "match"
+    if state == "phone_daily_series":
+        return "match" if match_pending and match_started and not after_expired_disconnect else state
+    if after_expired_disconnect and state in POST_DISCONNECT_REWARDS:
+        return state
     if match_pending and state in (OUT_OF_MATCH_REWARD_STATES | TROPHY_REWARD_FOLLOWUP_STATES | STAR_DROP_STATES):
         return "match"
     return state
@@ -399,7 +421,8 @@ def pyla_main(data, *, managed=None):
                 queue = apply_session_resume_to_queue(queue, self.instance_id)
             if not queue:
                 raise ValueError("No valid brawler data found. Add a brawler configuration in the Hub before starting.")
-            save_queue_data(queue)
+            if managed is None or getattr(managed, "collab_control", None) is None:
+                save_queue_data(queue)
 
             current_playstyle = load_toml_as_dict("cfg/bot_config.toml").get(
                 "current_playstyle", "team_showdown.pyla"
@@ -445,7 +468,11 @@ def pyla_main(data, *, managed=None):
                 runtime_control=self.runtime_control,
             )
             self.rotation = None
-            if managed is not None:
+            if managed is not None and getattr(managed, "collab_control", None) is not None:
+                from collab_rotation import CollabRotation
+
+                self.rotation = CollabRotation(self, managed, queue)
+            elif managed is not None:
                 from usb_rotation import UsbRotation
 
                 self.rotation = UsbRotation(self, managed, queue)
@@ -489,6 +516,7 @@ def pyla_main(data, *, managed=None):
             self.match_launch_pending = False
             self.pending_lobby_since = None
             self.pending_lobby_notice = 0.0
+            self.phone_prestige_frame = None
             self.last_ignored_prestige_state_time = 0.0
             self.last_ignored_star_drop_state_time = 0.0
             self.guarded_state = None
@@ -610,6 +638,8 @@ def pyla_main(data, *, managed=None):
             return None
 
         def start_state_checker(self):
+            if getattr(self.rotation, "collab", False) is True:
+                return
             if self.state_checker_thread and self.state_checker_thread.is_alive():
                 return
             self.state_checker_stop_event.clear()
@@ -633,9 +663,14 @@ def pyla_main(data, *, managed=None):
             with self.state_lock:
                 return self.state
 
-        def protect_usb_match_state(self, state):
+        def protect_usb_match_state(self, state, *, confirmed_prestige=False):
+            pending = self.rotation is not None and self.rotation.in_flight is not None
+            reward_state = "resource_reward" if state == "phone_daily_series" else state
             return protect_usb_match_from_reward(
-                state, match_pending=self.rotation is not None and self.rotation.in_flight is not None,
+                state, match_pending=pending, match_started=pending and self.rotation.match_started_at is not None,
+                after_expired_disconnect=bool(pending and reward_state in POST_DISCONNECT_REWARDS
+                                              and self.rotation.may_settle_displaced_after_inactivity(reward_state)),
+                confirmed_prestige=confirmed_prestige,
             )
 
         def state_checker_loop(self):
@@ -647,41 +682,77 @@ def pyla_main(data, *, managed=None):
                     continue
                 last_checked_frame_time = frame_time
                 try:
-                    self.set_latest_state(self.protect_usb_match_state(get_state(frame)))
+                    detected = get_state(frame, distinguish_daily_series=self.rotation is not None)
+                    if managed is not None:
+                        managed.shorts_match.gate(detected, frame_time)
+                    self.set_latest_state(self.protect_usb_match_state(detected))
                 except Exception as exc:
                     runtime_log.log_warn("recovery", f"State checker failed: {exc}")
                     self.state_checker_stop_event.wait(0.1)
 
-        def handle_detected_state(self, state):
-            state = self.protect_usb_match_state(state)
+        def handle_detected_state(self, state, evidence_frame=None, *, confirmed_prestige=False):
+            state = self.protect_usb_match_state(state, confirmed_prestige=confirmed_prestige)
             if state is None:
                 return
+            recovery_state = "phone_event_gift" if state == "phone_event_gift" else None
+            daily_series = state in {"phone_daily_series", "phone_event_gift"}
+            if state == "phone_daily_series":
+                state = "resource_reward"
+            elif state == "phone_event_gift":
+                state = "daily_star_drop"
             self.set_latest_state(state)
             self.guarded_state = state
+            if getattr(self.rotation, "collab", False) is True and self.rotation.handle_overlay(state):
+                self.window_controller.release_movement()
+                return
             if managed is not None and getattr(managed, "lobby_learning", None) is not None:
                 managed.lobby_learning.observe(state)
             runtime_log.log_info("state", format_state_label(state))
+            stalled_drop = False
             if self.rotation is None:
                 on_queue_file_changed(self.Stage_manager)
             else:
-                pending_until = self.rotation.launch_at + 225 if self.rotation.in_flight else 0.0
+                if state == "phone_battle_highlight":
+                    self.window_controller.release_movement()
+                    self.rotation.handle_battle_highlight()
+                    return
+                pending_until = self.rotation.result_deadline
                 unsettled = (self.rotation.in_flight is not None or self.rotation.queue_attempt is not None
                              or bool(getattr(self.rotation.campaign, "pending", None)))
-                recovery = managed.lobby_action(state, pending=unsettled)
+                post_disconnect_drop = (state in POST_DISCONNECT_REWARDS
+                                         and self.rotation.may_settle_displaced_after_inactivity(state))
+                if (daily_series or state in PHONE_REWARD_CONFIRMATIONS or post_disconnect_drop
+                        or confirmed_prestige) and unsettled:
+                    self.window_controller.release_movement()
+                    if not daily_series and not post_disconnect_drop and time.monotonic() < pending_until:
+                        return
+                    self.rotation.close_displaced_match()
+                    unsettled = False
+                recovery = ("pass" if state == "phone_session_conflict" else
+                            managed.lobby_action(recovery_state or state, pending=unsettled))
                 if recovery == "hold":
                     return
+                stalled_drop = (state in STAR_DROP_STATES and recovery == "handle"
+                                and managed.lobby_recovery is not None and managed.lobby_recovery.retries > 0)
+                if state == "phone_inactive" and self.rotation.in_flight is not None:
+                    self.rotation.inactive_during_match = True
                 if managed.recover_game_connection(state, pending_until=pending_until, local_retry=recovery == "handle"):
                     self.window_controller.release_movement()
                     if managed.finishing_for_battery and time.monotonic() >= pending_until:
                         self.rotation.reserve_battery("O jogo perdeu a conexão antes de confirmar o último resultado.")
                     return
-                if state.startswith("end_") and not self.rotation.may_record(state):
+                if state.startswith("end_") and not self.rotation.may_record(state, evidence_frame):
                     self.Play.time_since_last_proceeding = time.time()
                     return
             adaptive = getattr(self.Play, "adaptive_ball", None)
             trophy = self.Stage_manager.Trophy_observer
             matches_before = trophy.match_counter if adaptive is not None else None
-            self.Stage_manager.do_state(state, None)
+            if confirmed_prestige:
+                self.Stage_manager.handle_prestige_reward(confirmed_on_phone=True)
+            elif stalled_drop:
+                self.Stage_manager.handle_star_drop(stalled=True)
+            else:
+                self.Stage_manager.do_state(state, None)
             if adaptive is not None and trophy.match_counter > matches_before:
                 if self.rotation is not None:
                     self.rotation.result(trophy.last_match_record, adaptive)
@@ -690,7 +761,8 @@ def pyla_main(data, *, managed=None):
             if state != "match":
                 self.Play.time_since_last_proceeding = time.time()
 
-        def apply_state_context_guard(self, detected_state, previous_state, *, allow_panel_escape=False):
+        def apply_state_context_guard(self, detected_state, previous_state, *, allow_panel_escape=False,
+                                      confirmed_prestige=False):
             now = time.time()
             if detected_state in MATCH_RESULT_STATES or (
                 detected_state and str(detected_state).startswith("end_")
@@ -712,7 +784,7 @@ def pyla_main(data, *, managed=None):
                 or now <= self.post_match_reward_until
                 or reward_chain_active
             )
-            state = normalize_detected_state(
+            state = detected_state if confirmed_prestige else normalize_detected_state(
                 detected_state,
                 previous_state=previous_state,
                 lobby_seen_since_match=self.lobby_seen_since_match,
@@ -788,6 +860,8 @@ def pyla_main(data, *, managed=None):
                 state in OUT_OF_MATCH_REWARD_STATES
                 or state in STAR_DROP_STATES
                 or state in TROPHY_REWARD_FOLLOWUP_STATES
+                or state in PHONE_REWARD_CONFIRMATIONS
+                or state in {"claw_reward", "phone_daily_series", "phone_event_gift"}
             ):
                 self.reward_chain_seen = True
             return state
@@ -827,17 +901,37 @@ def pyla_main(data, *, managed=None):
 
                 runtime_log.log_info("recovery", "Idle disconnect detected; pressed Reload.")
 
-        def manage_time_tasks(self, frame):
+        def manage_time_tasks(self, frame, frame_time=0.0):
+            collab = getattr(self.rotation, "collab", False) is True
             if managed is not None:
-                self.Time_management.thresholds["state_check"] = (
-                    1.5 if self.guarded_state in {"match", "match_intro", "match_making"} else .55
-                )
+                if collab:
+                    self.Time_management.thresholds["state_check"] = self.rotation.state_interval(self.guarded_state)
+                else:
+                    active = self.guarded_state in {"match", "match_intro", "match_making"}
+                    interval = 1.5 if active else .55
+                    if getattr(self.rotation, "prestige_adaptive", False) is True:
+                        seen = self.get_latest_state()
+                        if not active or seen in MATCH_RESULT_STATES or seen in {"lobby", "phone_battle_highlight"}:
+                            interval = .28
+                    self.Time_management.thresholds["state_check"] = interval
             if self.Time_management.state_check():
-                screenshot_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                allow_panel_escape = (
-                    is_in_brawl_pass(screenshot_bgr) or is_in_star_road(screenshot_bgr)
-                )
-                detected_state = self.protect_usb_match_state(get_state(frame))
+                if collab:
+                    detected = self.rotation.detect_state(frame)
+                else:
+                    detected = get_state(frame, distinguish_daily_series=self.rotation is not None)
+                allow_panel_escape = False
+                if not collab or detected in {"brawler_selection", "shop"} and self.guarded_state == "match":
+                    screenshot_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    allow_panel_escape = is_in_brawl_pass(screenshot_bgr) or is_in_star_road(screenshot_bgr)
+                if managed is not None:
+                    managed.shorts_match.gate(detected, frame_time)
+                confirmed_prestige = False
+                if self.rotation is not None:
+                    self.phone_prestige_frame, seen = observe_phone_prestige_reward(
+                        self.phone_prestige_frame, detected, frame_time)
+                    pending = self.rotation.in_flight is not None
+                    confirmed_prestige = seen and (not pending or time.monotonic() >= self.rotation.result_deadline)
+                detected_state = self.protect_usb_match_state(detected, confirmed_prestige=confirmed_prestige)
                 if detected_state is None and self.rotation is not None and self.rotation.event_menu.is_stalled_menu(frame):
                     detected_state = "event_selection"
                 previous_state = self.guarded_state
@@ -845,6 +939,7 @@ def pyla_main(data, *, managed=None):
                     detected_state,
                     previous_state,
                     allow_panel_escape=allow_panel_escape,
+                    confirmed_prestige=confirmed_prestige,
                 )
                 if previous_state == "match" and state != "match":
                     if hasattr(self.Play, "reset_match_control_state"):
@@ -865,9 +960,11 @@ def pyla_main(data, *, managed=None):
                             self.active_match_brawler = active
                             self.Stage_manager.active_match_brawler = active
                 if state is not None:
-                    self.handle_detected_state(state)
+                    self.handle_detected_state(state, frame if state == detected else None,
+                                               confirmed_prestige=confirmed_prestige)
                 elif self.rotation is not None:
-                    managed.lobby_action(None, pending=self.rotation.in_flight is not None)
+                    if getattr(self.rotation, "collab", False) is not True or not self.rotation.handle_overlay(None):
+                        managed.lobby_action(None, pending=self.rotation.in_flight is not None)
                 if state == "lobby":
                     self.match_launch_pending = self.rotation is None or self.rotation.in_flight is not None
                 self.handle_stuck_recovery(state)
@@ -1390,7 +1487,13 @@ def pyla_main(data, *, managed=None):
                 self.last_processed_frame_id = frame_id
 
                 with profiler.time_stage("manage_time_tasks"):
-                    self.manage_time_tasks(frame)
+                    self.manage_time_tasks(frame, last_ft)
+                if phone_frame is not None and getattr(self.rotation, "collab", False) is True and self.state == "match":
+                    latest_phone = self.window_controller.latest()
+                    if (latest_phone is not None and latest_phone.game is not None
+                            and latest_phone.geometry == phone_frame.geometry and latest_phone.number > phone_frame.number):
+                        phone_frame, frame = latest_phone, latest_phone.game
+                        self.last_processed_frame_id = phone_frame.number
                 brawler = self._get_play_brawler_name()
                 self.Play.current_brawler = brawler
                 with profiler.time_stage("play_main"):

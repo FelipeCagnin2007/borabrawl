@@ -75,6 +75,7 @@ class TrainingClient:
         fresh = 0 <= time.time() - saved.get("updated_at", 0) < HEARTBEAT_SECONDS
         status = self._monitor.status()
         status.update(saved if fresh else {"phase": "paused" if paused else "stopped", "workers": 0})
+        status["manually_paused"] = paused
         status.update(round=self.round, device_policy=revision(active_policy(self.path)))
         plan = load_plan(self.path)
         custom = read_json(self.path / "custom/training.json", {})
@@ -121,13 +122,14 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    trainer = CircuitTraining(state, args.state_dir / "logs/gameplay_matches.jsonl", persistent=True)
+    trainer = CircuitTraining(state, args.state_dir / "logs/gameplay_matches.jsonl", persistent=True,
+                              live_root=args.state_dir.parent)
     try:
         while not stop.is_set():
             raw = read_json(state / "phone_health.json", {})
             health = raw if 0 <= time.time() - raw.get("updated_at", 0) < HEARTBEAT_SECONDS else {}
             paused = read_json(state / "trainer_control.json", {}).get("paused") is True
-            trainer.tick(playing=bool(health.get("playing") or health.get("live")),
+            trainer.tick(playing=bool(health.get("playing")),
                          fps=health.get("fps"), p95=health.get("p95"),
                          connected=health.get("connected", True), paused=paused, phone_busy=health.get("phone_busy", False))
             status = trainer.runtime_status()

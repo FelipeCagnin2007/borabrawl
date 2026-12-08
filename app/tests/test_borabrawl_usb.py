@@ -21,6 +21,42 @@ from trophy_observer import TrophyObserver
 
 
 class UsbStartupTests(unittest.TestCase):
+    def test_claw_button_is_retried_on_fresh_frames_until_the_reward_opens(self):
+        controller = Mock()
+        run = GameRun(controller, [], threading.Event())
+        run._stop.wait = Mock()
+        screen = np.zeros((540, 960, 3), dtype=np.uint8)
+        controller.latest.side_effect = [
+            SimpleNamespace(number=number, game=screen, timestamp=42)
+            for number in (1, 1, 2, 3)
+        ]
+        with (patch("borabrawl_web.session.time.monotonic", return_value=5),
+              patch("borabrawl_web.session.time.time", return_value=42),
+              patch("state_finder.is_in_phone_claw_reward", side_effect=(True, True, False)),
+              patch("state_finder.get_phone_claw_release_button", return_value=(857, 431))):
+            run._complete_claw_reward(5)
+
+        self.assertEqual(controller.click.call_count, 2)
+        self.assertTrue(all(tap.args == (857, 431) and tap.kwargs == {"delay": .11}
+                            for tap in controller.click.call_args_list))
+
+    def test_reward_recovery_only_resumes_after_two_fresh_lobby_frames(self):
+        controller = Mock()
+        controller.is_game_visible.return_value = True
+        run = GameRun(controller, [], threading.Event())
+        run._phase = "stopped"
+        run.resume_after_reward = True
+        frame = np.zeros((540, 960, 3), dtype=np.uint8)
+        controller.latest.side_effect = [
+            SimpleNamespace(number=index, game=frame, timestamp=stamp)
+            for index, stamp in ((10, 8), (11, 10), (12, 10), (12, 10), (13, 10))
+        ]
+        with patch("borabrawl_web.session.time.time", return_value=10), patch(
+            "state_finder.get_state", side_effect=["claw_reward", "lobby", "lobby"],
+        ):
+            self.assertEqual([run.has_returned_to_reward_lobby() for _ in range(5)],
+                             [False, False, False, False, True])
+
     def test_circuit_capture_rate_counts_frames_the_engine_did_not_process(self):
         session = object.__new__(Session)
         session._capture_sample = session._capture_fps = None
@@ -61,23 +97,24 @@ class UsbStartupTests(unittest.TestCase):
     def test_najia_follows_up_once_with_a_fresh_target(self):
         self.phone.width = 960
         self.phone.press = Mock(return_value=True)
-        self.phone.configure_match_attack("showdown-trio", "najia", "candidate")
         enemy = SimpleNamespace(position=(340, 250), shield=False)
         view = SimpleNamespace(own=SimpleNamespace(position=(200, 250)), enemies=[enemy])
         clear = Mock(return_value=True)
-        with patch("borabrawl_web.phone.time.monotonic", return_value=10) as clock, patch(
-            "borabrawl_web.phone.time.time", return_value=42
-        ):
-            self.assertTrue(self.phone.cast_combat(0, tap=True))
-            self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
-            clock.return_value = 10.30
-            self.assertFalse(self.phone.try_secondary_attack(view, 41, clear=clear))
-            clear.return_value = False
-            self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
-            clear.return_value = True
-            self.assertTrue(self.phone.try_secondary_attack(view, 42, clear=clear))
-            self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
-        self.assertEqual(self.phone.press.call_count, 2)
+        for mode in ("showdown-trio", "bounty"):
+            self.phone.configure_match_attack(mode, "najia", "candidate")
+            with (self.subTest(mode=mode),
+                  patch("borabrawl_web.phone.time.monotonic", return_value=10) as clock,
+                  patch("borabrawl_web.phone.time.time", return_value=42)):
+                self.assertTrue(self.phone.cast_combat(0, tap=True))
+                self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
+                clock.return_value = 10.30
+                self.assertFalse(self.phone.try_secondary_attack(view, 41, clear=clear))
+                clear.return_value = False
+                self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
+                clear.return_value = True
+                self.assertTrue(self.phone.try_secondary_attack(view, 42, clear=clear))
+                self.assertFalse(self.phone.try_secondary_attack(view, 42, clear=clear))
+        self.assertEqual(self.phone.press.call_count, 4)
 
     def test_najia_does_not_follow_up_while_carrying_or_after_kicking(self):
         self.phone.width = 960
@@ -141,6 +178,38 @@ class UsbStartupTests(unittest.TestCase):
         self.assertEqual(lead[0], rival.position[0])
         self.assertGreater(lead[1], rival.position[1] + 15)
 
+    def test_najia_prefers_a_reachable_wounded_target_in_bounty(self):
+        from brawl_ball_vision import Fighter
+        from phone_secondary_attack import aimed_secondary_target, secondary_attack_timing
+
+        origin = (300, 220)
+        shielded = Fighter((325, 220), shield=True)
+        healthy = Fighter((375, 220), fraction=.95)
+        wounded = Fighter((404, 230), fraction=.28)
+        remote = Fighter((466, 245), fraction=.15)
+        closing = Fighter((366, 265), fraction=.12, velocity=(0, 185))
+        enemies = (shielded, healthy, wounded, remote, closing)
+        timing = secondary_attack_timing("bounty", "najia")
+        open_lane = lambda _, point: point[1] < 275
+        self.assertEqual(aimed_secondary_target(origin, enemies, timing, 32, open_lane, gesture_time=.085),
+                         wounded.position)
+        self.assertEqual(aimed_secondary_target(origin, enemies, timing, 32,
+                                               lambda _, point: point == healthy.position, gesture_time=.085),
+                         healthy.position)
+
+    def test_najia_does_not_lead_a_moving_target_through_a_wall(self):
+        from brawl_ball_vision import Fighter
+        from phone_secondary_attack import aimed_secondary_target, secondary_attack_timing
+
+        origin = (300, 220)
+        rival = Fighter((410, 220), fraction=.20, velocity=(0, 150))
+        timing = secondary_attack_timing("bounty", "najia")
+        clear = lambda *_: True
+        in_open = aimed_secondary_target(origin, (rival,), timing, 32, clear, gesture_time=.085)
+        self.assertGreater(in_open[1], rival.position[1] + 30)
+        self.assertEqual(aimed_secondary_target(origin, (rival,), timing, 32, clear, gesture_time=.085,
+                                               walk=lambda *_: False), rival.position)
+
     def test_stop_closes_the_configured_game(self):
         self.phone.usb_state = Mock(return_value="device")
         self.phone._shell.side_effect = ["", ""]
@@ -202,6 +271,41 @@ class UsbStartupTests(unittest.TestCase):
 
 
 class SharedControlTests(unittest.TestCase):
+    def test_other_device_dialog_waits_without_retrying_and_clears_after_lobby(self):
+        controller = Mock()
+        run = GameRun(controller, [], threading.Event())
+        run.lobby_recovery = Mock()
+        self.assertTrue(run.recover_game_connection("phone_session_conflict", pending_until=125))
+        self.assertIn("Outro dispositivo", run.gameplay["notice"])
+        self.assertTrue(run.recover_game_connection("phone_session_conflict", local_retry=True))
+        controller.click.assert_not_called()
+        controller.restart_brawl_stars.assert_not_called()
+        self.assertFalse(run.recover_game_connection("lobby"))
+        self.assertEqual(run.gameplay["notice"], "")
+
+    def test_inactivity_can_reload_once_without_closing_the_pending_attempt(self):
+        controller = Mock()
+        controller.screenshot.return_value = np.zeros((540, 960, 3), dtype=np.uint8)
+        run = GameRun(controller, [], threading.Event())
+        run.lobby_recovery = Mock()
+        with (patch("borabrawl_web.session.time.monotonic", return_value=100) as clock,
+              patch("state_finder.get_phone_inactivity_reload_button", return_value=(480, 483))):
+            self.assertTrue(run.recover_game_connection("phone_inactive", pending_until=125))
+            clock.return_value = 104
+            run.recover_game_connection("phone_inactive", pending_until=125)
+            controller.click.assert_not_called()
+            clock.return_value = 105
+            run.recover_game_connection("phone_inactive", pending_until=125)
+            controller.click.assert_called_once_with(480, 483)
+            self.assertFalse(run.inactive_reward_ready(116))
+            self.assertTrue(run.inactive_reward_ready(117))
+            clock.return_value = 121
+            run.recover_game_connection("phone_inactive", pending_until=125)
+            controller.click.assert_called_once()
+            controller.restart_brawl_stars.assert_not_called()
+            run.confirm_game_connection()
+            self.assertFalse(run.inactive_reward_ready(126))
+
     def test_connection_recovery_preserves_the_active_attempt_and_backs_off(self):
         controller = Mock()
         controller.screenshot.return_value = np.zeros((540, 960, 3), dtype=np.uint8)
@@ -255,6 +359,22 @@ class SharedControlTests(unittest.TestCase):
 
 
 class PhoneResultTests(unittest.TestCase):
+    def test_other_device_dialog_requires_the_conflict_text_and_reload_button(self):
+        screen = np.zeros((456, 960, 3), dtype=np.uint8)
+        screen[276:426, 271:677] = 43
+        screen[399:417, 432:519] = 225
+        from state_finder import is_phone_session_conflict
+
+        with (patch("state_finder._phone_text_cache", {}),
+              patch("state_finder.extract_text_strings",
+                    side_effect=(["Conexão perdida"], ["Outro dispositivo está conectado a esse", "jogo."],
+                                 ["Recarregar"]))):
+            self.assertTrue(is_phone_session_conflict(screen))
+        with (patch("state_finder._phone_text_cache", {}),
+              patch("state_finder.extract_text_strings",
+                    side_effect=(["Conexão perdida"], ["A conexão com o servidor caiu."]))):
+            self.assertFalse(is_phone_session_conflict(screen))
+
     def test_phone_connection_screens_require_both_layout_and_text(self):
         screen = np.zeros((456, 960, 3), dtype=np.uint8)
         with (patch("state_finder._phone_text_cache", {}), patch("state_finder.extract_text_strings") as read):

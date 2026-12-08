@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import math
@@ -44,7 +45,9 @@ class Panel:
             raise web.HTTPForbidden()
         response = await handler(request)
         if not response.prepared:
-            response.headers["Cache-Control"] = "no-store"
+            versioned = request.path in {"/static/panel.css", "/static/panel.js", "/static/trophies.js", "/static/shorts.js"} and request.query.get("v")
+            icon = request.path.startswith("/static/game-icons/") and request.path.endswith(".webp")
+            response.headers["Cache-Control"] = ("private, max-age=604800, immutable" if versioned or icon else "no-store")
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
             response.headers["Content-Security-Policy"] = (
@@ -58,16 +61,26 @@ class Panel:
         app.router.add_get("/", self.index)
         app.router.add_static("/static", STATIC)
         app.router.add_get("/api/status", self.status)
+        app.router.add_get("/api/trophies", self.trophies)
         app.router.add_get("/api/setup", self.get_setup)
         app.router.add_put("/api/setup", self.save_setup)
         app.router.add_post("/api/game/open", self.open_game)
-        app.router.add_post(r"/api/bot/{action:start|start-circuit|pause|resume|stop|stop-at-lobby|review-continue}", self.command)
+        app.router.add_post(r"/api/bot/{action:start|start-circuit|start-prestige|start-collab|pause|resume|stop|stop-at-lobby|review-continue}", self.command)
+        app.router.add_post("/api/bot/selection", self.select_gameplay)
+        app.router.add_post("/api/telegram/collab/config", self.configure_collab)
+        app.router.add_post("/api/telegram/collab/team", self.authorize_collab_room)
+        app.router.add_get("/api/telegram/collab/request", self.pending_collab)
+        app.router.add_post("/api/telegram/collab/request", self.confirm_collab)
         app.router.add_post(r"/api/live/{action:start|stop}", self.live_command)
         app.router.add_put("/api/training/plan", self.save_training_plan)
         app.router.add_post(r"/api/training/{action:start|pause|resume|stop|rollback/[a-f0-9]+}", self.training_command)
         app.router.add_get("/api/performance", self.performance)
+        app.router.add_get("/api/performance/audit.csv", self.performance_audit)
         app.router.add_get("/api/replay/{round}/{match}/{scene}", self.replay)
         app.router.add_get("/ws", self.websocket)
+        from .shorts_panel import ShortsPanel
+
+        ShortsPanel(self.origin).routes(app)
         app.on_shutdown.append(self.close_viewers)
         return app
 
@@ -75,7 +88,18 @@ class Panel:
         return web.FileResponse(STATIC / "index.html")
 
     async def status(self, request):
+        if request.query.get("view") == "compact":
+            return web.json_response(await asyncio.to_thread(self.session.status, compact=True))
         return web.json_response(await asyncio.to_thread(self.session.status))
+
+    async def trophies(self, request):
+        try:
+            snapshot = await asyncio.to_thread(self.session.trophy_panel.snapshot,
+                                               request.query.get("period", "7d"),
+                                               request.query.getall("brawler", None))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(snapshot)
 
     async def get_setup(self, request):
         return web.json_response(await asyncio.to_thread(self.session.setup))
@@ -91,6 +115,53 @@ class Panel:
 
     async def command(self, request):
         return await self.mutate(self.session.command, request.match_info["action"])
+
+    async def select_gameplay(self, request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            return web.json_response({"error": "Seleção de jogo inválida."}, status=400)
+        return await self.mutate(self.session.select_gameplay, payload)
+
+    @staticmethod
+    def require_telegram(request):
+        from circuit_policy import read_json
+        from .operations import TELEGRAM_LOCAL_HEADER, telegram_local_key
+
+        config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "borabrawl"
+        try:
+            pair = read_json(config / "telegram.json", {})
+        except (ValueError, OSError):
+            raise web.HTTPForbidden() from None
+        expected = telegram_local_key(pair) if isinstance(pair, dict) else None
+        supplied = request.headers.get(TELEGRAM_LOCAL_HEADER, "").encode()
+        if not expected or not hmac.compare_digest(supplied, expected.encode()):
+            raise web.HTTPForbidden()
+
+    async def _collab_mutation(self, request, operation):
+        self.require_telegram(request)
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            return web.json_response({"error": "Pedido do Collab inválido."}, status=400)
+        return await self.mutate(operation, payload)
+
+    async def configure_collab(self, request):
+        return await self._collab_mutation(request, self.session.configure_collab)
+
+    async def authorize_collab_room(self, request):
+        return await self._collab_mutation(request, self.session.authorize_collab_room)
+
+    async def pending_collab(self, request):
+        self.require_telegram(request)
+        return web.json_response(await asyncio.to_thread(self.session.pending_collab))
+
+    async def confirm_collab(self, request):
+        return await self._collab_mutation(request, self.session.confirm_collab)
 
     async def open_game(self, request):
         return await self.mutate(self.session.show_game, None)
@@ -115,6 +186,16 @@ class Panel:
             return web.json_response(await asyncio.to_thread(performance, request.query))
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+
+    async def performance_audit(self, request):
+        from .performance import performance_csv
+
+        try:
+            content = await asyncio.to_thread(performance_csv, request.query)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.Response(text=content, content_type="text/csv",
+                            headers={"Content-Disposition": 'attachment; filename="borabrawl-partidas.csv"'})
 
     async def replay(self, request):
         from .performance import replay_scene
@@ -143,10 +224,11 @@ class Panel:
         ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 78])
         return struct.pack(">IHH", frame.geometry, width, height) + jpg.tobytes() if ok else b""
 
-    async def send_frames(self, ws, *, game_only=False, timestamps=False, preview=False):
+    async def send_frames(self, ws, *, game_only=False, timestamps=False, preview=False, shorts=False):
         last_id = 0
         game_visible = False
         next_focus_check = 0.0
+        next_shorts = 0.0
         clock = asyncio.get_running_loop().time
         next_tick = clock()
         try:
@@ -156,6 +238,11 @@ class Panel:
                 covered = game_only and getattr(run, "waiting_for_relaunch_video", False) is True
                 if covered:
                     available = False
+                if shorts and clock() >= next_shorts:
+                    match = getattr(run, "shorts_match", None)
+                    usable = match and run.phase in {"running", "pausing"} and available
+                    await ws.send_json({"shorts": match.snapshot() if usable else None})
+                    next_shorts = clock() + .15
                 if game_only and (not available or clock() >= next_focus_check):
                     try:
                         visible = available and await asyncio.to_thread(self.session.controller.is_game_visible)
@@ -211,13 +298,14 @@ class Panel:
     async def websocket(self, request):
         game_only = request.query.get("source") == "game"
         timestamps = game_only and request.query.get("timestamps") == "1"
+        shorts = game_only and request.query.get("shorts") == "1"
         preview = not game_only and request.query.get("view") == "preview"
         ws = web.WebSocketResponse(heartbeat=4, max_msg_size=2048)
         await ws.prepare(request)
         self.viewers.add(ws)
         if game_only:
             self._stream_readers += 1
-        sender = asyncio.create_task(self.send_frames(ws, game_only=game_only, timestamps=timestamps, preview=preview))
+        sender = asyncio.create_task(self.send_frames(ws, game_only=game_only, timestamps=timestamps, preview=preview, shorts=shorts))
         try:
             async for message in ws:
                 if message.type == WSMsgType.TEXT and not game_only and not preview:
@@ -281,6 +369,20 @@ async def monitor_battery(session, stopping):
             pass
 
 
+async def monitor_trophies(session, stopping):
+    while not stopping.is_set():
+        if session.available.is_set() and (not session.run or session.run.phase == "stopped"
+                                            or session.run.game_state == "lobby"):
+            try:
+                await asyncio.to_thread(session.trophy_panel.sample, session.controller)
+            except (OSError, ValueError, RuntimeError, cv2.error):
+                LOG.warning("Leitura do total de troféus não confirmada.", exc_info=True)
+        try:
+            await asyncio.wait_for(stopping.wait(), timeout=.8)
+        except TimeoutError:
+            pass
+
+
 async def serve(session, port):
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -296,6 +398,7 @@ async def serve(session, port):
         signal_ready()
         watcher = asyncio.create_task(monitor_phone(session, stopping))
         battery_watcher = asyncio.create_task(monitor_battery(session, stopping))
+        trophy_watcher = asyncio.create_task(monitor_trophies(session, stopping))
         await stopping.wait()
     finally:
         stopping.set()
@@ -304,7 +407,7 @@ async def serve(session, port):
         else:
             try:
                 await asyncio.to_thread(session.begin_shutdown)
-                await asyncio.gather(watcher, battery_watcher)
+                await asyncio.gather(watcher, battery_watcher, trophy_watcher)
                 await runner.cleanup()
             finally:
                 await asyncio.to_thread(session.close)

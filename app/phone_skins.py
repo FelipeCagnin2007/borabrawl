@@ -21,6 +21,7 @@ MAP_MODES = {"BrawlBall": "brawl-ball", "TrioShowdown": "showdown-trio", "GemGra
              "SmashGrab": "gem-grab", "Knockout": "knockout", "HotZone": "hot-zone", "KingOfHill": "hot-zone", "Bounty": "bounty",
              "Heist": "heist"}
 BOOTSTRAP = {"elvamprimo": ("elprimo",), "vamprimo": ("elprimo",)}
+OCR_PAIRS = frozenset(("0o", "1i", "1l", "2z", "5s", "8b", "bd", "cg", "ft", "il"))
 REFRESH_SECONDS = 12 * 60 * 60
 LOG = logging.getLogger(__name__)
 
@@ -135,13 +136,20 @@ class SkinCache:
         maps = self.maps.get(mode, {})
         key = label_key(title)
         ids = maps.get(key, ())
-        if not ids and len(key) >= 10:
-            # Longer names can tolerate a second substituted glyph if there
-            # is still just one matching ID in the confirmed mode.
-            allowed = 2 if len(key) >= 17 else 1
+        if not ids and len(key) >= 8:
+            allowed = 8 if len(key) >= 17 else 4
             matches = set()
             for name, candidates in maps.items():
-                if len(name) == len(key) and sum(left != right for left, right in zip(name, key)) <= allowed:
+                if len(key) == len(name) + 1 and any(
+                        character in "fijl1" and key[index + 1:index + 2] in {"i", "l"}
+                        and key[:index] + key[index + 1:] == name for index, character in enumerate(key)):
+                    matches.update(candidates)
+                    continue
+                if len(name) != len(key):
+                    continue
+                cost = sum(1 if "".join(sorted((left, right))) in OCR_PAIRS else 4
+                           for left, right in zip(name, key) if left != right)
+                if cost <= allowed:
                     matches.update(candidates)
             ids = tuple(matches)
         return ids[0] if len(ids) == 1 else None

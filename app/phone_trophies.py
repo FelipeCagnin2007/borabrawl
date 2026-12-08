@@ -54,13 +54,23 @@ def _read_dark_digits(image, alphabet):
 def _read_trophy_bar_total(frame):
     alphabet = "0123456789/"
     pattern = r"(\d{1,4})/(250|500|750|1000)"
-    # The Prestige bar starts farther left, before the regular trophy-bar crop.
-    match = re.fullmatch(pattern, _read_number(frame[118:143, 140:227], alphabet))
+    # The right edge of the trophy icon reaches column 143 during the animation.
+    match = re.fullmatch(pattern, _read_number(frame[118:143, 146:227], alphabet))
     if match is None:
         match = re.fullmatch(pattern, _read_dark_digits(frame[118:143, 146:230], alphabet))
     if match is None:
-        match = re.fullmatch(pattern, _read_number(frame[118:143, 150:226], alphabet))
+        match = re.fullmatch(pattern, _read_number(frame[118:143, 144:226], alphabet))
     return int(match[1]) if match and int(match[1]) <= int(match[2]) else None
+
+
+def receipt_trophy_reading(path, result):
+    try:
+        image = cv2.imread(str(path))
+        if image is None:
+            return None
+        return read_trophy_result(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), result)
+    except (cv2.error, OSError, RuntimeError):
+        return None
 
 
 def _parse_signed(text):
@@ -77,7 +87,57 @@ def _read_loss_delta(frame, initial):
         if delta is not None and -MAX_OBSERVED_TROPHY_LOSS <= delta <= 0:
             return delta
     delta = _parse_signed(_read_number(frame[74:100, 102:141], "-0123456789", signed=True))
-    return delta if delta is not None and -MAX_OBSERVED_TROPHY_LOSS <= delta <= 0 else None
+    if delta is not None and -MAX_OBSERVED_TROPHY_LOSS <= delta <= 0:
+        return delta
+    # The two-pixel minus can disappear in OCR even when its connected component is clean.
+    mask = cv2.inRange(frame[74:101, 101:139], (175, 175, 175), (255, 255, 255))
+    _, _, components, _ = cv2.connectedComponentsWithStats(mask)
+    ends = [x + width for x, y, width, height, area in components[1:]
+            if x <= 8 and 11 <= y <= 16 and 6 <= width <= 12 and 1 <= height <= 3 and area >= width]
+    if len(ends) == 1:
+        digits = mask[:, ends[0]:]
+        text = _recognize_mask(digits, "0123456789") or _recognize_mask(digits, "0123456789", dark_text=True)
+        if re.fullmatch(r"[0-9]{1,2}", text) and int(text) <= MAX_OBSERVED_TROPHY_LOSS:
+            return -int(text)
+    return None
+
+
+def outlined_glyphs(gray, threshold, *, min_area=7, min_height=5):
+    dark = cv2.inRange(gray, 0, threshold)
+    closed = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+    _, labels, components, _ = cv2.connectedComponentsWithStats(255 - closed, connectivity=4)
+    mask = np.zeros_like(gray)
+    glyphs = []
+    height, width = gray.shape
+    for label, (x, y, w, h, area) in enumerate(components[1:], 1):
+        if x > 0 and y > 0 and x + w < width and y + h < height and area >= min_area and h >= min_height:
+            mask[labels == label] = 255
+            glyphs.append((x, y, w, h))
+    return mask, sorted(glyphs)
+
+
+def read_account_trophy_total(frame):
+    """Read the Trophy Road counter in the top-left lobby card."""
+    view = cv2.resize(frame, (960, 456), interpolation=cv2.INTER_AREA)
+    card = view[5:47, 202:281]
+    hsv = cv2.cvtColor(card, cv2.COLOR_RGB2HSV)
+    if cv2.inRange(hsv[:, :22], (14, 120, 160), (42, 255, 255)).mean() < 16:
+        return None
+    # The yellow fill resembles the card behind it. Isolate the interiors
+    # bounded by each digit's dark outline before sending them to OCR.
+    gray = cv2.cvtColor(view[12:37, 221:277], cv2.COLOR_RGB2GRAY)
+    readings = {}
+    for threshold in (100, 118, 109):
+        mask, glyphs = outlined_glyphs(gray, threshold)
+        x, y, w, h = cv2.boundingRect(mask)
+        if not glyphs or x + w >= gray.shape[1] - 1:
+            continue
+        digits = _recognize_mask(mask[y:y + h, x:x + w], "0123456789", dark_text=True, horizontal_scale=4)
+        if len(digits) == len(glyphs) and re.fullmatch(r"[0-9]{1,7}", digits):
+            readings[digits] = readings.get(digits, 0) + 1
+            if readings[digits] == 2:
+                return int(digits)
+    return None
 
 
 def read_lobby_trophy_total(frame):

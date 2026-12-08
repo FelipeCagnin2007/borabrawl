@@ -7,7 +7,7 @@ import numpy as np
 import cv2
 
 from stage_manager import StageManager
-from state_finder import get_in_game_state, get_star_drop_type
+from state_finder import get_in_game_state, get_star_drop_type, is_in_phone_event_gift
 
 
 class DummyDropWindowController:
@@ -15,6 +15,7 @@ class DummyDropWindowController:
         self._screenshot = np.zeros((1080, 1920, 3), dtype=np.uint8)
         self.clicks = []
         self.long_presses = []
+        self.swipes = []
         self.keys_released = []
 
     def screenshot(self):
@@ -25,6 +26,9 @@ class DummyDropWindowController:
 
     def long_press(self, x, y, duration=1.15):
         self.long_presses.append((x, y, duration))
+
+    def swipe(self, x, y, end_x, end_y, duration):
+        self.swipes.append((x, y, end_x, end_y, duration))
 
     def keys_up(self, keys):
         self.keys_released.append(keys)
@@ -67,6 +71,73 @@ class StarDropHandlingTests(unittest.TestCase):
 
         self.assertEqual(manager.window_controller.clicks, [(1008, 602, 0.04)] * 2)
         self.assertEqual([call.args for call in settle.call_args_list], [(0.45,), (0.45,)])
+
+    def test_mega_quests_gift_takes_priority_over_a_false_scoreboard(self):
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[25:65, 125:650] = (245, 245, 245)
+        image[342:810, 820:1195] = (27, 200, 58)
+        image[385:750, 1015:1060] = (10, 10, 10)
+        with (patch.dict(os.environ, BORABRAWL_STATE_DIR="/tmp/validation"),
+              patch("state_finder._phone_text_cache", {}),
+              patch("state_finder.extract_text_strings", return_value=["Megamissões"]),
+              patch("state_finder.has_brawl_ball_scoreboard", return_value=True)):
+            self.assertEqual(get_star_drop_type(image), "event_gift")
+            self.assertEqual(get_in_game_state(image, distinguish_daily_series=True), "phone_event_gift")
+            image[342:810, 820:1195] = (0, 0, 0)
+            self.assertEqual(get_in_game_state(image, distinguish_daily_series=True), "match")
+
+    def test_daily_gift_accepts_observed_ocr_typo_when_box_is_present(self):
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[25:65, 125:650] = (245, 245, 245)
+        image[342:810, 820:1195] = (26, 18, 196)
+        image[420:760, 990:1060] = (10, 10, 10)
+        with patch("state_finder._phone_text_cache", {}), patch(
+            "state_finder.extract_text_strings", return_value=["Vitórias Diartas Mítico"]
+        ):
+            self.assertTrue(is_in_phone_event_gift(image))
+            image[342:810, 820:1195] = 0
+            self.assertFalse(is_in_phone_event_gift(image))
+
+    def test_phone_gift_waits_out_flash_and_stops_on_different_screen(self):
+        class Phone(DummyDropWindowController):
+            brawl_ball_vision = True
+
+        manager = object.__new__(StageManager)
+        manager.window_controller = Phone()
+        manager.runtime_control = None
+        first = manager.window_controller._screenshot
+        first[30:80, 140:600:2] = 255
+        flash = first.copy()
+        flash[250:790] = 255
+        recovered = first.copy()
+        next_screen = np.zeros_like(first)
+        with (patch("stage_manager.get_star_drop_type", side_effect=["event_gift", None, "event_gift", None]),
+              patch.object(manager, "_next_phone_reward_frame", side_effect=[flash, recovered, next_screen]) as capture):
+            manager.handle_star_drop()
+        self.assertEqual(capture.call_count, 3)
+        self.assertEqual(len(manager.window_controller.long_presses), 1)
+        self.assertEqual(len(manager.window_controller.clicks), 1)
+
+    @patch("stage_manager.get_star_drop_type", side_effect=["event_gift", "event_gift", None])
+    def test_mega_quests_gift_stops_tapping_on_the_next_screen(self, _):
+        manager = object.__new__(StageManager)
+        manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
+        with patch.object(manager, "_sleep_interruptible", return_value=False):
+            manager.handle_star_drop()
+        self.assertEqual(manager.window_controller.clicks, [(912, 680, 0.04)])
+        self.assertEqual(manager.window_controller.long_presses, [(912, 680, 4.0)])
+
+    @patch("stage_manager.get_star_drop_type", side_effect=["event_gift"] * 5 + [None])
+    def test_event_gift_swipes_if_the_short_taps_do_not_open_it(self, _):
+        manager = object.__new__(StageManager)
+        manager.window_controller = DummyDropWindowController()
+        manager.runtime_control = None
+        with patch.object(manager, "_sleep_interruptible", return_value=False):
+            manager.handle_star_drop()
+        self.assertEqual(manager.window_controller.clicks, [(912, 680, 0.04)] * 3)
+        self.assertEqual(manager.window_controller.swipes, [(989, 346, 989, 842, .50)])
+        self.assertEqual(manager.window_controller.long_presses, [(912, 680, 4.0)])
 
     def test_rare_drop_has_no_opening_prompt_after_partial_taps(self):
         image = np.full((540, 960, 3), (60, 185, 35), dtype=np.uint8)

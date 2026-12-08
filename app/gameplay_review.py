@@ -179,7 +179,7 @@ def validation_results(rows, slots=(), revisions=None, *, quality=False):
     observed_attempts = set()
     corrections = trophy_adjustments(rows)
     for row in rows:
-        if not row.get("validation") or quality and row.get("criteria") != QUALITY_CAMPAIGN:
+        if row.get("profile") == "collab" or not row.get("validation") or quality and row.get("criteria") != QUALITY_CAMPAIGN:
             continue
         attempt = row.get("attempt_id")
         if attempt:
@@ -249,7 +249,7 @@ def _map_key(value):
 def comparable(rows, mode):
     groups = defaultdict(lambda: {"reference": [], "candidate": []})
     for row in rows:
-        if (row["mode"] == mode and row.get("revision") == CANDIDATE and row.get("map")
+        if (row.get("profile") != "collab" and row["mode"] == mode and row.get("revision") == CANDIDATE and row.get("map")
                 and row.get("power") and row.get("confirmed") and type(row.get("started_trophies")) is int):
             policy = row.get("policy")
             if policy in {"reference", "candidate"}:

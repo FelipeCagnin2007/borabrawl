@@ -9,7 +9,8 @@ import time
 from circuit_policy import read_json, save_json
 
 LOG = logging.getLogger(__name__)
-REWARDS = {"reward_unlock", "resource_reward", "prestige_reward", "trophy_reward", "trophy_milestone"}
+REWARDS = {"reward_unlock", "phone_skin_reward", "phone_reward_confirm", "resource_reward", "prestige_reward", "trophy_reward",
+           "trophy_milestone", "claw_reward"}
 
 
 def reward_screen(state):

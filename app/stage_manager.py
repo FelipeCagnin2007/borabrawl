@@ -4,12 +4,14 @@ import time
 import cv2
 import numpy as np
 
+from event_gift import EVENT_GIFT_ATTEMPTS, open_event_gift, same_event_gift_header
 from state_finder import (
+    get_phone_prestige_brawler_button,
     get_prestige_next_button_center,
     get_resource_reward_button,
     get_trophy_milestone_button,
     get_skin_reward_continue_button_center,
-    get_skin_reward_equip_button_center,
+    get_skin_reward_equip_button_center, get_phone_skin_reward_continue_button, get_phone_alternative_reward_button,
     get_star_drop_type,
     get_state,
     is_in_prestige_reward,
@@ -95,6 +97,8 @@ class StageManager:
             'trophy_reward': self.handle_trophy_reward,
             'trophy_milestone': self.handle_trophy_milestone,
             'reward_unlock': self.handle_reward_unlock,
+            'phone_skin_reward': lambda: self.handle_phone_reward_confirmation(get_phone_skin_reward_continue_button),
+            'phone_reward_confirm': lambda: self.handle_phone_reward_confirmation(get_phone_alternative_reward_button),
             'resource_reward': self.handle_resource_reward,
             'starr_nova_event': lambda: self.window_controller.press("middle_got_it"),
             'end_draw': self.end_game,
@@ -136,6 +140,8 @@ class StageManager:
         return bool(self.runtime_control and self.runtime_control.should_stop())
 
     def save_brawler_queue(self):
+        if getattr(self, "queue_persistent", True) is False:
+            return
         rows = self.brawlers_pick_data
         order = getattr(self, "queue_order", None)
         if order:
@@ -591,21 +597,38 @@ class StageManager:
         print("Reward unlock detected; pressing continue.")
         self.window_controller.press_key("Q")
 
-    def handle_prestige_reward(self):
-        if not self.can_handle_prestige_reward_screen():
+    def handle_phone_reward_confirmation(self, detect_button):
+        if self._should_stop() or self._should_pause():
+            return
+        screenshot = cv2.cvtColor(self.window_controller.screenshot(), cv2.COLOR_RGB2BGR)
+        button = detect_button(screenshot)
+        if button is not None and not (self._should_stop() or self._should_pause()):
+            self.mark_reward_brawler_check()
+            self.window_controller.release_movement()
+            self.window_controller.click(*button, delay=0.08)
+
+    def handle_prestige_reward(self, *, confirmed_on_phone=False):
+        phone = getattr(type(self.window_controller), "brawl_ball_vision", False)
+        if not (phone and confirmed_on_phone) and not self.can_handle_prestige_reward_screen():
             print("Prestige reward ignored; no recent recorded trophy result allows this reward screen.")
             return
+        if phone and (self._should_stop() or self._should_pause()):
+            return
         screenshot = self.window_controller.screenshot()
+        if screenshot is None:
+            return
         screenshot_bgr = cv2.cvtColor(screenshot, cv2.COLOR_RGB2BGR)
-        next_button_center = get_prestige_next_button_center(screenshot_bgr)
-        if next_button_center is None or not is_in_prestige_reward(screenshot_bgr):
+        next_button_center = get_phone_prestige_brawler_button(screenshot_bgr) if phone else None
+        if next_button_center is None and is_in_prestige_reward(screenshot_bgr):
+            next_button_center = get_prestige_next_button_center(screenshot_bgr)
+        if next_button_center is None:
             print("Prestige reward state ignored; NEXT button was not confirmed.")
             return
 
         print("Prestige reward screen detected; clicking NEXT.")
         self.window_controller.keys_up(list("wasd"))
         self.window_controller.click(*next_button_center)
-        if getattr(type(self.window_controller), "brawl_ball_vision", False):
+        if phone:
             # Let the phone state loop recognize the next reward or lobby. One
             # receipt can open another, and a generic Continue can skip it.
             self.mark_reward_brawler_check()
@@ -787,7 +810,7 @@ class StageManager:
                 return None
         return None
 
-    def handle_star_drop(self):
+    def handle_star_drop(self, *, stalled=False):
         screenshot = self.window_controller.screenshot()
         if screenshot is None:
             return
@@ -816,19 +839,24 @@ class StageManager:
         if drop_type == "starr_nova_hold":
             presses = (5.0, 10.0)
             settle_time = .15
+        elif drop_type == "event_gift":
+            presses = (0,) * EVENT_GIFT_ATTEMPTS
+            settle_time = .60 if phone else .33
         elif drop_type in ("angelic", "demonic", "daily_hold"):
-            presses = (1.15, 1.15)
+            presses = (1.15, 1.15, 0, 0, 0) if stalled and phone else (1.15, 1.15)
             settle_time = .15
         else:
-            presses = (0,) * 5
+            presses = ((1.5,) if stalled and phone else ()) + (0,) * 5
             settle_time = .10 if phone else .16
             if drop_type == "chaos":
                 x, y = round(current_width * 0.525), round(current_height * 0.557)
                 settle_time = .33 if phone else .45
-        for duration in presses:
+        for attempt, duration in enumerate(presses):
             if self._should_stop() or self._should_pause():
                 return
-            if duration and hasattr(self.window_controller, "long_press"):
+            if drop_type == "event_gift":
+                sent = open_event_gift(self.window_controller, current_width, current_height, attempt)
+            elif duration and hasattr(self.window_controller, "long_press"):
                 sent = self.window_controller.long_press(x, y, duration=duration)
             else:
                 sent = self.window_controller.click(x, y, delay=duration or .04)
@@ -842,7 +870,22 @@ class StageManager:
                 elif self._sleep_interruptible(settle_time):
                     return
                 followup = self.window_controller.screenshot()
-            if followup is None or get_star_drop_type(cv2.cvtColor(followup, cv2.COLOR_RGB2BGR)) != drop_type:
+            if followup is None:
+                return
+            observed = get_star_drop_type(cv2.cvtColor(followup, cv2.COLOR_RGB2BGR))
+            if drop_type == "event_gift" and phone and observed != drop_type:
+                # A flash can hide the box for several frames. Wait for exact
+                # recognition again before any further gesture.
+                for _ in range(3):
+                    if not same_event_gift_header(screenshot, followup):
+                        break
+                    followup = self._next_phone_reward_frame(followup, .25)
+                    if followup is None:
+                        return
+                    observed = get_star_drop_type(cv2.cvtColor(followup, cv2.COLOR_RGB2BGR))
+                    if observed == drop_type:
+                        break
+            if observed != drop_type:
                 return
             screenshot = followup
             if duration == 5.0:
@@ -1181,10 +1224,20 @@ class StageManager:
 
     def end_game(self):
         screenshot = self.window_controller.screenshot()
+        evidence = getattr(self, "phone_result_evidence", None)
+        self.phone_result_evidence = None
+        collab_read_result = getattr(self, "collab_read_result", None)
 
         found_game_result = False
         match_notified = False
-        current_state = get_state(screenshot)
+        confirmed_collab = evidence is not None and callable(collab_read_result)
+        current_state = evidence[0] if confirmed_collab else get_state(screenshot)
+        use_evidence = evidence is not None and (confirmed_collab or not current_state.startswith("end_"))
+        if use_evidence:
+            current_state, screenshot = evidence
+        elif evidence is not None and TrophyObserver._display_result(current_state.removeprefix("end_")) != (
+                TrophyObserver._display_result(evidence[0].removeprefix("end_"))):
+            return
         use_play_again = False
         end_screen_time = time.time()
         stats_recorded = False
@@ -1221,7 +1274,13 @@ class StageManager:
                 lobby_trophies_before = trophies_before
                 read_trophies = getattr(type(self.window_controller), "read_trophy_result", None)
                 reading = None
-                if read_trophies:
+                if read_trophies and callable(collab_read_result):
+                    reading = collab_read_result(screenshot, found_game_result)
+                    self.match_trophy_reading = reading
+                elif read_trophies and use_evidence:
+                    reading = read_trophies(self.window_controller, screenshot, found_game_result)
+                    self.match_trophy_reading = reading
+                elif read_trophies:
                     has_statistics = getattr(type(self.window_controller), "has_result_statistics", None)
                     lost = TrophyObserver._display_result(found_game_result) in {"defeat", "4th"}
                     win = TrophyObserver._display_result(found_game_result) in {"victory", "1st"}
@@ -1229,6 +1288,11 @@ class StageManager:
                     loss_delta = loss.delta if loss and loss.delta is not None and loss.delta <= 0 else None
                     advanced = False
                     first_reading_at = None
+                    # A defeat can settle early once the on-screen total agrees with the signed loss.
+                    # Wins can display a base award before applying the streak bonus.
+                    fast_loss = (lost and getattr(self, "fast_prestige_receipt", False) is True
+                                 and self.Trophy_observer.last_screen_trophies == (current_brawler, trophies_before))
+                    first_agreement = None
                     for _ in range(14 if has_statistics else 4):
                         if self._sleep_interruptible(0.24):
                             return
@@ -1249,6 +1313,7 @@ class StageManager:
                                         loss_delta = loss.delta
                                 reading = None
                                 first_reading_at = None
+                                first_agreement = None
                                 self.window_controller.press_key("Q")
                                 advanced = True
                                 if self._sleep_interruptible(0.3):
@@ -1271,6 +1336,19 @@ class StageManager:
                         settled = not has_statistics or time.monotonic() - first_reading_at >= settle_time
                         if settled and reading.delta is not None and reading.total is not None:
                             break
+                        if fast_loss:
+                            now = time.monotonic()
+                            proof = candidate.frame
+                            agrees = (proof is not None and candidate.delta is not None and candidate.delta < 0
+                                      and candidate.total == trophies_before + candidate.delta
+                                      and (loss_delta is None or loss_delta == candidate.delta))
+                            if not agrees:
+                                first_agreement = None
+                            elif first_agreement is not None and first_agreement[0] == candidate:
+                                if first_agreement[1] is not proof and now - first_agreement[2] >= .35:
+                                    break
+                            else:
+                                first_agreement = candidate, proof, now
                     bar_supports_early_loss = (reading is not None and reading.total is not None
                                                and self.Trophy_observer.last_screen_trophies == (current_brawler, trophies_before)
                                                and reading.total - trophies_before == loss_delta)
@@ -1316,7 +1394,8 @@ class StageManager:
                 self.brawlers_pick_data[0][type_to_push] = value
                 self.brawlers_pick_data[0]['win_streak'] = self.Trophy_observer.win_streak
                 self.save_brawler_queue()
-                self.sync_trophies_from_api_after_match(current_brawler)
+                if getattr(self, "queue_persistent", True):
+                    self.sync_trophies_from_api_after_match(current_brawler)
                 value, target, type_to_push = self._match_row_progress(current_brawler)
                 if type_to_push in values:
                     self.brawlers_pick_data[0][type_to_push] = value
@@ -1325,7 +1404,7 @@ class StageManager:
                 if not match_notified:
                     self._notify_match_summary(screenshot)
                     match_notified = True
-                if getattr(self, "managed_result_exit", False) is True:
+                if use_evidence or getattr(self, "managed_result_exit", False) is True:
                     return
                 use_play_again = self._should_press_play_again(
                     found_game_result,

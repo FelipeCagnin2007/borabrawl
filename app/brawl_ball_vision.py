@@ -44,6 +44,8 @@ class Fighter:
     cubes: int = 0
     last_attack_age: float | None = None
     taking_damage: bool = False
+    track_id: int | None = None
+    turn_age: float | None = None
 
     def maximum_health(self, profile, level):
         return at_power(profile.health, level) + _CUBE_HEALTH * self.cubes
@@ -473,6 +475,7 @@ class Track:
     shots: list = field(default_factory=list)
     field_offset: tuple[float, float] = (0, 0)
     number_requested_at: float = float("-inf")
+    last_turn: float | None = None
 
 
 class CombatVision:
@@ -497,6 +500,8 @@ class CombatVision:
         self.own_damage_seen = float("-inf")
         self.field_frame = None
         self.field_offset = (0, 0)
+        self.prepared_field = None
+        self.field_epoch = 0
 
     def observe_intro(self, raw, now):
         if self.pending is not None:
@@ -577,6 +582,28 @@ class CombatVision:
         return tuple(point + current - old
                      for point, current, old in zip(track.position, self.field_offset, track.field_offset))
 
+    def prepare_field(self, frame):
+        """Align the wall scan and combat tracks before either consumes this frame."""
+        view = cv2.resize(frame.raw, (WIDTH, HEIGHT))
+        scale = WIDTH / frame.game.shape[1], HEIGHT / frame.game.shape[0]
+        gray = cv2.cvtColor(cv2.resize(view, _CAMERA_SHAPE, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+        previous = self.field_frame
+        if previous is None:
+            self.field_frame = gray, frame.timestamp
+        elif frame.timestamp - previous[1] >= .022:
+            self.field_frame = gray, frame.timestamp
+            elapsed = frame.timestamp - previous[1]
+            motion = _camera_translation(previous[0], gray) if elapsed <= .46 else None
+            if motion is not None and math.hypot(*motion) <= (260 * elapsed + 4):
+                if math.hypot(*motion) >= .8:
+                    self.field_offset = tuple(old + delta / factor for old, delta, factor in zip(self.field_offset, motion, scale))
+            elif elapsed > .46 or cv2.absdiff(previous[0], gray).mean() > 3.0:
+                self.field_epoch += 1
+                self.field_offset = (0, 0)
+                self.tracks.clear()
+        self.prepared_field = frame.number, view
+        return self.field_offset, (frame.geometry, self.generation, self.field_epoch)
+
     def recent_enemy_motion(self, now):
         return tuple((self._screen_position(track), track.velocity) for track in self.tracks.values()
                      if 0 < now - track.seen <= 0.34)
@@ -595,11 +622,14 @@ class CombatVision:
                 if delta > 0.42:
                     track.velocity = (0, 0)
                     track.shots.clear()
+                    track.last_turn = None
                 else:
                     measured = tuple((new - prev) / delta for new, prev in zip(position, previous_positions[track_id]))
                     turning = (math.hypot(*measured) >= 36 and math.hypot(*track.velocity) >= 30
                                and sum(old * new for old, new in zip(track.velocity, measured)) < 0)
                     weight = 0.74 if turning else 0.45
+                    if turning:
+                        track.last_turn = now
                     track.velocity = tuple((1 - weight) * old + weight * new for old, new in zip(track.velocity, measured))
             else:
                 track = Track(self.next_track, position, now)
@@ -655,7 +685,8 @@ class CombatVision:
                 if 0 <= elapsed <= 0.9:
                     last_attack_age = elapsed
         return Fighter(track.position, profiles, levels, health, fraction, ammo, track.super, track.velocity,
-                       shield, cubes, last_attack_age)
+                       shield, cubes, last_attack_age, track_id=track.id,
+                       turn_age=now - track.last_turn if track.last_turn is not None else None)
 
     def observe(self, phone_frame, own, enemies, allies, profile, power, own_super, *, trio=False):
         now = phone_frame.timestamp
@@ -663,7 +694,8 @@ class CombatVision:
             return None
         self.last_id = phone_frame.number
         self.collect(now)
-        view = cv2.resize(phone_frame.raw, (WIDTH, HEIGHT))
+        prepared = self.prepared_field is not None and self.prepared_field[0] == phone_frame.number
+        view = self.prepared_field[1] if prepared else cv2.resize(phone_frame.raw, (WIDTH, HEIGHT))
         scale = (WIDTH / phone_frame.game.shape[1], HEIGHT / phone_frame.game.shape[0])
         def to_view(point):
             return point[0] * scale[0], point[1] * scale[1]
@@ -687,7 +719,8 @@ class CombatVision:
         elif now - self.own_health_seen > 0.42 or (self.own.fraction or 0) > 0.73:
             # A short hit effect can cover a wounded brawler's bar.
             self.own.fraction = None
-        self._observe_camera(view, scale, now)
+        if not prepared:
+            self._observe_camera(view, scale, now)
         tracks = self._associate(enemies, now)
         readings = [(0, own_hud)] if own_hud else []
         badges = {0: own_badge} if own_badge is not None else {}

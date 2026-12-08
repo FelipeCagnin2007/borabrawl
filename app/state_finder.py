@@ -21,7 +21,10 @@ for file in os.listdir(star_drops_path):
         images_with_star_drop.append(file)
 images_with_star_drop.sort(key=lambda name: 0 if name in ("angelic_star_drop.png", "demonic_star_drop.png") else 1)
 STAR_DROP_TEMPLATE_THRESHOLD = 0.99
-PHONE_CONNECTION_STATES = {"phone_connecting", "phone_login_error"}
+PHONE_CONNECTION_STATES = {"phone_connecting", "phone_login_error", "phone_inactive", "phone_session_conflict"}
+PHONE_REWARD_CONFIRMATIONS = {"phone_skin_reward", "phone_reward_confirm"}
+POST_DISCONNECT_REWARDS = {"daily_star_drop", "resource_reward"}
+PRESTIGE_REWARD_STATES = {"prestige_reward", "phone_prestige_brawler_reward"}
 
 end_results_path = resolve_project_path("images/end_results/")
 
@@ -210,20 +213,35 @@ def find_game_result(screenshot):
     return False
 
 
-def get_in_game_state(image):
+def get_in_game_state(image, *, distinguish_daily_series=False):
     phone = bool(os.environ.get("BORABRAWL_STATE_DIR"))
-    if phone and has_brawl_ball_scoreboard(image, bgr=True):
-        return "match"
+    if phone and is_in_phone_event_gift(image):
+        return "phone_event_gift" if distinguish_daily_series else "daily_star_drop"
     if phone and (connection := phone_connection_state(image)):
         return connection
+    if phone and is_in_phone_battle_highlight(image):
+        return "phone_battle_highlight"
+    if phone and has_brawl_ball_scoreboard(image, bgr=True):
+        return "match"
+    if phone and get_phone_prestige_brawler_button(image) is not None:
+        return "phone_prestige_brawler_reward"
+    if phone and has_phone_prestige_emblem(image):
+        return "resource_reward"
+    if phone and (reward := phone_reward_confirmation_state(image)):
+        return reward
+    if phone and is_in_phone_claw_reward(image):
+        return "claw_reward"
     if phone and has_phone_fight_countdown(image):
         return "match_intro"
     game_result = is_in_end_of_a_match(image)
     if game_result: return f"end_{game_result}"
     if phone and get_phone_dialog_dismiss_button(image) is not None:
         return "phone_dialog"
-    if phone and get_phone_daily_series_claim_button(image) is not None:
-        return "resource_reward"
+    if phone:
+        if get_phone_daily_series_claim_button(image):
+            return "phone_daily_series" if distinguish_daily_series else "resource_reward"
+        if get_phone_hyperbuffie_reward_button(image) or get_phone_power_bonus_button(image):
+            return "resource_reward"
     if is_in_lobby(image): return "lobby"
     if is_in_match_making(image): return "match_making"
     if phone and get_trophy_milestone_button(image) is not None:
@@ -379,12 +397,11 @@ def count_hsv_in_region(image, region, lower, upper):
     return int(cv2.countNonZero(mask))
 
 
-def get_prestige_next_button_center(image):
+def get_prestige_next_button_center(image, button_region=(1040, 760, 620, 250)):
     current_height, current_width = image.shape[:2]
     width_ratio = current_width / orig_screen_width
     height_ratio = current_height / orig_screen_height
 
-    button_region = [1040, 760, 620, 250]
     x = int(button_region[0] * width_ratio)
     y = int(button_region[1] * height_ratio)
     w = int(button_region[2] * width_ratio)
@@ -494,6 +511,23 @@ def is_in_prestige_reward(image):
     return prestige_purple > int(18000 * scale) and prestige_blue > int(12000 * scale)
 
 
+def get_phone_prestige_brawler_button(image):
+    """Find the lower-right confirmation on the individual prestige receipt."""
+    button = get_prestige_next_button_center(image, (1590, 892, 330, 167))
+    if button is None:
+        return None
+    heading = crop_scaled_region(image, (1020, 82, 465, 125))
+    trophies = crop_scaled_region(image, (15, 35, 620, 160))
+    badge = crop_scaled_region(image, (1020, 260, 447, 480))
+    icon = crop_scaled_region(image, (1080, 365, 300, 290))
+    if (mask_ratio(heading, (0, 0, 160), (179, 125, 255)) >= .12
+            and mask_ratio(trophies, (0, 0, 160), (179, 100, 255)) >= .10
+            and mask_ratio(badge, (116, 85, 45), (169, 255, 255)) >= .70
+            and mask_ratio(icon, (0, 0, 170), (179, 100, 255)) >= .08):
+        return button
+    return None
+
+
 def is_in_reward_unlock(image):
     if is_in_skin_reward_unlock(image):
         return True
@@ -534,7 +568,8 @@ _resource_reward_cache = (None, 0.0, False)
 def is_in_resource_reward(image):
     """Identify the full-screen receipt that follows an opened reward."""
     global _resource_reward_cache
-    if is_in_phone_cosmetic_reward(image) or is_in_phone_prestige_receipt(image):
+    if (is_in_phone_accessory_reward(image) or is_in_phone_cosmetic_reward(image)
+            or is_in_phone_prestige_receipt(image)):
         return True
     title = crop_scaled_region(image, [470, 105, 980, 218])
     balance = crop_scaled_region(image, [815, 770, 350, 155])
@@ -543,11 +578,13 @@ def is_in_resource_reward(image):
     white = (0, 0, 178), (179, 72, 255)
     if mask_ratio(balance, *white) < 0.012:
         return is_in_phone_reward_summary(image)
+    centered = crop_scaled_region(image, [655, 105, 690, 180])
     if mask_ratio(title, *white) < 0.06:
         short_title = crop_scaled_region(image, [760, 195, 430, 152])
         if mask_ratio(short_title, *white) < 0.10:
             return is_in_phone_reward_summary(image)
         title = short_title
+        centered = None
 
     for x in (24, 1746):
         edge = crop_scaled_region(image, [x, 200, 150, 650])
@@ -563,19 +600,34 @@ def is_in_resource_reward(image):
             "duplicadores de xp", "duplicador de xp", "xp doublers", "xp doubler",
             "novo titulo de jogador", "new player title",
         }
-        try:
-            words = extract_text_strings(cv2.resize(title, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
-            phrase = unicodedata.normalize("NFKD", " ".join(words)).encode("ascii", "ignore").decode("ascii")
-            result = " ".join(phrase.casefold().split()) in titles
-        except (RuntimeError, OSError, cv2.error):
-            result = False
+        result = False
+        # The account panel can overlap the edge of the receipt without covering its title.
+        views = (centered, title) if centered is not None and mask_ratio(centered, *white) >= .06 else (title,)
+        for view in views:
+            try:
+                words = extract_text_strings(cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+                phrase = unicodedata.normalize("NFKD", " ".join(words)).encode("ascii", "ignore").decode("ascii")
+            except (RuntimeError, OSError, cv2.error):
+                continue
+            if " ".join(phrase.casefold().split()) in titles:
+                result = True
+                break
         _resource_reward_cache = signature, time.monotonic(), result
     return result
 
 
 def get_resource_reward_button(image, *, phone=False):
-    if phone and (button := get_phone_daily_series_claim_button(image)) is not None:
-        return button
+    if phone:
+        button = (get_phone_daily_series_claim_button(image) or get_phone_hyperbuffie_reward_button(image)
+                  or get_phone_power_bonus_button(image))
+        if button is not None:
+            return button
+        if is_in_phone_accessory_reward(image):
+            height, width = image.shape[:2]
+            return round(width * .48), round(height * .71)
+        if has_phone_prestige_emblem(image):
+            height, width = image.shape[:2]
+            return round(width * .51), round(height * .88)
     if is_in_resource_reward(image):
         height, width = image.shape[:2]
         return width // 2, round(height * 0.63)
@@ -588,7 +640,7 @@ def is_in_phone_reward_summary(image):
     if mask_ratio(title, *blue) < 0.55 or mask_ratio(title, (0, 0, 0), (179, 255, 70)) < 0.06:
         return False
     cards = crop_scaled_region(image, [650, 281, 705, 240])
-    if mask_ratio(cards, (0, 0, 178), (179, 72, 255)) < 0.06:
+    if mask_ratio(cards, (0, 0, 178), (179, 72, 255)) < 0.045:
         return False
     for x in (35, 1735):
         edge = crop_scaled_region(image, [x, 228, 150, 595])
@@ -609,20 +661,52 @@ def is_in_phone_cosmetic_reward(image):
          {"spraydebrawler", "brawlerspray"}),
         ("spray-collection", (1114, 413, 355, 141), ((1050, 561, 180, 91),),
          (78, 110, 175), (103, 255, 255), {"spray"}),
+        ("pin", (960, 430, 647, 115), ((1040, 656, 216, 86),),
+         (15, 120, 160), (42, 255, 255), {"reacaodebrawler", "brawlerpin"}),
+        ("special-pin", (1090, 375, 390, 140), ((1045, 612, 204, 70),),
+         (15, 120, 160), (42, 255, 255), {"reacao", "pin"}),
     )
     for kind, title_box, source_boxes, low, high, titles in layouts:
         title = crop_scaled_region(image, title_box)
-        if mask_ratio(title, low, high) < 0.14 or not _confirm_phone_text(title, f"{kind}-reward-title", titles):
+        if mask_ratio(title, low, high) < 0.14:
             continue
-        for index, box in enumerate(source_boxes):
-            source = crop_scaled_region(image, box)
-            if (mask_ratio(source, (0, 0, 160), (179, 95, 255)) >= 0.065
-                    and _confirm_phone_text(source, f"{kind}-reward-source-{index}", {"partede", "partof"})):
-                return True
+        sources = [(index, crop) for index, box in enumerate(source_boxes)
+                   if mask_ratio(crop := crop_scaled_region(image, box), (0, 0, 160), (179, 95, 255)) >= .065]
+        if sources and _confirm_phone_text(title, f"{kind}-reward-title", titles) and any(
+                _confirm_phone_text(crop, f"{kind}-reward-source-{index}", {"partede", "partof"})
+                for index, crop in sources):
+            return True
     return False
 
 
+def is_in_phone_accessory_reward(image):
+    heading = crop_scaled_region(image, (1010, 255, 610, 105))
+    if mask_ratio(heading, (0, 0, 173), (179, 85, 255)) < .22:
+        return False
+    icon = crop_scaled_region(image, (360, 320, 350, 450))
+    subtitle = crop_scaled_region(image, (1045, 380, 610, 81))
+    side = crop_scaled_region(image, (30, 220, 150, 640))
+    return (mask_ratio(icon, (35, 135, 130), (91, 255, 255)) >= .23
+            and mask_ratio(subtitle, (77, 88, 165), (107, 255, 255)) >= .13
+            and mask_ratio(side, (86, 110, 80), (136, 255, 255)) >= .85
+            and _confirm_phone_text(heading, "accessory-receipt", {"acessorio", "gadget"}, scale=(1.6, 1.45)))
+
+
+def has_phone_prestige_emblem(image):
+    purple = (119, 95, 52), (163, 255, 255)
+    white = (0, 0, 170), (179, 100, 255)
+    shield = crop_scaled_region(image, (796, 346, 430, 440))
+    icon = crop_scaled_region(image, (892, 419, 244, 296))
+    number = crop_scaled_region(image, (936, 789, 130, 142))
+    name = crop_scaled_region(image, (878, 59, 262, 85))
+    return (mask_ratio(shield, *purple) >= .74 and mask_ratio(icon, *white) >= .25
+            and mask_ratio(number, *purple) >= .40 and mask_ratio(number, *white) >= .12
+            and mask_ratio(name, *white) >= .16)
+
+
 def is_in_phone_prestige_receipt(image):
+    if has_phone_prestige_emblem(image):
+        return True
     badge = crop_scaled_region(image, [760, 274, 505, 528])
     if mask_ratio(badge, (119, 95, 89), (163, 255, 255)) < 0.66:
         return False
@@ -777,6 +861,8 @@ def is_in_star_drop(image):
 
 
 def get_star_drop_type(image):
+    if os.environ.get("BORABRAWL_STATE_DIR") and is_in_phone_event_gift(image):
+        return "event_gift"
     if is_in_daily_wins_hold_drop(image):
         return "daily_hold"
     if is_in_daily_wins_drop(image) or (
@@ -870,13 +956,14 @@ _showdown_team_labels = {f"{title}{count}" for title in ("equipesrestantes", "te
                          for count in ("", "1", "2", "3", "4", "5", "i", "l", "z", "a", "s")}
 
 
-def _confirm_phone_text(crop, kind, labels, *, scale=(1.7, 1.5), prefix=False, cache_seconds=2):
+def _confirm_phone_text(crop, kind, labels, *, scale=(1.7, 1.5), prefix=False, cache_seconds=2,
+                        interpolation=cv2.INTER_CUBIC):
     white = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), (0, 0, 160), (179, 80, 255))
     signature = cv2.resize(white, (64, 12), interpolation=cv2.INTER_AREA)
     previous, read_at, result = _phone_text_cache.get(kind, (None, 0.0, False))
     if previous is None or cv2.absdiff(signature, previous).mean() > 6 or time.monotonic() - read_at > cache_seconds:
         try:
-            words = extract_text_strings(cv2.resize(crop, None, fx=scale[0], fy=scale[1], interpolation=cv2.INTER_CUBIC))
+            words = extract_text_strings(cv2.resize(crop, None, fx=scale[0], fy=scale[1], interpolation=interpolation))
             phrase = unicodedata.normalize("NFKD", " ".join(words)).encode("ascii", "ignore").decode("ascii")
             compact = re.sub(r"[^a-z0-9]", "", phrase.casefold())
             result = compact.startswith(tuple(labels)) if prefix else compact in labels
@@ -886,14 +973,61 @@ def _confirm_phone_text(crop, kind, labels, *, scale=(1.7, 1.5), prefix=False, c
     return result
 
 
+def get_phone_skin_reward_continue_button(image):
+    """Identify the dual-button reward independently of its background color."""
+    if get_skin_reward_equip_button_center(image) is None:
+        return None
+    button = get_skin_reward_continue_button_center(image)
+    if button is None:
+        return None
+    title = crop_scaled_region(image, [950, 155, 910, 180])
+    if title.size == 0:
+        return None
+    green = cv2.inRange(cv2.cvtColor(title, cv2.COLOR_BGR2HSV), (42, 110, 155), (85, 255, 255))
+    if cv2.countNonZero(green) < green.size * .10:
+        return None
+    letters = cv2.cvtColor(cv2.bitwise_not(green), cv2.COLOR_GRAY2BGR)
+    if not _confirm_phone_text(letters, "dual-skin-title", {"novovisual", "newskin", "newrareskin"},
+                               scale=(2, 2), prefix=True):
+        return None
+    label = crop_scaled_region(image, [970, 900, 300, 108])
+    return button if _confirm_phone_text(label, "dual-skin-continue", {"continuar", "continue"}, scale=(2, 2)) else None
+
+
+def get_phone_alternative_reward_button(image):
+    title = crop_scaled_region(image, [585, 242, 850, 115])
+    label = crop_scaled_region(image, [838, 645, 330, 118])
+    if (mask_ratio(title, (96, 90, 100), (126, 255, 255)) < .45
+            or mask_ratio(label, (96, 90, 100), (126, 255, 255)) < .55):
+        return None
+    if not _confirm_phone_text(title, "alternative-reward-title",
+                               {"confirmararecompensaalternativa", "confirmararecompensaalfernativa",
+                                "confirmalternativereward"}, scale=(2, 2)):
+        return None
+    if _confirm_phone_text(label, "alternative-reward-claim", {"resgatar", "claim"}, scale=(2, 2)):
+        height, width = image.shape[:2]
+        return round(width * .523), round(height * .651)
+    return None
+
+
+def phone_reward_confirmation_state(image):
+    if get_phone_skin_reward_continue_button(image) is not None:
+        return "phone_skin_reward"
+    if get_phone_alternative_reward_button(image) is not None:
+        return "phone_reward_confirm"
+    return None
+
+
 def get_phone_login_retry_button(image):
     panel = crop_scaled_region(image, [550, 700, 780, 300])
     if mask_ratio(panel, (0, 0, 22), (179, 55, 63)) < 0.72:
         return None
     title = crop_scaled_region(image, [554, 696, 627, 69])
     button = crop_scaled_region(image, [692, 926, 555, 85])
-    if (_confirm_phone_text(title, "login-error", {"falhanologin", "loginfailed", "loginfailure"}, cache_seconds=15)
-            and _confirm_phone_text(button, "login-retry", {"tentarnovamente", "tryagain", "retry"}, cache_seconds=15)):
+    if (_confirm_phone_text(title, "login-error", {"falhanologin", "loginfailed", "loginfailure",
+                                                   "conexaoperdida", "connectionlost", "lostconnection"}, cache_seconds=15)
+            and _confirm_phone_text(button, "login-retry", {"tentarnovamente", "tentardenovo", "tryagain", "retry"},
+                                    cache_seconds=15)):
         height, width = image.shape[:2]
         return round(width * 0.495), round(height * 0.898)
     return None
@@ -902,6 +1036,10 @@ def get_phone_login_retry_button(image):
 def phone_connection_state(image):
     if get_phone_login_retry_button(image) is not None:
         return "phone_login_error"
+    if get_phone_inactivity_reload_button(image) is not None:
+        return "phone_inactive"
+    if is_phone_session_conflict(image):
+        return "phone_session_conflict"
     bar = crop_scaled_region(image, [754, 976, 408, 40])
     filled = mask_ratio(bar, (6, 135, 115), (33, 255, 255))
     empty = mask_ratio(bar, (150, 100, 35), (179, 255, 130))
@@ -913,6 +1051,40 @@ def phone_connection_state(image):
                 "conectando", "reconectando", "connecting", "reconnecting",
             }, prefix=True, cache_seconds=15)):
         return "phone_connecting"
+    return None
+
+
+def is_phone_session_conflict(image):
+    panel = crop_scaled_region(image, [551, 661, 798, 335])
+    if mask_ratio(panel, (0, 0, 26), (179, 70, 68)) < .68:
+        return False
+    title = crop_scaled_region(image, [563, 676, 745, 69])
+    body = crop_scaled_region(image, [565, 752, 748, 146])
+    button = crop_scaled_region(image, [794, 935, 350, 67])
+    return (mask_ratio(button, (0, 0, 166), (179, 105, 255)) >= .045
+            and _confirm_phone_text(title, "session-conflict-title", {"conexaoperdida", "connectionlost"},
+                                    scale=(2, 2), cache_seconds=15)
+            and _confirm_phone_text(body, "session-conflict-body", {
+                "outrodispositivoestaconectadoaessejogo", "outrodispositivoestaconectadoaestejogo",
+                "anotherdeviceisconnectedtothisgame",
+            }, prefix=True, scale=(2, 2), cache_seconds=15)
+            and _confirm_phone_text(button, "session-conflict-reload", {"recarregar", "reload"},
+                                    scale=(2, 2), cache_seconds=15))
+
+
+def get_phone_inactivity_reload_button(image):
+    panel = crop_scaled_region(image, [551, 661, 798, 335])
+    if mask_ratio(panel, (0, 0, 26), (179, 70, 68)) < .68:
+        return None
+    title = crop_scaled_region(image, [560, 680, 780, 65])
+    button = crop_scaled_region(image, [794, 943, 350, 62])
+    if (mask_ratio(button, (0, 0, 166), (179, 105, 255)) >= .045
+            and _confirm_phone_text(title, "inactive-title", {"desconexaoporinatividade",
+                                                               "disconnectedduetoinactivity", "disconnectedforinactivity"},
+                                    scale=(2, 2), cache_seconds=10)
+            and _confirm_phone_text(button, "inactive-reload", {"recarregar", "reload"}, cache_seconds=10)):
+        height, width = image.shape[:2]
+        return round(width * .50), round(height * .895)
     return None
 
 
@@ -992,6 +1164,122 @@ def get_phone_daily_series_claim_button(image):
     return None
 
 
+def is_in_phone_claw_reward(image):
+    """Recognize the full-screen claw tutorial and its animation, even without the prompt."""
+    sky = (86, 35, 120), (108, 185, 255)
+    if mask_ratio(crop_scaled_region(image, [69, 36, 340, 335]), *sky) < .88:
+        return False
+    if mask_ratio(crop_scaled_region(image, [1724, 28, 145, 168]), *sky) < .88:
+        return False
+    lever = crop_scaled_region(image, [115, 616, 288, 248])
+    pile = crop_scaled_region(image, [739, 737, 422, 245])
+    return (mask_ratio(lever, (32, 100, 75), (86, 255, 255)) >= .45
+            and mask_ratio(pile, (17, 105, 155), (40, 255, 255)) >= .32)
+
+
+def get_phone_claw_release_button(image):
+    """Find the release control in a confirmed claw scene, including between prompts."""
+    height, width = image.shape[:2]
+    point = round(width * .893), round(height * .798)
+    cap = crop_scaled_region(image, [1630, 760, 162, 133])
+    face = crop_scaled_region(image, [1681, 807, 70, 72])
+    rim = crop_scaled_region(image, [1640, 862, 185, 66])
+    if (mask_ratio(cap, (14, 100, 200), (42, 255, 255)) >= .40
+            and mask_ratio(face, (0, 0, 222), (179, 104, 255)) >= .18
+            and mask_ratio(rim, (4, 150, 170), (27, 255, 255)) >= .06):
+        return point
+
+    label = crop_scaled_region(image, [1155, 797, 379, 235])
+    if (mask_ratio(label, (0, 0, 196), (179, 70, 255)) < .26
+            or mask_ratio(label, (0, 0, 0), (179, 255, 79)) < .20):
+        return None
+    if _confirm_phone_text(label, "claw-release", {"solteagarra", "releasetheclaw", "droptheclaw"},
+                           scale=(1.65, 1.4), interpolation=cv2.INTER_LINEAR):
+        return point
+    return None
+
+
+def get_phone_hyperbuffie_reward_button(image):
+    background = crop_scaled_region(image, [34, 114, 160, 369])
+    if mask_ratio(background, (123, 84, 77), (160, 255, 255)) < .86:
+        return None
+    white = (0, 0, 177), (179, 100, 255)
+    prompt = crop_scaled_region(image, [570, 946, 930, 101])
+    height, width = image.shape[:2]
+    point = round(width * .521), round(height * .923)
+    if mask_ratio(prompt, *white) >= .06 and _confirm_phone_text(
+            prompt, "hyperbuffie-prompt", {"toqueparamelhorarahipercarga", "taptoupgradeyourhypercharge",
+                                           "taptoupgradehypercharge"}, scale=(2, 2), interpolation=cv2.INTER_LINEAR):
+        return point
+    details = crop_scaled_region(image, [1045, 676, 720, 155])
+    badge = crop_scaled_region(image, [292, 649, 259, 101])
+    if (mask_ratio(details, *white) >= .13 and mask_ratio(badge, *white) >= .022
+            and _confirm_phone_text(details, "hyperbuffie-details", {"duracaodahipercarga", "hyperchargeduration"},
+                                    prefix=True, scale=(2, 2), interpolation=cv2.INTER_LINEAR)
+            and _confirm_phone_text(badge, "hyperbuffie-badge", {"buffie"}, scale=(2, 2), interpolation=cv2.INTER_LINEAR)):
+        return point
+    return None
+
+
+def get_phone_power_bonus_button(image):
+    purple = (122, 55, 110), (172, 255, 255)
+    # The unlock receipt offers Continue and a separate matchmaking button.
+    # Confirm the receipt and click only the blue Continue button.
+    receipt = crop_scaled_region(image, (1060, 181, 550, 145))
+    proceed = crop_scaled_region(image, (1128, 934, 239, 73))
+    start = crop_scaled_region(image, (1450, 934, 285, 73))
+    if (mask_ratio(receipt, *purple) >= .65 and mask_ratio(proceed, (90, 120, 115), (130, 255, 255)) >= .45
+            and mask_ratio(start, (35, 110, 115), (88, 255, 255)) >= .45
+            and _confirm_phone_text(receipt, "power-bonus-receipt", {"bonusdepoder", "powerbonus"}, scale=(2, 2))
+            and _confirm_phone_text(proceed, "power-bonus-continue", {"continuar", "continue"}, scale=(2, 2))):
+        height, width = image.shape[:2]
+        return round(width * .65), round(height * .90)
+    background = crop_scaled_region(image, (95, 135, 150, 205))
+    if mask_ratio(background, *purple) < .85:
+        return None
+    white = (0, 0, 175), (179, 95, 255)
+    dark = (0, 0, 0), (179, 255, 85)
+    for area in ((170, 363, 310, 153), (1575, 363, 305, 153)):
+        prompt = crop_scaled_region(image, area)
+        if mask_ratio(prompt, *white) < .14 or mask_ratio(prompt, *dark) < .07:
+            return None
+    title = crop_scaled_region(image, (790, 967, 441, 89))
+    if (mask_ratio(title, *purple) >= .70 and mask_ratio(title, *white) >= .09
+            and _confirm_phone_text(title, "power-bonus", {"bonusdepoder", "powerbonus"}, scale=(2, 2))):
+        height, width = image.shape[:2]
+        return round(width * .165), round(height * .69)
+    return None
+
+
+def is_in_phone_battle_highlight(image):
+    advance = crop_scaled_region(image, [1592, 956, 282, 87])
+    share = crop_scaled_region(image, [1590, 27, 282, 87])
+    blue = (92, 105, 120), (128, 255, 255)
+    if mask_ratio(advance, *blue) < .35 or mask_ratio(share, *blue) < .35:
+        return False
+    title = crop_scaled_region(image, [84, 10, 745, 132])
+    return _confirm_phone_text(title, "battle-highlight", {"destaquedabatalha", "battlehighlight"})
+
+
+def is_in_phone_event_gift(image):
+    gift = crop_scaled_region(image, [806, 332, 404, 511])
+    if mask_ratio(gift, (0, 100, 120), (179, 255, 255)) < .60:
+        return False
+    outline = mask_ratio(gift, (0, 0, 0), (179, 255, 85))
+    ribbon = mask_ratio(gift, (12, 137, 145), (40, 255, 255))
+    if outline < .045 and not (outline >= .025 and ribbon >= .10):
+        # A fully lit gold present has its dark contour outside the center crop.
+        wide_gift = crop_scaled_region(image, (590, 128, 827, 903))
+        if ribbon < .45 or mask_ratio(wide_gift, (0, 0, 0), (179, 255, 85)) < .025:
+            return False
+    title = crop_scaled_region(image, [95, 8, 750, 120])
+    return (mask_ratio(title, (0, 0, 0), (179, 255, 85)) >= .4
+            and mask_ratio(title, (0, 0, 160), (179, 80, 255)) >= .11
+            and _confirm_phone_text(title, "event-gift", {
+                "vitoriasdiarias", "vitoriasdiartas", "vttoriasdiartas", "dailywins", "megamissoes", "megaquests",
+            }, scale=(2, 2), prefix=True))
+
+
 def phone_tap_drop_state(image):
     """Check the header or opening prompt on the Android star drop screen."""
     dark = (0, 0, 0), (179, 255, 85)
@@ -1009,7 +1297,7 @@ def phone_tap_drop_state(image):
         return None
     if daily and _confirm_phone_text(title, "daily", {"vitoriasdiarias", "dailywins", "megamissoes", "megaquests"}):
         return "daily_star_drop"
-    if ready_to_open and _confirm_phone_text(final_prompt, "last", {"toqueparaabrir", "taptoopen"}):
+    if ready_to_open and _confirm_phone_text(final_prompt, "last", {"toqueparaabr", "taptoopen"}, prefix=True):
         return "star_drop"
     opening_labels = {
         "melhorarchances", "toquetoquetoque", "toquetoquefoque", "upgradechances", "taptaptap",
@@ -1244,12 +1532,12 @@ def is_starr_nova_hub_screen(image):
     )
 
 
-def get_state(screenshot):
+def get_state(screenshot, *, distinguish_daily_series=False):
     if screenshot is None:
         raise ValueError("get_state called with None screenshot")
     if screenshot.ndim == 3 and screenshot.shape[2] == 3:
         screenshot = cv2.cvtColor(screenshot, cv2.COLOR_RGB2BGR)
-    state = get_in_game_state(screenshot)
+    state = get_in_game_state(screenshot, distinguish_daily_series=distinguish_daily_series)
     if config_bool(load_toml_as_dict("cfg/debug_settings.toml").get('verbose_debug'), False):
         debug_dir = resolve_project_path("debug_frames")
         os.makedirs(debug_dir, exist_ok=True)

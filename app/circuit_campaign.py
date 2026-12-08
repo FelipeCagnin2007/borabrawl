@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 
 from brawl_ball_catalog import load_catalog
+from circuit_combat_study import CombatStudy, enabled_features
 from circuit_field import TRIAL_SAMPLES, active_policy, automatic_trial, candidate_policy, read_trial
 from circuit_policy import Tuning, effective, matches_tuning, read_json, revision, save_json, validate_overrides
 from circuit_rules import CIRCUIT, EVENTS, SERIES_LENGTH, qualifying_failure, series_complete
@@ -19,9 +20,12 @@ SLOTS = tuple(MatchSlot(name, mode) for mode, spec in EVENTS.items() for name in
 @lru_cache(maxsize=1)
 def engine_revision():
     root = Path(__file__).parent
-    files = ("circuit_rules.py", "circuit_objectives.py", "circuit_hazards.py", "brawl_ball_control.py", "brawl_ball.py",
+    files = ("circuit_rules.py", "circuit_objectives.py", "circuit_tactics.py", "circuit_policy.py", "circuit_hazards.py",
+             "brawl_ball_control.py", "brawl_ball.py",
              "brawl_ball_combat.py", "showdown_trio.py", "brawler_tactics.py", "phone_goals.py",
-             "stage_manager.py", "play.py", "circuit_vision.py", "phone_powers.py")
+             "stage_manager.py", "play.py", "circuit_vision.py", "phone_powers.py", "phone_secondary_attack.py",
+             "borabrawl_web/phone.py", "combat_adaptation.py", "combat_survival.py", "combat_trace.py", "brawl_ball_vision.py",
+             "combat_geometry.py", "combat_aim.py", "combat_timing.py", "scrcpy/core.py")
     from hashlib import sha256
 
     digest = sha256()
@@ -146,6 +150,7 @@ class CircuitCampaign:
         self.policy_path = Path(policy_path)
         self.training_round = training_round
         self.trial = self.trial_policy = None
+        self.combat_study = None
         self._set_trial(read_trial(self.policy_path.parent))
         self.path = review.path.with_name("circuit_attempt.json")
         self.deferred_path = self.policy_path.with_name("pair_review_wait.json")
@@ -177,9 +182,13 @@ class CircuitCampaign:
         self.trial, self.trial_policy = trial, None
         if trial:
             root = self.policy_path.parent
-            self.trial_policy = candidate_policy(root, trial["candidate"]) if trial["group"] == "candidate" else active_policy(root)
+            if trial.get("combat_study"):
+                self.trial_policy = self.combat_study.data["policy"]
+            else:
+                self.trial_policy = candidate_policy(root, trial["candidate"]) if trial["group"] == "candidate" else active_policy(root)
 
     def refresh_trial(self, available_modes, *, allowed=True):
+        self.combat_study = None
         if not allowed:
             self._set_trial(None)
             self._refresh()
@@ -189,10 +198,16 @@ class CircuitCampaign:
         if manual:
             self._set_trial(manual)
             return None
+        self.combat_study = CombatStudy.load(root, self.review.rows, engine=self.engine, build=self.game_build, venue=self.venue)
+        if self.combat_study is not None:
+            self._set_trial(None)
+            self.combat_study.save_report()
+            self.combat_study.activate_passed()
+            return None
         context = {"venue": self.venue, "engine": self.engine, "game_build": self.game_build}
         trial, result = automatic_trial(root, self.review.path, self.results, available_modes, context)
         self._set_trial(trial)
-        if result and result["passed"]:
+        if result and (result["passed"] or result.get("rollback")):
             self._refresh()
         return result
 
@@ -203,6 +218,22 @@ class CircuitCampaign:
             mode, brawler = self.trial["slot"].split("/")
             return MatchSlot(brawler, mode) if mode in available_modes and brawler not in excluded_names and brawler not in self.missing else None
         pending = [slot for slot in SLOTS if self.results[slot]["best"] < SERIES_LENGTH and slot.brawler not in self.missing]
+        if self.combat_study is not None:
+            streak = next((slot for slot in pending if self.results[slot]["current"] == 1
+                           and slot.mode in available_modes and slot.brawler not in excluded_names), None)
+            if streak is not None:
+                return streak
+            trial_slot = self.combat_study.slot(slot for slot in SLOTS if slot.mode in available_modes
+                                                and slot.brawler not in self.missing and slot.brawler not in excluded_names)
+            if trial_slot is not None:
+                return trial_slot
+            smoke = self.combat_study.smoke_slot(slot for slot in SLOTS if slot.mode in available_modes
+                                                and slot.brawler not in self.missing and slot.brawler not in excluded_names)
+            if smoke is not None:
+                return smoke
+        monitored = self._choose_promotion_followup(available_modes, excluded_names, pending)
+        if monitored is not None:
+            return monitored
         now = time.time()
         active_review = (respect_review and self.active and
                          now < self.deferred.get(f"{self.active.mode}/{self.active.brawler}", 0))
@@ -220,6 +251,25 @@ class CircuitCampaign:
                 return slot
         return None
 
+    def _choose_promotion_followup(self, available, excluded, pending):
+        if any(result["current"] == 1 for result in self.results.values()):
+            return None
+        root = self.policy_path.parent
+        watch = read_json(root / "field_watch.json", {})
+        candidates = [item for item in watch.get("checks", ()) if item["paired"] < TRIAL_SAMPLES
+                      and item["mode"] in available and item["brawler"] not in excluded
+                      and item["brawler"] not in self.missing]
+        if not candidates or watch["version"] != revision(active_policy(root)):
+            return None
+        played = sum(item["played"] for item in watch["checks"])
+        official = sum(row.get("source") == "device" and row.get("engine") == self.engine and row.get("confirmed") is True
+                       and not row.get("trial") and (row.get("completed_at") or 0) >= watch["promoted_at"]
+                       for row in self.review.rows)
+        if official < played * 3 and any(slot.mode in available for slot in pending):
+            return None
+        selected = min(candidates, key=lambda item: item["paired"])
+        return MatchSlot(selected["brawler"], selected["mode"])
+
     def defer_review(self, slot):
         self.deferred[f"{slot.mode}/{slot.brawler}"] = time.time() + 120
         save_json(self.deferred_path, self.deferred)
@@ -227,7 +277,16 @@ class CircuitCampaign:
     def progress(self):
         progress = progress_payload(self.results, self.active, self.unavailable)
         progress["missing_brawlers"] = sorted(self.missing)
-        if self.trial:
+        if self.combat_study is not None:
+            study = self.combat_study.report()
+            progress["combat_study"] = {key: study[key] for key in (
+                "id", "covered", "total", "confirmed_matches", "paired", "paired_movement", "done", "passed_events")}
+            if study.get("focus"):
+                progress["combat_study"].update(focus=study["focus"], passed_slots=study["passed_slots"])
+            if study.get("focus") == "control":
+                progress["combat_study"].update(pilot_closed=study["pilot_closed"], smoke=study["smoke"],
+                                                smoke_total=study["smoke_total"])
+        if self.trial and not self.trial.get("combat_study"):
             progress["controlled_trial"] = {**self.trial, "attempts": self.trial_attempts(), "target": TRIAL_SAMPLES}
         return progress
 
@@ -246,14 +305,32 @@ class CircuitCampaign:
                 return Tuning(**validate_overrides(saved))
         return effective(active_policy(self.policy_path.parent), slot.mode, slot.brawler)
 
+    def prepare_combat_study(self, slot, event, trophies, power):
+        if (self.combat_study is not None and self.results[slot]["current"] != 1
+                and self.combat_study.slot((slot,)) is not None):
+            self._set_trial(self.combat_study.assignment(slot, event, trophies, power))
+
+    def combat_features(self, slot):
+        if self.trial and self.trial.get("combat_study"):
+            return tuple(self.trial["features"])
+        streak = self.results[slot]["streak"]
+        if streak:
+            return tuple(streak[-1]["row"].get("combat_features", ()))
+        return enabled_features(self.policy_path.parent, slot)
+
     def begin(self, slot, event, skin=None, loadout=None, *, tuning=None, trophies=None):
         if self.pending is not None:
             raise RuntimeError("O circuito tem uma partida sem resultado.")
         tuning = tuning or self.tuning(slot)
+        features = self.combat_features(slot)
+        strategy = [self.engine, asdict(tuning)]
+        if features:
+            strategy.append(features)
         self.pending = {"attempt_id": uuid4().hex, "started_at": time.time(), "circuit": CIRCUIT,
                         "source": "device", "mode": slot.mode, "brawler": slot.brawler, "map": event.map_name,
-                        "map_id": event.map_id, "validation": True, "game_build": self.game_build, "venue": self.venue,
-                        "engine": self.engine, "strategy": revision([self.engine, asdict(tuning)]),
+                        "map_id": event.map_id, "map_verified": getattr(event, "map_verified", False),
+                        "validation": True, "game_build": self.game_build, "venue": self.venue,
+                        "engine": self.engine, "strategy": revision(strategy), "combat_features": features,
                         "tuning": asdict(tuning), "loadout": loadout, "skin": skin, "launch": "reserved",
                         "started_trophies": trophies, "session": self.session_key, "training_round": self.training_round}
         if self.trial:
@@ -279,8 +356,14 @@ class CircuitCampaign:
             self.review.append(entry)
         self.path.unlink(missing_ok=True)
         self.pending = None
-        self.active = slot
+        if not (entry.get("trial") or {}).get("combat_study"):
+            self.active = slot
         self._refresh()
+        if self.combat_study is not None and (entry.get("trial") or {}).get("combat_study"):
+            root = self.policy_path.parent
+            self.combat_study = CombatStudy.load(root, self.review.rows, engine=self.engine, build=self.game_build, venue=self.venue)
+            if self.combat_study is not None:
+                self.combat_study.save_report()
         progress = self.results[slot]
         if (entry.get("started") is True and not entry.get("trial")
                 and progress["best"] < SERIES_LENGTH and progress["current"] == 0):

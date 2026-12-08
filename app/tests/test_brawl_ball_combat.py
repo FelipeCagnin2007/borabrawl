@@ -11,7 +11,7 @@ import numpy as np
 
 from brawl_ball import BallPlan, BrawlBallStrategy, locate_ball
 from brawl_ball_catalog import at_power, load_catalog
-from brawl_ball_combat import Decision, _danger, decide, forecast
+from brawl_ball_combat import Decision, _danger, _protected_position, decide, forecast
 from brawl_ball_control import BallControl
 from brawl_ball_vision import CombatFrame, CombatVision, Fighter, Track, _camera_translation, _identities, has_respawn_countdown, read_enemy_super, read_fighter_hud
 from play import Play
@@ -308,6 +308,17 @@ class CombatTests(unittest.TestCase):
     def view(self, own=None, enemies=None, allies=()):
         return CombatFrame(own or self.own, (self.rival,) if enemies is None else enemies, allies, (0, 0), 60)
 
+    def test_cover_scores_each_position_once_and_still_breaks_contact_under_fire(self):
+        def pressure(point, *_args):
+            return (0 if point == self.own.position else 350), False
+
+        with patch("brawl_ball_combat._danger", side_effect=pressure) as danger:
+            self.assertIsNone(_protected_position(self.view(), 32, clear, clear, None))
+            self.assertEqual(danger.call_count, 25)
+            danger.reset_mock()
+            self.assertIsNotNone(_protected_position(self.view(), 32, clear, clear, None, under_fire=True))
+            self.assertEqual(danger.call_count, 25)
+
     def test_trio_cover_follows_the_moving_teammate_without_a_timed_detour(self):
         own = self.fighter("El Primo", (481.5, 273.5), fraction=1.0, ammo=(3, 3))
         allies = (Fighter((438.5, 168.5), fraction=1.0), Fighter((453.5, 175.5), fraction=1.0))
@@ -320,6 +331,23 @@ class CombatTests(unittest.TestCase):
             control._check_progress(action, own.position, 8.7, 32, clear, relative_move=action.relative_move), action
         )
         self.assertEqual(control.counts["route_changes"], 0)
+
+    def test_route_detour_stops_when_the_decision_or_direction_changes(self):
+        from circuit_policy import DEFAULT
+
+        origin = (480, 260)
+        holding = Decision("Controlando espaço com a equipe", (480, 370))
+        revised = (Decision("Avançando para o alcance do ataque", (505, 370)),
+                   replace(holding, move=(480, 150)))
+        for action in revised:
+            with self.subTest(action=action):
+                control = BallControl()
+                control.circuit_tuning = DEFAULT
+                control._check_progress(holding, origin, 1.0, 32, clear)
+                self.assertNotEqual(control._check_progress(holding, origin, 2.6, 32, clear), holding)
+                self.assertEqual(control.counts["route_changes"], 1)
+                self.assertEqual(control._check_progress(action, origin, 2.7, 32, clear), action)
+                self.assertIsNone(control.route)
 
     def test_trio_collects_a_reachable_cube_beside_a_healthy_teammate(self):
         own = self.fighter("El Primo", (350.5, 279.5), fraction=1.0, ammo=(3, 3))
@@ -773,6 +801,19 @@ class CombatTests(unittest.TestCase):
         self.assertTrue(threatened.retreat)
         self.assertTrue(crossfire.retreat)
 
+    def test_carrier_can_walk_the_safe_start_of_a_dangerous_forward_lane(self):
+        own = self.fighter("El Primo", (480, 270), health=(6100, 6300), fraction=1, ammo=(3, 3))
+        rivals = (Fighter((480, 80), super="unknown"), Fighter((500, 88), super="unready"))
+        carrier = BallPlan("Conduzindo por uma faixa aberta", (480, 130), holding=True, objective="advance")
+        view = self.view(own, rivals)
+        safe = decide(view, carrier, 32, clear, clear)
+        self.assertEqual(safe.move, (480, 230))
+        self.assertFalse(safe.retreat)
+        self.assertTrue(decide(view, carrier, 32, clear, clear, candidate=False).retreat)
+        self.assertTrue(decide(view, carrier, 32, clear, blocked).retreat)
+        charged = replace(view, enemies=(replace(rivals[0], super="ready"), rivals[1]))
+        self.assertTrue(decide(charged, carrier, 32, clear, clear).retreat)
+
     def test_edgar_uses_mobility_super_only_with_room_and_follow_up(self):
         own = self.fighter("Edgar", (470, 300), health=(4400, 4440), fraction=1, ammo=(3, 3), super="ready")
         enemy = Fighter((470, 170), health=(1800, 2200), super="unready")
@@ -1087,6 +1128,32 @@ class CombatTests(unittest.TestCase):
             control.shot_interval = .19
             control.perform(play, attack, {}, 12.26)
         self.assertTrue(play.window_controller.cast_combat.call_args.kwargs["tap"])
+
+    def test_najia_followup_is_recorded_as_its_own_gesture_in_the_episode(self):
+        from circuit_episodes import KINDS
+        from circuit_policy import DEFAULT
+
+        own = self.fighter("Najia", (470, 280), ammo=(0, 0))
+        rival = Fighter((500, 145), fraction=.2)
+        control = BallControl()
+        control.configure_match("bounty", "candidate", "najia", tuning=DEFAULT)
+        control.profile_name = "najia"
+        control.latest = self.view(own, enemies=(rival,))
+        control.last_phone_frame = SimpleNamespace(timestamp=20, number=5)
+        play = Mock(attack_min_interval=.35)
+        play.window_controller.width = 960
+        play.window_controller.try_secondary_attack.return_value = rival.position
+        with patch("brawl_ball_control.time.time", return_value=20.1):
+            control.perform(play, Decision("Mantendo cobertura"), {}, 20)
+        self.assertEqual(control.counts["secondary_attacks"], 1)
+        self.assertEqual(control.spent, 0)
+        _, action, info = control.circuit_episode.frames[0]
+        self.assertEqual(action[0], KINDS["secondary_attack"])
+        self.assertEqual(info["executed"], KINDS["secondary_attack"])
+        self.assertEqual(info["frame_id"], 5)
+        control.hazard_step = True
+        control.perform(play, Decision("Evitando dano em área"), {}, 20.2)
+        play.window_controller.try_secondary_attack.assert_called_once()
 
     def test_circuit_counts_reversals_when_navigation_labels_alternate(self):
         from circuit_policy import DEFAULT

@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 import math
 
+from brawl_ball import _point_distance_to_path
 from brawler_tactics import Tactics, fighter_tactics, prefers_close_combat
 
 
@@ -22,6 +23,8 @@ class Decision:
     target_is_box: bool = False
     relative_move: bool = False
     aim_origin: tuple[float, float] | None = None
+    objective_priority: bool = False
+    track_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -55,8 +58,8 @@ def _hit_share(ability, distance, moving, *, optimistic=False):
 
 
 def forecast(ability, origin, enemy, level, ammo, tile, clear, *, horizon=1.4, charge=1.0, optimistic=False,
-             damage_multiplier=1.0, input_delay=0.10):
-    if not optimistic and (ability.aim in {"lob", "jump"} or ability.variable_distance):
+             damage_multiplier=1.0, input_delay=0.10, settling=True):
+    if settling and not optimistic and (ability.aim in {"lob", "jump"} or ability.variable_distance):
         # The USB controller gives distance-sensitive gestures 75 ms more time to settle.
         input_delay += 0.075
     velocity = enemy.velocity
@@ -213,12 +216,12 @@ def _protected_position(view, tile, clear, path_clear, goal, *, under_fire=False
         direction = math.dist(point, goal) / tile if goal else (y - point[1]) / tile
         return danger + 140 * charged + 27 * min(support, 8) + 55 * max(0, 4.5 - minimum) + 29 * direction
 
-    best = min(candidates, key=cost)
-    if best == own.position and under_fire and len(candidates) > 1:
-        step = min(candidates[1:], key=cost)
-        if cost(step) <= cost(own.position) + _effective_hp(own) * 0.09:
-            best = step
-    return best if best != own.position else None
+    stay = cost(own.position)
+    best, danger = min(((point, cost(point)) for point in candidates[1:]), key=lambda item: item[1],
+                       default=(own.position, stay))
+    if danger < stay or (under_fire and danger <= stay + _effective_hp(own) * 0.09):
+        return best if best != own.position else None
+    return None
 
 
 def _own_abilities(fighter):
@@ -392,8 +395,57 @@ def _heal_ally_with_attack(own, allies, attack, tile, clear):
     return Decision(HEAL_WITH_ATTACK, action="attack", target=target, ability=attack)
 
 
+def _safe_carry_step(view, target, tile, clear, path_clear, hp):
+    own = view.own
+    if ((own.fraction or 0) < 0.65 or target[1] >= own.position[1] - tile
+            or not path_clear(own.position, target)):
+        return None
+    current_danger, current_charged = _danger(own.position, own, view.enemies, tile, clear)
+    if current_charged or current_danger >= hp * 0.30:
+        return None
+    distance = math.dist(own.position, target)
+    limit = min(hp * 0.42, current_danger + hp * 0.15)
+    for length in (tile * 2, tile * 1.25):
+        # Avoid returning a short step that ends immediately at another forced retreat.
+        if length + tile >= distance:
+            continue
+        step = _at_distance(own.position, target, length)
+        if _on_field(step):
+            danger, charged = _danger(step, own, view.enemies, tile, clear)
+            if not charged and danger < limit:
+                ahead = _at_distance(own.position, target, length + tile)
+                next_danger, next_charged = _danger(ahead, own, view.enemies, tile, clear)
+                if not next_charged and next_danger < hp * 0.45:
+                    return step
+    return None
+
+
+def _covered_pass(view, ball, tile, clear):
+    own = view.own
+    if not own.ammo or own.ammo[0] < 1:
+        return None
+    origin = ball.aim_origin or own.position
+    choices = []
+    for ally in view.allies:
+        distance = math.dist(origin, ally.position)
+        if not (tile * 1.3 <= distance <= tile * 4.6 and (ally.fraction or 0) >= .48
+                and clear(origin, ally.position) and clear(own.position, ally.position)):
+            continue
+        pressure, charged = _danger(ally.position, ally, view.enemies, tile, clear)
+        if charged or pressure >= _effective_hp(ally) * .25:
+            continue
+        # A successful pass needs a clear corridor, including rivals moving into its path.
+        if any(any(_point_distance_to_path(point, origin, ally.position) < tile * 1.2 for point in
+                   (enemy.position, _enemy_position_after(enemy, tile, .28))) for enemy in view.enemies):
+            continue
+        progress = math.dist(own.position, ball.target) - math.dist(ally.position, ball.target)
+        if progress >= tile * .15:
+            choices.append((pressure - progress * 2, ally.position))
+    return min(choices)[1] if choices else None
+
+
 def decide(view, ball, tile, clear, path_clear, *, time_holding=0, can_probe=True, candidate=True, mode="brawl-ball",
-           input_delay=0.10, retreat_percent=None):
+           input_delay=0.10, retreat_percent=None, objective_play=False):
     own, enemies, allies = view.own, view.enemies, view.allies
     tactics = fighter_tactics(own, mode) if candidate else Tactics()
     attack, super_ability = _own_abilities(own)
@@ -409,8 +461,18 @@ def decide(view, ball, tile, clear, path_clear, *, time_holding=0, can_probe=Tru
         if ball.kick and own.super == "ready" and role in {"goal", "clear"}:
             return Decision("Chutando com o Super", action="super_kick", target=ball.target, aim_origin=ball.aim_origin)
         if role == "advance":
+            hp = _effective_hp(own)
             danger, charged = _danger(moving_to, own, enemies, tile, clear)
-            if charged or danger >= _effective_hp(own) * 0.62:
+            if charged or danger >= hp * 0.62:
+                # A borderline risk at the end of a lane can leave a safe entrance.
+                # Carry only as far as the next safe step, then reassess on the next frame.
+                if candidate and not charged and danger < hp * 0.67:
+                    step = _safe_carry_step(view, moving_to, tile, clear, path_clear, hp)
+                    if step is not None:
+                        return Decision("Conduzindo até o próximo trecho seguro", step, relative_move=True)
+                if objective_play and (outlet := _covered_pass(view, ball, tile, clear)) is not None:
+                    return Decision("Passando para um aliado protegido", action="kick", target=outlet,
+                                    aim_origin=ball.aim_origin)
                 return Decision("Protegendo a posse", _protected_position(view, tile, clear, path_clear, None),
                                 retreat=True)
         return Decision("Guardando a bola para recarregar" if ball.kick else ball.label,
@@ -652,7 +714,8 @@ def decide(view, ball, tile, clear, path_clear, *, time_holding=0, can_probe=Tru
         enemy, shot, action, ability = max(usable, key=attack_value)
         if lob_from_cover:
             cover = _protected_position(view, tile, clear, path_clear, None)
-            return Decision("Arremessando antes de disputar a bola", cover, action, shot.target, ability)
+            return Decision("Arremessando antes de disputar a bola", cover, action, shot.target, ability,
+                            track_id=enemy.track_id)
         move = moving_to if role in {"collect", "support", "hint"} else None
         supports_target = (candidate and role == "support" and ball.carrier
                            and math.dist(enemy.position, ball.carrier) <= tile * 1.5)
@@ -660,10 +723,12 @@ def decide(view, ball, tile, clear, path_clear, *, time_holding=0, can_probe=Tru
             position = _close_attack_position(view, enemy, attack, tile, clear, path_clear, hp, tactics.preferred_range)
             if position is not None:
                 move = position if position != own.position else None
-                return Decision("Pressionando a curta distância", move, action, shot.target, ability)
+                return Decision("Pressionando a curta distância", move, action, shot.target, ability,
+                                track_id=enemy.track_id)
         if move is None and pressure > 0.10 * hp and ability.aim in {"line", "lob"}:
             move = _protected_position(view, tile, clear, path_clear, ball.target if ball else None)
-        return Decision("Pressionando para abrir espaço", move, action, shot.target, ability)
+        return Decision("Pressionando para abrir espaço", move, action, shot.target, ability,
+                        track_id=enemy.track_id)
 
     if (candidate and ball is None and not charge_threat and pressure < hp * 0.16
             and (heal := _heal_ally_with_attack(own, allies, attack, tile, clear))):

@@ -15,12 +15,15 @@ from pathlib import Path
 from multiprocessing import get_context
 import time
 
+from circuit_audit import compare_outcomes
 from circuit_arena import ARENA_VERSION, SEARCH_CASES, simulate_match
 from circuit_campaign import SLOTS
+from circuit_combat_study import enabled_features
 from circuit_field import active_policy
 from circuit_policy import SEED_POLICY, STEPS, Tuning, effective, kit, load_policy, read_json, revision, save_json
-from circuit_review import review_device, review_replays
-from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, KNOCKOUT, SELECTED, TRIO, qualifying_failure
+from circuit_review import calibration_rows, holdout, replay_openings, review_device, review_replays, trophy_model
+from circuit_rules import BALL, BOUNTY, CIRCUIT, EVENTS, GEMS, HEIST, KNOCKOUT, SELECTED, TRIO, ZONE, qualifying_failure
+from circuit_scenarios import role_opening
 from circuit_training_plan import load_plan
 from gameplay_review import MatchSlot, read_records, won
 from utils import normalize_brawler_name
@@ -31,13 +34,18 @@ EXTRAS = tuple(name for name in ("barley", "bull", "colt", "dynamike", "frank", 
 SIMULATION_SEED = SEED_POLICY.with_name("circuit_top3_sim_policy.json")
 MIN_CONFIRMATION_TRIALS = 64
 OBJECTIVES = {BALL: "goals", GEMS: "gems", KNOCKOUT: "kills", TRIO: "kills", BOUNTY: "kills"}
+PREFERRED_MODES = (BALL, KNOCKOUT, TRIO, ZONE, GEMS, BOUNTY, HEIST)
+TRAINING_ORDER = sorted(SLOTS, key=lambda slot: PREFERRED_MODES.index(slot.mode))
 
 
-def _metrics(outcomes, mode=None):
+def _metrics(outcomes, mode=None, trophies=None):
     consecutive = sum(before.qualified and after.qualified and (mode != KNOCKOUT or before.kills > 0 or after.kills > 0)
                       for before, after in zip(outcomes[::2], outcomes[1::2]))
     latencies = sorted(item.reaction_ms for item in outcomes)
-    objectives = sum(getattr(item, OBJECTIVES[mode]) for item in outcomes) if mode in OBJECTIVES else 0
+    objectives = sum(getattr(item, OBJECTIVES[mode]) for item in outcomes) if mode in OBJECTIVES else sum(
+        getattr(item, "objective_value", 0) for item in outcomes)
+    values = (trophies or {}).get("values", {})
+    expected = [values.get(getattr(item, "result", None)) for item in outcomes]
     return {"trials": len(outcomes), "wins": sum(item.won for item in outcomes),
             "qualified": sum(item.qualified for item in outcomes), "score": sum(item.score for item in outcomes),
             "series": consecutive, "objectives": objectives,
@@ -46,7 +54,9 @@ def _metrics(outcomes, mode=None):
             "area_deaths": sum(getattr(item, "area_deaths", 0) for item in outcomes),
             "turns": sum(item.turns for item in outcomes), "reaction_ms": latencies[math.ceil(len(latencies) * .95) - 1],
             "goals": sum(item.goals for item in outcomes), "gems": sum(item.gems for item in outcomes),
-            "kills": sum(item.kills for item in outcomes)}
+            "kills": sum(item.kills for item in outcomes), "estimated_trophies": (
+                round(sum(expected) / len(expected), 4) if expected and None not in expected else None),
+            "trophy_model": trophies or None}
 
 
 def _simulate_group(group):
@@ -55,7 +65,9 @@ def _simulate_group(group):
 
 
 def simulate_batch(mode, name, tuning, seeds, options, *, pool=None, scenario=None):
-    batch = [(mode, name, tuning, seed, {**options, "case": scenario} if scenario and index % 2 == 0 else options)
+    cases = scenario if isinstance(scenario, tuple) else (scenario,) if scenario else ()
+    batch = [(mode, name, tuning, seed, {**options, "case": cases[(index // 2) % len(cases)]}
+              if cases and index % 2 == 0 else options)
              for index, seed in enumerate(seeds)]
     if pool is None or len(batch) < 8:
         return _simulate_group(batch)
@@ -66,11 +78,14 @@ def simulate_batch(mode, name, tuning, seeds, options, *, pool=None, scenario=No
 
 
 def _regression(reference, candidate):
+    before = reference.get("estimated_trophies")
+    after = candidate.get("estimated_trophies")
     return (candidate["series"] < reference["series"] or candidate["objectives"] < reference["objectives"]
             or candidate["qualified"] < reference["qualified"] or candidate["wins"] < reference["wins"]
             or candidate["score"] < reference["score"] or candidate["deaths"] > reference["deaths"]
             or candidate["blocked"] > reference["blocked"] or candidate["turns"] > reference["turns"]
             or candidate.get("area_deaths", 0) > reference.get("area_deaths", 0)
+            or before is not None and after is not None and after < before
             or candidate["reaction_ms"] > reference["reaction_ms"])
 
 
@@ -100,11 +115,27 @@ def _scope(policy, kind, focus, changes):
     return candidate
 
 
+def _verified_scopes(policy, focus, changes):
+    if "role_play" in changes:
+        return ("pair",)
+    if "objective_play" not in changes:
+        return ("shared", "mode", "kit", "pair")
+    peers = [slot for slot in SLOTS if slot != focus and
+             all(getattr(effective(policy, slot.mode, slot.brawler), name) == value for name, value in changes.items())]
+    scopes = []
+    if sum(slot.mode == focus.mode for slot in peers) >= 2:
+        scopes.append("mode")
+    if any(slot.mode == focus.mode and kit(slot.brawler) == kit(focus.brawler) for slot in peers):
+        scopes.append("kit")
+    return (*scopes, "pair")
+
+
 def _field_calibration(history, focus, model):
     if history is None:
         return {"ready": False, "samples": 0}
     rows = [row for row in read_records(history)
             if (row.get("circuit") == CIRCUIT or row.get("training_round"))
+            and row.get("profile") != "collab"
             and row.get("source") == "device" and row.get("confirmed") is True
             and row.get("started") is True and not row.get("trial") and row.get("session")
             and row["mode"] == focus.mode and row.get("brawler") == focus.brawler]
@@ -130,20 +161,13 @@ def _field_calibration(history, focus, model):
     return {"ready": max(errors.values()) <= .25, "samples": len(reserve), "maps": len(maps), "errors": errors}
 
 
-def _reserved_sessions(history, focus):
-    if history is None:
-        return ()
-    sessions = dict.fromkeys(row["session"] for row in read_records(history) if row.get("session")
-                             and row.get("mode") == focus.mode and row.get("brawler") == focus.brawler
-                             and row.get("confirmed") is True and not row.get("trial"))
-    return tuple(sessions)[-2:] if len(sessions) >= 3 else ()
-
-
-def _steps(mode):
-    return {name: bounds for name, bounds in STEPS.items() if mode == BALL or name != "extra_goal_lanes"}
+def _steps(mode, *, official=False):
+    return {name: bounds for name, bounds in STEPS.items()
+            if (mode == BALL or name != "extra_goal_lanes") and (official or name != "role_play")}
 
 
 def _combination_candidates(reference, evaluate, baseline, *, seed, steps):
+    steps = {name: bounds for name, bounds in steps.items() if name != "role_play"}
     if len(steps) < 2:
         return [], False
     try:
@@ -203,19 +227,39 @@ def _field_offer(state, accepted, focus, evaluate, batches):
     return version
 
 
-def _review_focus(state, history, focus, round_id, index):
-    reserved = _reserved_sessions(history, focus)
-    review = review_device(history, reserved_sessions=reserved)
+def _review_focus(state, history, focus, round_id, index, *, rows=None):
+    rows = calibration_rows(history) if rows is None else rows
+    search_rows, reserved, maps = holdout(rows, focus.mode)
+    review = review_device(history, mode=focus.mode, selected=search_rows)
+    # Keep interruptions visible without treating them as tactical outcomes.
+    recent = review_device(history, mode=focus.mode, brawler=focus.brawler, limit=30)
+    technical = ("lancamento_sem_partida", "desconexao_por_inatividade", "evidencia_incompleta")
+    review["recent_phone_attempts"] = {"attempts": recent["attempts"], "confirmed": recent["matches"],
+                                       **{key: recent["failures"].get(key, 0) for key in technical}}
     delay = min(190, max(85, round(review["latency_ms"] * .65))) if review["latency_samples"] >= 8 else 125
     replay = review_replays(state / "episodes", mode=focus.mode, brawler=focus.brawler,
-                           training_round=round_id, reserved_sessions=reserved)
+                           training_round=round_id, reserved_sessions=reserved, reserved_maps=maps)
     reasons = dict(review["by_pair"].get(f"{focus.mode}/{focus.brawler}", {}))
     if replay["blocked"] >= 6:
         reasons["linha_bloqueada"] = max(1, reasons.get("linha_bloqueada", 0))
     if replay["confirmed_actions"] >= 8 and replay["latency_p95_ms"] > 300:
         reasons["latencia_alta"] = max(1, reasons.get("latencia_alta", 0))
-    recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=reasons.get, reverse=True)
-    scenario = recurring[index % min(len(recurring), 3)] if recurring else None
+    contrast = compare_outcomes([row for row in search_rows if row["brawler"] == focus.brawler])
+
+    def priority(key):
+        gap = contrast["gaps"].get(key)
+        excess = gap["loss_minus_win"] if gap and gap["weight"] >= 3 else 0
+        return excess, reasons[key]
+
+    recurring = sorted((key for key in reasons if key in SEARCH_CASES), key=priority, reverse=True)
+    openings = replay_openings(history, search_rows, focus.brawler)
+    fallback = (recurring[index % min(len(recurring), 3)],) if recurring else ()
+    annotated = role_opening(focus.mode, focus.brawler)
+    scenario = (annotated, *openings, *fallback)
+    review["split"] = {"sessions": reserved, "maps": sorted(maps, key=str), "search": len(search_rows),
+                       "replay_openings": len(openings), "video_opening": annotated["scenario"]}
+    review["trophy_model"] = trophy_model(search_rows, focus.brawler)
+    review["pair_contrast"] = contrast
     return review, replay, delay, scenario
 
 
@@ -231,9 +275,13 @@ def _run(state, *, samples, history, pool=None):
         policy = active_policy(state)
     index = int(previous.get("cycle", 0)) + 1
     requested = read_json(state / "focus.json", {})
-    focus = next((slot for slot in SLOTS if asdict(slot) == requested), SLOTS[(index - 1) % len(SLOTS)])
+    on_phone = next((slot for slot in SLOTS if asdict(slot) == requested), None)
+    rotated = index - index // 3 - 1 if on_phone else index - 1
+    focus = on_phone if on_phone and index % 3 == 0 else TRAINING_ORDER[rotated % len(SLOTS)]
     round_info = read_json(state / "round.json", {})
-    review, replay, frame_delay, scenario = _review_focus(state, history, focus, round_info.get("id"), index)
+    device_rows = calibration_rows(history)
+    review, replay, frame_delay, scenario = _review_focus(state, history, focus, round_info.get("id"), index,
+                                                         rows=device_rows)
     search_start = 1703 + index * 101 if index <= 21 else (1 << 40) + index * 256
     holdout_start = 19237 + index * 127 if index <= 21 else (2 << 40) + index * 256
     seed_offset = int(revision(round_info["id"])[:8], 16) << 16 if round_info.get("id") else 0
@@ -247,6 +295,12 @@ def _run(state, *, samples, history, pool=None):
     calibrations = {} if arena_changed else previous.get("calibrations", {})
     rival_policy = active_policy(state) if calibrations.get(focus_key, {}).get("ready") else None
 
+    @lru_cache(maxsize=len(SLOTS))
+    def model(slot):
+        if slot == focus:
+            return review["trophy_model"]
+        return trophy_model(holdout(device_rows, slot.mode)[0], slot.brawler)
+
     @lru_cache(maxsize=None)
     def evaluate(slot, tuning, seeds, delay=frame_delay):
         nonlocal trials
@@ -254,14 +308,17 @@ def _run(state, *, samples, history, pool=None):
         options = {"frame_delay_ms": delay, "heldout": seeds != search_seeds}
         if rival_policy is not None and slot == focus and seeds != search_seeds:
             options["rival_tuning"] = effective(rival_policy, slot.mode, slot.brawler)
+        if features := enabled_features(state, slot):
+            options["combat_features"] = features
         return _metrics(simulate_batch(slot.mode, slot.brawler, tuning, seeds, options, pool=pool,
-                                      scenario=scenario if seeds == search_seeds else None), slot.mode)
+                                      scenario=scenario if seeds == search_seeds and slot == focus else None),
+                        slot.mode, model(slot))
 
     reference = effective(policy, focus.mode, focus.brawler)
     base_training = evaluate(focus, reference, search_seeds)
     candidates = []
     report_candidates = []
-    steps = _steps(focus.mode)
+    steps = _steps(focus.mode, official=True)
     for name, (low, high, step) in steps.items():
         for value in (getattr(reference, name) + delta * step for delta in (-2, -1, 1, 2)):
             if low <= value <= high:
@@ -281,7 +338,7 @@ def _run(state, *, samples, history, pool=None):
         if len(changes) == 1:
             name, value = next(iter(changes.items()))
             detail.update(parameter=name, value=value)
-        for kind in ("shared", "mode", "kit", "pair"):
+        for kind in _verified_scopes(policy, focus, changes):
             candidate = _scope(policy, kind, focus, changes)
             changed = [slot for slot in SLOTS if effective(policy, slot.mode, slot.brawler)
                        != effective(candidate, slot.mode, slot.brawler)]
@@ -406,7 +463,7 @@ def _run_extra_cycle(state, extra, *, samples, pool=None):
 
 
 def _search_pair(mode, name, tuning, seeds, heldout, confirmation_batches, *, frame_delay=125, scenario=None,
-                 optimizer_seed=None, pool=None):
+                 optimizer_seed=None, pool=None, trophies=None, combat_features=()):
     simulations = 0
 
     @lru_cache(maxsize=None)
@@ -414,8 +471,10 @@ def _search_pair(mode, name, tuning, seeds, heldout, confirmation_batches, *, fr
         nonlocal simulations
         simulations += len(batch)
         options = {"frame_delay_ms": delay, "heldout": batch != seeds}
+        if combat_features:
+            options["combat_features"] = combat_features
         return _metrics(simulate_batch(mode, name, settings, batch, options, pool=pool,
-                                      scenario=scenario if batch == seeds else None), mode)
+                                      scenario=scenario if batch == seeds else None), mode, trophies)
 
     baseline = evaluate(tuning, seeds)
     base_holdout = evaluate(tuning, heldout)
@@ -487,7 +546,7 @@ def _run_custom_cycle(state, custom, plan, *, samples, history, pool):
     stagnation = progress.get("stagnation", 0)
     comparison = _search_pair(focus.mode, focus.brawler, reference, seeds, heldout, batches,
                               frame_delay=delay, scenario=scenario, optimizer_seed=index if stagnation >= 3 else None,
-                              pool=pool)
+                              pool=pool, trophies=observed["trophy_model"], combat_features=enabled_features(state, focus))
     promoted = comparison["promoted"]
     results[key] = {**comparison["candidate"], "cycles": progress.get("cycles", 0) + 1,
                     "adjustments": progress.get("adjustments", 0) + bool(promoted),

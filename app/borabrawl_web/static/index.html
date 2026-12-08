@@ -4,30 +4,51 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#eff1f5">
+  <meta name="theme-color" content="#f5f4f9">
   <title>BoraBrawl</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png">
-  <link rel="stylesheet" href="/static/panel.css?v=latte-6">
-  <script type="module" src="/static/panel.js?v=latte-6"></script>
+  <link rel="stylesheet" href="/static/panel.css?v=studio-3">
+  <script type="module" src="/static/panel.js?v=studio-5"></script>
 </head>
 <body>
+  <div class="app-frame">
+    <aside class="rail">
+      <h1 class="brand"><span class="brand-mark" aria-hidden="true"></span>BoraBrawl</h1>
+    <nav class="tabs" role="tablist" aria-label="Painel BoraBrawl">
+      <button id="tab-gameplay" role="tab" aria-selected="true" aria-controls="gameplay"><span class="tab-icon" aria-hidden="true"></span>Gameplay</button>
+      <button id="tab-trophies" role="tab" aria-selected="false" aria-controls="trophies" tabindex="-1"><span class="tab-icon" aria-hidden="true"></span>Troféus</button>
+      <button id="tab-training" role="tab" aria-selected="false" aria-controls="training" tabindex="-1"><span class="tab-icon" aria-hidden="true"></span>Treinamento</button>
+      <button id="tab-performance" role="tab" aria-selected="false" aria-controls="performance" tabindex="-1"><span class="tab-icon" aria-hidden="true"></span>Desempenho</button>
+      <button id="tab-shorts" role="tab" aria-selected="false" aria-controls="shorts" tabindex="-1"><span class="tab-icon" aria-hidden="true"></span>Shorts</button>
+    </nav>
+    </aside>
+    <div class="workspace">
   <header class="masthead">
     <div class="shell masthead-inner">
-      <h1 class="brand"><span class="brand-mark" aria-hidden="true"></span>BoraBrawl</h1>
-      <dl class="indicators">
-        <div><dt>Samsung</dt><dd id="usb-status">Conectando</dd></div>
-        <div><dt>Bateria</dt><dd id="battery-status">—</dd></div>
-        <div><dt>Automação</dt><dd id="bot-status">—</dd></div>
-        <div><dt>Live</dt><dd id="live-status">—</dd></div>
-      </dl>
+
+      <button type="button" id="open-trophies" class="account-score" aria-label="Abrir troféus da conta">
+        <span class="trophy-mark" aria-hidden="true"></span>
+        <span><small>Troféus da conta</small><strong id="account-trophies">—</strong></span>
+      </button>
+      <details class="header-status">
+        <summary aria-label="Estado do Samsung, do Ubuntu e da live">
+          <span id="usb-glance" class="status-glyph" aria-hidden="true"></span>
+          <span class="battery-glance" title="Bateria do Samsung"><span class="device-mark handset" aria-hidden="true"></span><span id="samsung-glance">—</span></span>
+          <span class="battery-glance" title="Bateria do Ubuntu"><span class="device-mark computer" aria-hidden="true"></span><span id="ubuntu-glance">—</span></span>
+          <span id="live-glance" class="status-glyph" aria-hidden="true"></span>
+        </summary>
+        <dl class="indicators">
+          <div><dt>Samsung</dt><dd id="usb-status">Conectando</dd></div>
+          <div><dt>Bateria Samsung</dt><dd id="battery-status">—</dd></div>
+          <div><dt>Bateria Ubuntu</dt><dd id="ubuntu-battery-status">—</dd></div>
+          <div><dt>Automação</dt><dd id="bot-status">—</dd></div>
+          <div><dt>Live</dt><dd id="live-status">—</dd></div>
+        </dl>
+      </details>
     </div>
   </header>
   <main class="shell">
-    <nav class="tabs" role="tablist" aria-label="Painel BoraBrawl">
-      <button id="tab-gameplay" role="tab" aria-selected="true" aria-controls="gameplay">Gameplay</button>
-      <button id="tab-training" role="tab" aria-selected="false" aria-controls="training" tabindex="-1">Treinamento</button>
-      <button id="tab-performance" role="tab" aria-selected="false" aria-controls="performance" tabindex="-1">Desempenho</button>
-    </nav>
+
     <p id="feedback" class="feedback" role="status" hidden></p>
     <section id="gameplay" role="tabpanel" aria-labelledby="tab-gameplay">
       <header class="gameplay-head">
@@ -42,6 +63,53 @@
         </div>
       </header>
       <div class="gameplay-grid" id="gameplay-grid" data-video="open">
+        <div class="monitor-column">
+          <section class="surface monitor" aria-labelledby="monitor-title">
+            <header class="section-head">
+              <h3 id="monitor-title" tabindex="-1">Tela do Samsung</h3>
+              <div class="actions video-actions">
+                <button id="show-video" type="button" aria-controls="video-viewport" hidden>Mostrar vídeo</button>
+                <button id="minimize-video" type="button" aria-controls="video-viewport">Minimizar</button>
+                <button id="close-video" type="button" aria-controls="video-viewport">Ocultar vídeo</button>
+              </div>
+            </header>
+            <div id="video-viewport" class="viewport">
+              <canvas id="video-canvas" width="960" height="456" aria-label="Imagem do Samsung"></canvas>
+              <p id="video-message" class="video-message" role="status">Aguardando o vídeo do Samsung…</p>
+            </div>
+            <div class="device-line">
+              <p id="device-note" class="muted"></p>
+              <button id="open-game" type="button" hidden>Abrir jogo</button>
+            </div>
+            <div id="match-status" class="monitor-controls" aria-live="polite" hidden>
+              <div id="match-title" class="match-title"></div>
+              <p id="match-note" class="muted"></p>
+            </div>
+          </section>
+          <section class="surface stream" aria-labelledby="stream-title">
+            <div><h3 id="stream-title">Live no YouTube</h3><p id="live-note" class="muted"></p></div>
+            <div class="stream-controls">
+              <button id="start-live" type="button" disabled>Iniciar live</button>
+              <button id="stop-live" type="button" disabled hidden>Encerrar live</button>
+              <a href="https://studio.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube Studio ↗</a>
+              <button id="open-shorts" type="button">Configurar live e Shorts</button>
+            </div>
+          </section>
+          <section class="surface stream" aria-labelledby="circuit-title">
+            <div>
+              <h3 id="circuit-title">Circuito Top 3</h3>
+              <p class="muted">Validação automática com três brawlers por evento.</p>
+            </div>
+            <button id="start-circuit" type="button" disabled>Iniciar circuito</button>
+          </section>
+          <section class="surface stream" aria-labelledby="prestige-title">
+            <div>
+              <h3 id="prestige-title">Prestígio 1</h3>
+              <p id="prestige-progress" class="muted" aria-live="polite">Avança pelo elenco pelo melhor saldo estimado de troféus por hora.</p>
+            </div>
+            <button id="start-prestige" type="button" disabled>Iniciar prestígio</button>
+          </section>
+        </div>
         <section class="surface queue" id="queue-card" aria-labelledby="queue-title">
           <header class="section-head queue-head">
             <h3 id="queue-title">Fila personalizada</h3>
@@ -93,45 +161,6 @@
             </details>
           </div>
         </section>
-        <div class="monitor-column">
-          <section class="surface monitor" aria-labelledby="monitor-title">
-            <header class="section-head">
-              <h3 id="monitor-title" tabindex="-1">Tela do Samsung</h3>
-              <div class="actions video-actions">
-                <button id="show-video" type="button" aria-controls="video-viewport" hidden>Mostrar vídeo</button>
-                <button id="minimize-video" type="button" aria-controls="video-viewport">Minimizar</button>
-                <button id="close-video" type="button" aria-controls="video-viewport">Ocultar vídeo</button>
-              </div>
-            </header>
-            <div id="video-viewport" class="viewport">
-              <canvas id="video-canvas" width="960" height="456" aria-label="Imagem do Samsung"></canvas>
-              <p id="video-message" class="video-message" role="status">Aguardando o vídeo do Samsung…</p>
-            </div>
-            <div class="device-line">
-              <p id="device-note" class="muted"></p>
-              <button id="open-game" type="button" hidden>Abrir jogo</button>
-            </div>
-            <div id="match-status" class="monitor-controls" aria-live="polite" hidden>
-              <div id="match-title" class="match-title"></div>
-              <p id="match-note" class="muted"></p>
-            </div>
-          </section>
-          <section class="surface stream" aria-labelledby="stream-title">
-            <div><h3 id="stream-title">Live no YouTube</h3><p id="live-note" class="muted"></p></div>
-            <div class="stream-controls">
-              <button id="start-live" type="button" disabled>Iniciar live</button>
-              <button id="stop-live" type="button" disabled hidden>Encerrar live</button>
-              <a href="https://studio.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube Studio ↗</a>
-            </div>
-          </section>
-          <section class="surface stream" aria-labelledby="circuit-title">
-            <div>
-              <h3 id="circuit-title">Circuito Top 3</h3>
-              <p class="muted">Validação automática com três brawlers por evento.</p>
-            </div>
-            <button id="start-circuit" type="button" disabled>Iniciar circuito</button>
-          </section>
-        </div>
       </div>
       <section class="surface health-card" id="bot-health" aria-labelledby="bot-health-title" hidden>
         <header class="section-head"><h3 id="bot-health-title">Saúde do bot</h3></header>
@@ -141,10 +170,54 @@
           <summary>Ocorrências recentes</summary>
           <ul id="bot-health-incidents"></ul>
         </details>
+        <details class="panel-details" id="telegram-details">
+          <summary>Configurar Telegram</summary>
+          <form id="telegram-form" class="shorts-inline">
+            <div class="form-field">
+              <label for="telegram-token">Token do BotFather</label>
+              <input id="telegram-token" name="token" type="password" autocomplete="off" maxlength="180" required>
+            </div>
+            <button type="submit" id="telegram-pair">Parear</button>
+            <button type="button" id="telegram-test">Enviar teste</button>
+          </form>
+          <p id="telegram-feedback" class="muted" role="status"></p>
+          <p id="telegram-code" class="shorts-code" hidden>
+            Abra <a id="telegram-chat" target="_blank" rel="noopener noreferrer"></a> e envie
+            <code id="telegram-command"></code> no chat privado.
+          </p>
+        </details>
       </section>
     </section>
+    <section id="trophies" role="tabpanel" aria-labelledby="tab-trophies" hidden>
+      <header class="gameplay-head">
+        <div><h2>Troféus</h2><p class="muted" id="trophy-freshness"></p></div>
+        <label class="trophy-period">Período <select id="trophy-period">
+          <option value="24h">24 horas</option><option value="7d" selected>7 dias</option>
+          <option value="30d">30 dias</option>
+        </select></label>
+      </header>
+      <p id="trophy-error" class="feedback bad" role="status" hidden></p>
+      <div class="trophy-grid" id="trophy-grid" aria-busy="false">
+        <section class="surface trophy-ranking" aria-labelledby="trophy-ranking-title">
+          <header class="section-head"><h3 id="trophy-ranking-title">Troféus por brawler</h3><span class="muted" id="trophy-coverage"></span></header>
+          <ul id="trophy-rows"></ul>
+        </section>
+        <section class="surface trophy-trend" aria-labelledby="trophy-trend-title">
+          <header class="section-head"><h3 id="trophy-trend-title">Saldo no período</h3></header>
+          <p class="muted">Selecione até quatro brawlers no ranking para comparar.</p>
+          <p id="trophy-empty" class="muted"></p>
+          <div class="trend-plot" id="trophy-plot" hidden>
+            <canvas id="trophy-chart" aria-label="Saldo acumulado de troféus. Use as setas para percorrer os pontos." aria-describedby="trophy-legend" tabindex="0"></canvas>
+            <div class="chart-tooltip" id="trophy-tooltip" aria-hidden="true" hidden></div>
+            <span class="visually-hidden" id="trophy-point" aria-live="polite"></span>
+          </div>
+          <ul id="trophy-legend" aria-label="Saldos confirmados"></ul>
+        </section>
+      </div>
+    </section>
     <section id="training" role="tabpanel" aria-labelledby="tab-training" hidden>
-      <section class="surface">
+      <header class="gameplay-head"><h2>Treinamento</h2></header>
+      <section class="surface overview-card">
         <header class="section-head">
           <h2>Treino no Ubuntu</h2>
           <div class="actions">
@@ -199,6 +272,7 @@
       <div class="training-grid">
         <section class="surface">
           <header class="section-head"><h2>Circuito Top 3</h2><span id="circuit-count" class="muted"></span></header>
+          <p class="empty circuit-empty">Aguardando evidências do circuito.</p>
           <div class="table-wrap">
             <table><thead><tr><th>Evento / brawler</th><th>Série</th><th>Partidas</th><th>Última evidência</th></tr></thead>
               <tbody id="circuit-rows"></tbody></table>
@@ -226,10 +300,14 @@
       </div>
     </section>
     <section id="performance" role="tabpanel" aria-labelledby="tab-performance" hidden>
-      <section class="surface">
-        <header class="section-head"><h2>Partidas no Samsung</h2></header>
+      <header class="gameplay-head"><h2>Desempenho</h2></header>
+      <section class="surface overview-card">
+        <header class="section-head">
+          <h2>Partidas no Samsung</h2>
+          <a id="performance-export" href="/api/performance/audit.csv?round=all" download>Baixar partidas em CSV</a>
+        </header>
         <form id="performance-filters" class="filters">
-          <label>Rodada<select name="round"><option value="current">Atual</option></select></label>
+          <label>Rodada<select name="round"><option value="all">Todo o histórico</option><option value="current">Atual</option></select></label>
           <label>Modo<select name="mode"><option value="">Todos</option></select></label>
           <label>Brawler<select name="brawler"><option value="">Todos</option></select></label>
           <label>Mapa<select name="map"><option value="">Todos</option></select></label>
@@ -239,6 +317,33 @@
           <button>Filtrar</button>
         </form>
         <dl id="performance-metrics" class="metrics"></dl>
+        <section class="mode-visual" id="mode-visual" aria-labelledby="mode-visual-title" hidden>
+          <header><h3 id="mode-visual-title">Rendimento por modo</h3><p class="muted">Troféus por hora em jogo</p></header>
+          <ul id="mode-visual-rows"></ul>
+        </section>
+        <section class="detail-metrics" aria-labelledby="performance-detail-title">
+          <h3 id="performance-detail-title">Métricas de partida</h3>
+          <dl id="performance-details-metrics" class="metrics"></dl>
+          <p id="performance-coverage" class="empty" hidden></p>
+        </section>
+        <details id="mode-performance" class="area-report" open>
+          <summary>Vitórias, derrotas e troféus por modo</summary>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Modo</th><th>Vitórias</th><th>Derrotas</th><th>Saldo</th><th>Troféus/partida</th><th>Troféus/h</th><th>Objetivo observado</th><th>Mortes em vitórias / derrotas comparáveis</th></tr></thead>
+              <tbody id="mode-performance-rows"></tbody>
+            </table>
+          </div>
+        </details>
+        <details id="version-performance" class="area-report">
+          <summary>Desempenho por versão</summary>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Modo e versão</th><th>Partidas</th><th>Vitórias</th><th>Troféus/partida</th></tr></thead>
+              <tbody id="version-performance-rows"></tbody>
+            </table>
+          </div>
+        </details>
         <details id="area-report" class="area-report" hidden>
           <summary>Dano em área por brawler</summary>
           <div class="table-wrap">
@@ -272,6 +377,130 @@
         </section>
       </div>
     </section>
+    <section id="shorts" role="tabpanel" aria-labelledby="tab-shorts" hidden>
+      <header class="gameplay-head">
+        <div>
+          <h2>Shorts da live</h2>
+          <p id="shorts-headline" class="muted">Conecte o canal de Brawl para começar.</p>
+        </div>
+        <a id="shorts-active-source" class="monitor-link" target="_blank" rel="noopener noreferrer" hidden>Ver live de origem ↗</a>
+      </header>
+      <section class="surface shorts-overview overview-card" aria-label="Estado dos Shorts">
+        <dl class="metrics" id="shorts-metrics">
+          <div><dt>Estado</dt><dd>Aguardando</dd></div>
+          <div><dt>Envios hoje</dt><dd>—</dd></div>
+          <div><dt>Na fila</dt><dd>—</dd></div>
+          <div><dt>Textos</dt><dd>—</dd></div>
+        </dl>
+        <p id="shorts-worker-note" class="muted"></p>
+      </section>
+      <div class="training-grid shorts-grid">
+        <section class="surface" aria-labelledby="shorts-settings-title">
+          <header class="section-head"><h3 id="shorts-settings-title">Captura e publicação</h3></header>
+          <form id="shorts-settings" class="shorts-form">
+            <div class="form-field">
+              <label for="shorts-live-url">Link da live</label>
+              <input id="shorts-live-url" name="live_url" type="url" maxlength="400" placeholder="Detectar automaticamente">
+              <p class="muted">Deixe em branco para usar a única live ativa do canal conectado.</p>
+            </div>
+            <div class="shorts-controls">
+              <div class="form-field"><label for="shorts-limit">Limite diário</label><input id="shorts-limit" name="daily_limit" type="number" min="1" max="30" required></div>
+              <div class="form-field"><label for="shorts-minimum">Duração mín. (s)</label><input id="shorts-minimum" name="min_seconds" type="number" min="10" max="55" required></div>
+              <div class="form-field"><label for="shorts-maximum">Duração máx. (s)</label><input id="shorts-maximum" name="max_seconds" type="number" min="10" max="55" required></div>
+            </div>
+            <fieldset class="shorts-checks">
+              <legend>Lances</legend>
+              <label><input type="checkbox" name="highlights" value="goal"> Gols</label>
+              <label><input type="checkbox" name="highlights" value="elimination"> Eliminações</label>
+              <label><input type="checkbox" name="highlights" value="decisive"> Momentos decisivos</label>
+            </fieldset>
+            <div class="shorts-controls shorts-pair">
+              <div class="form-field">
+                <label for="shorts-visibility">Visibilidade</label>
+                <select id="shorts-visibility" name="visibility"><option value="public">Público</option><option value="unlisted">Não listado</option><option value="private">Privado</option></select>
+              </div>
+              <div class="form-field">
+                <label for="shorts-audience">Feito para crianças</label>
+                <select id="shorts-audience" name="audience"><option value="">Escolha a audiência</option><option value="false">Não</option><option value="true">Sim</option></select>
+              </div>
+            </div>
+            <label class="shorts-check"><input type="checkbox" name="notify_subscribers"> Notificar inscritos sobre os envios</label>
+            <details class="panel-details">
+              <summary>Título e descrição</summary>
+              <div class="shorts-form">
+                <div class="form-field"><label for="shorts-model">Modelo Ollama local</label><input id="shorts-model" name="model" type="text" maxlength="80" required></div>
+                <div class="form-field"><label for="shorts-title-pattern">Título fixo ou modelo</label><input id="shorts-title-pattern" name="title_pattern" type="text" maxlength="200" placeholder="Gerado pela IA"></div>
+                <div class="form-field"><label for="shorts-description-pattern">Descrição fixa ou modelo</label><textarea id="shorts-description-pattern" name="description_pattern" rows="3" maxlength="1200" placeholder="Gerada pela IA"></textarea></div>
+                <p class="muted">Campos disponíveis: <code>{lance}</code>, <code>{brawler}</code>, <code>{evento}</code>, <code>{mapa}</code>, <code>{resultado}</code> e <code>{live}</code>.</p>
+              </div>
+            </details>
+            <div class="actions">
+              <button type="submit" class="primary" id="shorts-save">Salvar configuração</button>
+              <p id="shorts-settings-note" class="muted" role="status"></p>
+            </div>
+          </form>
+        </section>
+        <div class="monitor-column">
+          <section class="surface" aria-labelledby="shorts-channel-title">
+            <header class="section-head"><h3 id="shorts-channel-title">Canal de destino</h3></header>
+            <p id="shorts-channel" class="muted">Canal do YouTube a conectar.</p>
+            <div class="actions shorts-actions">
+              <button type="button" class="primary" id="shorts-connect" disabled>Conectar pelo Google</button>
+              <button type="button" id="shorts-disconnect" hidden>Desconectar</button>
+            </div>
+            <section id="shorts-candidate" class="shorts-confirm" aria-label="Confirmação do canal" hidden>
+              <p id="shorts-candidate-label"></p>
+              <button type="button" id="shorts-confirm">Confirmar canal</button>
+            </section>
+            <details class="panel-details" id="shorts-oauth-details">
+              <summary>Credenciais OAuth do BoraBrawl</summary>
+              <form id="shorts-client-form" class="shorts-inline">
+                <div class="form-field">
+                  <label for="shorts-client-file">Arquivo JSON do cliente para computador</label>
+                  <input type="file" id="shorts-client-file" accept="application/json,.json" required>
+                </div>
+                <button type="submit">Importar</button>
+              </form>
+              <p class="muted">Use um projeto do Google Cloud dedicado ao BoraBrawl, com a YouTube Data API v3 ativa.</p>
+              <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Abrir credenciais no Google Cloud ↗</a>
+            </details>
+            <p id="shorts-shared-oauth" class="muted" hidden>Os Shorts usam o publicador do Boletim Binário. No Google, escolha a conta e o canal de Brawl.</p>
+            <div class="shorts-publication">
+              <button type="button" id="shorts-test" disabled>Enviar próximo corte como teste privado</button>
+              <span id="shorts-test-status" class="muted"></span>
+              <label class="shorts-check" id="shorts-authorize-label" hidden>
+                <input type="checkbox" id="shorts-authorize"> Autorizo os envios automáticos com a visibilidade e o canal exibidos.
+              </label>
+              <div class="actions">
+                <button type="button" id="shorts-activate" class="primary" disabled>Ativar publicação automática</button>
+                <button type="button" id="shorts-pause" hidden>Pausar publicações</button>
+              </div>
+              <p class="muted">O envio segue os <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener noreferrer">Termos do YouTube</a> e as <a href="https://www.youtube.com/howyoutubeworks/policies/community-guidelines/" target="_blank" rel="noopener noreferrer">Diretrizes da Comunidade</a>. Ative para mídias que você pode publicar.</p>
+              <p id="shorts-channel-note" class="muted" role="status"></p>
+            </div>
+          </section>
+          <section class="surface" aria-labelledby="shorts-key-title">
+            <header class="section-head"><h3 id="shorts-key-title">Chave da transmissão</h3></header>
+            <p class="muted" id="shorts-key-status"></p>
+            <form id="shorts-key-form" class="shorts-inline">
+              <div class="form-field">
+                <label for="shorts-live-key">Chave do YouTube Studio</label>
+                <input name="key" id="shorts-live-key" type="password" autocomplete="off" maxlength="128" required>
+              </div>
+              <button type="submit">Salvar chave</button>
+            </form>
+            <p id="shorts-key-note" class="muted" role="status"></p>
+          </section>
+        </div>
+      </div>
+      <section class="surface shorts-recent" aria-labelledby="shorts-recent-title">
+        <header class="section-head"><h3 id="shorts-recent-title">Envios recentes</h3></header>
+        <p id="shorts-recent-empty" class="empty">O primeiro envio aparece aqui depois da confirmação do YouTube.</p>
+        <ul id="shorts-recent-rows" class="shorts-history" hidden></ul>
+      </section>
+    </section>
   </main>
+    </div>
+  </div>
 </body>
 </html>

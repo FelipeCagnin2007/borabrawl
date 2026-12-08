@@ -9,7 +9,7 @@
     "rico": [],
     "spike": [],
     "barley": [],
-    "jessie": [],
+    "jessie": ["jesste"],
     "nita": [],
     "dynamike": [],
     "elprimo": [
@@ -52,7 +52,7 @@
     "gale": [],
     "nani": [],
     "sprout": [],
-    "surge": [],
+    "surge": ["wattson", "watuson"],
     "colette": [],
     "amber": [],
     "lou": [],
@@ -105,7 +105,10 @@
     "juju": [],
     "shade": [],
     "larrylawrie": [
-        "larryslawrie"
+        "larryslawrie",
+        "larryelawrie",
+        "iarryelawrie",
+        "carryelawrie"
     ],
     "kenji": [],
     "ollie": [],

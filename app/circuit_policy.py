@@ -19,6 +19,8 @@ class Tuning:
     retreat_percent: int = 28
     extra_goal_lanes: int = 0
     hazard_margin: int = 28
+    objective_play: int = 0
+    role_play: int = 0
 
 
 STEPS = {
@@ -28,6 +30,8 @@ STEPS = {
     "retreat_percent": (20, 40, 4),
     "extra_goal_lanes": (0, 1, 1),
     "hazard_margin": (12, 52, 8),
+    "objective_play": (0, 1, 1),
+    "role_play": (0, 1, 1),
 }
 DEFAULT = Tuning()
 SEED_POLICY = Path(__file__).resolve().parent / "cfg" / "circuit_top3_policy.json"
@@ -93,6 +97,8 @@ def load_policy(path):
         if key not in allowed_roles:
             raise ValueError(f"Perfil de calibração inválido · {key}")
         validate_overrides(values)
+    if any("role_play" in values for values in (data["shared"], *modes.values(), *kits.values())):
+        raise ValueError("A estratégia por brawler precisa de um par de brawler e evento.")
     return data
 
 

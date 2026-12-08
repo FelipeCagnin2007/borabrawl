@@ -15,9 +15,12 @@ from core.integration import format_state_label, normalize_queue, read_queue_dat
 from brawl_ball_catalog import load_catalog
 from circuit_rules import EVENTS
 from circuit_policy import read_json, save_json
+from collab_control import CollabControl
 from dashboard_queue import GOAL_KINDS as DASHBOARD_GOALS, active_plan, legacy_plan, validate_plan, with_progress
 from gameplay_review import QUALITY_CAMPAIGN, queue_progress, read_records
 from gui.hub_state import apply_bot_mode
+from phone_collab import player_tag, team_code
+from prestige_mode import PRESTIGE_TROPHIES, PrestigeCampaign
 from runtime_metrics import delete_metrics, metrics_path_for_pid, read_metrics
 from utils import (
     get_brawler_list, load_toml_as_dict, normalize_brawler_name,
@@ -25,6 +28,9 @@ from utils import (
 )
 
 from .battery import BATTERY_INTERVAL, LOW_BATTERY_PERCENT, RESUME_BATTERY_PERCENT, BatteryShutdown, LiveService
+from .battery import read_ubuntu_battery
+from .shorts_match import ShortsMatch
+from .trophies import TrophyPanel
 
 
 LOG = logging.getLogger(__name__)
@@ -56,7 +62,7 @@ class GameRun:
     def __init__(self, controller, queue, available, preferred_mode="brawl-ball", *, validation=False,
                  resume_charge=False, circuit_room=None, circuit_venue=None, circuit_training=None,
                  battery_allows_launch=None, gameplay_plan=None, training_state=None, training_round=None,
-                 field_trials_allowed=None):
+                 field_trials_allowed=None, prestige=None, collab_tag=None):
         self.controller = controller
         self.queue = queue
         self.available = available
@@ -64,6 +70,7 @@ class GameRun:
         self._phase = "starting"
         self._stop = threading.Event()
         self._stop_at_lobby = threading.Event()
+        self.lobby_stop_confirmed = False
         self._finish_for_battery = threading.Event()
         self.review_continue = threading.Event()
         self.battery_lobby = False
@@ -79,6 +86,8 @@ class GameRun:
         self.circuit_state = circuit_training.path if circuit_training else None
         self.battery_allows_launch = battery_allows_launch
         self.gameplay_plan = gameplay_plan
+        self.prestige = prestige
+        self.collab_control = CollabControl(collab_tag) if collab_tag else None
         self.training_state = training_state
         self.training_round = training_round
         self.training_session = uuid4().hex
@@ -95,11 +104,16 @@ class GameRun:
         self._verified_roster = ()
         self._roster_epoch = None
         self.gameplay = {}
+        self.shorts_match = ShortsMatch()
         self._connection_since = None
         self._connection_retry_at = 0.0
         self._connection_backoff = 15.0
+        self._inactive_reload_at = None
         self._relaunch_capture_until = 0.0
         self._missing_game_checks = 0
+        self._claw_retry_at = 0.0
+        self.resume_after_reward = False
+        self._reward_lobby_frame = None
         self.thread = threading.Thread(target=self._play, name="borabrawl-engine", daemon=True)
 
     @property
@@ -123,6 +137,23 @@ class GameRun:
             if self._phase not in {"starting", "running"}:
                 raise Conflict("A parada no lobby precisa de uma sessão em andamento.")
             self._stop_at_lobby.set()
+            if self.collab_control:
+                self.collab_control.clear()
+
+    def cancel_stop_at_lobby(self):
+        with self._lock:
+            if not self.lobby_stop_confirmed:
+                self._stop_at_lobby.clear()
+
+    def finish_at_lobby(self):
+        with self._lock:
+            if not self.stopping_at_lobby or self.should_stop():
+                return False
+            self.lobby_stop_confirmed = True
+            self._stop.set()
+            self.controller.set_input_mode("blocked")
+            self._phase = "stopping"
+            return True
 
     @property
     def finishing_for_battery(self):
@@ -131,6 +162,8 @@ class GameRun:
     def arm_battery_finish(self):
         with self._lock:
             self._finish_for_battery.set()
+            if self.collab_control:
+                self.collab_control.clear()
 
     def cancel_battery_finish(self):
         with self._lock:
@@ -168,6 +201,8 @@ class GameRun:
                 raise Conflict("A automação precisa estar em execução para pausar.")
             self.controller.set_input_mode("blocked")
             self._phase = "pausing"
+            if self.collab_control:
+                self.collab_control.clear()
 
     def resume(self):
         with self._lock:
@@ -182,6 +217,8 @@ class GameRun:
                 self._stop.set()
                 self.controller.set_input_mode("blocked")
                 self._phase = "stopping"
+                if self.collab_control:
+                    self.collab_control.clear()
 
     def confirm_game_connection(self):
         if self._connection_since is None:
@@ -189,8 +226,12 @@ class GameRun:
         self._connection_since = None
         self._connection_retry_at = 0.0
         self._connection_backoff = 15.0
+        self._inactive_reload_at = None
         self._relaunch_capture_until = 0.0
         self.gameplay = {**self.gameplay, "notice": ""}
+
+    def inactive_reward_ready(self, now):
+        return self._inactive_reload_at is not None and now - self._inactive_reload_at >= 12
 
     @property
     def waiting_for_relaunch_video(self):
@@ -202,12 +243,12 @@ class GameRun:
             return "pass"
         now = time.monotonic()
         can_observe_lobby = state == "lobby" and (recovery.cover or recovery.blocked)
-        safe = (self.available.is_set() and (not pending or can_observe_lobby)
-                and not self.should_pause() and not self.should_stop()
-                and not self.stopping_at_lobby and not self.finishing_for_battery)
+        can_touch = self.available.is_set() and not self.should_pause() and not self.should_stop()
+        can_recover = can_touch and not self.stopping_at_lobby and not self.finishing_for_battery
         frame = self.controller.latest()
+        fresh = frame is not None and 0 <= time.time() - frame.timestamp <= .85
         action = recovery.tick(state, frame_id=frame.number if frame else None, image=frame.game if frame else None,
-                               fresh=frame is not None and 0 <= time.time() - frame.timestamp <= .85, safe=safe, now=now)
+                               fresh=fresh, safe=can_recover and (not pending or can_observe_lobby), now=now)
         if action == "restart":
             try:
                 if not self.controller.is_game_visible() or not self.controller.restart_brawl_stars():
@@ -219,7 +260,64 @@ class GameRun:
         if action == "back":
             self.controller.android_back()
             return "hold"
+        if state == "claw_reward":
+            if fresh and can_touch and action in {"handle", "pass"}:
+                self._complete_claw_reward(now)
+            return "hold"
         return action
+
+    def _complete_claw_reward(self, now):
+        if now < self._claw_retry_at:
+            return
+        self._claw_retry_at = now + 6
+        import cv2
+        from state_finder import get_phone_claw_release_button, is_in_phone_claw_reward
+
+        self.controller.release_movement()
+        deadline = now + 2.8
+        previous = None
+        taps = 0
+        while time.monotonic() < deadline and not self.should_pause() and not self.should_stop():
+            frame = self.controller.latest()
+            if frame is None or frame.game is None or not 0 <= time.time() - frame.timestamp <= .85:
+                return
+            if frame.number != previous:
+                previous = frame.number
+                screen = cv2.cvtColor(frame.game, cv2.COLOR_RGB2BGR)
+                if not is_in_phone_claw_reward(screen):
+                    return
+                button = get_phone_claw_release_button(screen)
+                if button is not None and not self.should_pause() and not self.should_stop():
+                    if not self.controller.click(*button, delay=.11):
+                        return
+                    if taps == 0:
+                        LOG.info("Toque enviado ao botão de soltar a garra.")
+                        deadline = time.monotonic() + 18
+                    # On some phones the claw advances only when another touch arrives.
+                    taps += 1
+                    if taps >= 24:
+                        return
+                    self._stop.wait(.65)
+                    continue
+            self._stop.wait(.12)
+
+    def has_returned_to_reward_lobby(self):
+        if not self.resume_after_reward or self.phase != "stopped":
+            return False
+        frame = self.controller.latest()
+        if frame is None or frame.game is None or not 0 <= time.time() - frame.timestamp <= .85:
+            self._reward_lobby_frame = None
+            return False
+        previous = self._reward_lobby_frame
+        if frame.number == previous:
+            return False
+        from state_finder import get_state
+
+        if get_state(frame.game) != "lobby":
+            self._reward_lobby_frame = None
+            return False
+        self._reward_lobby_frame = frame.number
+        return previous is not None and self.controller.is_game_visible()
 
     def note_missing_game(self):
         recovery = self.lobby_recovery
@@ -251,33 +349,49 @@ class GameRun:
                 self.confirm_game_connection()
             return False
 
+        if state == "phone_session_conflict":
+            self.game_state = state
+            if self._connection_since is None:
+                self._connection_since = time.monotonic()
+            self.gameplay = {**self.gameplay, "notice": (
+                "Outro dispositivo está conectado à partida. Feche o jogo nele e toque em Recarregar no Samsung.")}
+            return True
+
         login_error = state == "phone_login_error"
+        inactive = state == "phone_inactive"
         self.game_state = state
         self.gameplay = {**self.gameplay, "notice": (
             "O Brawl Stars informou falha no login. A rodada aguarda reconexão." if login_error
+            else "O Brawl Stars informou desconexão por inatividade." if inactive
             else "Aguardando o Brawl Stars reconectar.")}
         now = time.monotonic()
         if self._connection_since is None:
             self._connection_since = now
-        if self.lobby_recovery is not None and not (login_error and local_retry and not pending_until):
+        if inactive and now < pending_until and self._inactive_reload_at is not None:
+            return True
+        if self.lobby_recovery is not None and not (inactive or login_error and local_retry and not pending_until):
             if pending_until and now >= pending_until and now - self._connection_since >= 45:
                 self.lobby_recovery.unresolved_connection(state, now, now - self._connection_since)
             return True
-        deadline = now if self.lobby_recovery is not None else self._connection_since + (10 if login_error else 90)
-        if (now < max(self._connection_retry_at, deadline, 0 if login_error else pending_until)
+        deadline = (self._connection_since + 5 if inactive else now if self.lobby_recovery is not None
+                    else self._connection_since + (10 if login_error else 90))
+        if (now < max(self._connection_retry_at, deadline, 0 if login_error or inactive else pending_until)
                 or self.should_stop() or self.should_pause() or self.finishing_for_battery):
             return True
 
         self._connection_retry_at = now + self._connection_backoff
         self._connection_backoff = min(240.0, self._connection_backoff * 2)
         try:
-            if login_error:
+            if login_error or inactive:
                 import cv2
-                from state_finder import get_phone_login_retry_button
+                from state_finder import get_phone_inactivity_reload_button, get_phone_login_retry_button
 
                 frame = self.controller.screenshot()
-                button = get_phone_login_retry_button(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)) if frame is not None else None
+                finder = get_phone_inactivity_reload_button if inactive else get_phone_login_retry_button
+                button = finder(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)) if frame is not None else None
                 if button is not None and self.controller.click(*button):
+                    if inactive:
+                        self._inactive_reload_at = now
                     LOG.info("Botão de reconexão do Brawl Stars acionado.")
             elif self.lobby_recovery is None:
                 self._relaunch_capture_until = now + 30.0
@@ -337,7 +451,47 @@ class GameRun:
         self.gameplay = {**self.gameplay, "notice": f"{len(queue)} brawlers desbloqueados confirmados."}
         return queue
 
+    def scan_prestige_roster(self, lobby=None):
+        from lobby_automation import LobbyAutomation, RosterReadError
+
+        lobby = lobby or LobbyAutomation(self.controller, self)
+        reporter = lobby.selection_progress
+        lobby.selection_progress = lambda notice: setattr(self, "gameplay", {**self.gameplay, "notice": notice})
+        lobby.selecting_brawler = True
+        try:
+            try:
+                roster = lobby.scan_owned_brawlers()
+            except RosterReadError as error:
+                if self.should_stop() or self.should_pause() or self.finishing_for_battery:
+                    raise
+                LOG.warning("Repetindo a conferência do elenco do Prestígio: %s", error)
+                roster = lobby.scan_owned_brawlers()
+        finally:
+            lobby.selecting_brawler = False
+            lobby.selection_progress = reporter
+        if not roster or not lobby.inventory_player:
+            raise RosterReadError("Não foi possível confirmar a conta e o elenco do Prestígio no Samsung.")
+        self.prestige.bind(lobby.inventory_player, roster, read_records(resolve_project_path("logs/gameplay_matches.jsonl")))
+        roster_path = resolve_project_path("data/validation_roster.json")
+        previous = read_json(roster_path, {})
+        inventory = {"brawlers": sorted(roster), "game_build": self.controller.game_build,
+                     "player": lobby.inventory_player}
+        if previous.get("player") == inventory["player"] and previous.get("game_build") == inventory["game_build"]:
+            inventory = {**previous, **inventory}
+        if inventory != previous:
+            write_state_json(roster_path, inventory)
+        for name in lobby.inventory_prestige.intersection(roster):
+            self.prestige.observe(name, level=1)
+        self.queue = normalize_queue([{"brawler": name, "trophies": self.prestige.progress(name).get("trophies", 0),
+                                       "push_until": PRESTIGE_TROPHIES, "type": "trophies", "automatically_pick": True}
+                                      for name in roster])
+        self.gameplay = {**self.gameplay, "prestige": self.prestige.summary(),
+                         "notice": f"{len(roster)} brawlers desbloqueados confirmados."}
+        return self.queue
+
     def _play(self):
+        from lobby_automation import InventoryLobbyUnavailable
+
         try:
             from main import pyla_main
 
@@ -364,12 +518,29 @@ class GameRun:
             if self.validation:
                 self.mark_running()
                 self.scan_validation_roster()
+            elif self.prestige is not None:
+                self.mark_running()
+                self.scan_prestige_roster()
             pyla_main(self.queue, managed=self)
+        except InventoryLobbyUnavailable as exc:
+            self.error = str(exc)
+            recovery = self.lobby_recovery
+            self.resume_after_reward = bool(recovery and recovery.screen == "claw_reward" and not self.should_stop()
+                                            and not self.should_pause() and not self.stopping_at_lobby
+                                            and not self.finishing_for_battery)
+            if self.resume_after_reward:
+                if recovery.cover and not recovery.blocked:
+                    recovery.relaunch_failed(time.monotonic())
+                self.error = "O Brawl Stars não concluiu a recompensa da máquina de garra."
+                self.gameplay = {**self.gameplay, "notice": "Aguardando a saída da máquina de garra para retomar o circuito."}
+            LOG.warning("Conferência do elenco interrompida: %s", exc)
         except Exception as exc:
             LOG.exception("Falha na automação")
             self.error = str(exc) or "A automação parou. Consulte o journal do serviço."
         finally:
             with self._lock:
+                if self.collab_control:
+                    self.collab_control.clear()
                 self.controller.set_input_mode("manual" if self.available.is_set() else "blocked")
                 self._phase = "stopped"
 
@@ -382,6 +553,8 @@ class Session:
         self.closing = threading.Event()
         self._lock = threading.RLock()
         self._phone_lifecycle = threading.Lock()
+        self._control_revision = uuid4().hex
+        self._selection_pending = False
         self._phone = "connecting"
         self._detail = "Procurando o Samsung pela USB."
         self._game_opened = False
@@ -405,6 +578,16 @@ class Session:
         self._charge_path = Path(resolve_project_path("data/validation_charge.json"))
         self._charge_wait = (self.validation or dashboard) and self._charge_path.is_file()
         self._plan_path = Path(resolve_project_path("data/gameplay_plan.json"))
+        self._prestige_path = Path(resolve_project_path("data/prestige.json"))
+        self._collab_path = self._prestige_path.with_name("collab.json")
+        self._collab_tag = None
+        try:
+            stored_collab = read_json(self._collab_path, {})
+            if isinstance(stored_collab, dict) and stored_collab.get("tag"):
+                self._collab_tag = player_tag(stored_collab["tag"])
+        except (ValueError, OSError):
+            LOG.warning("Não foi possível ler a configuração do Player Tag do Collab.")
+        self.trophy_panel = TrophyPanel(self._prestige_path.parent.parent)
         self._live_checked_at = 0.0
         self._encoder_status = "inactive"
         self._charge_resume = False
@@ -431,7 +614,8 @@ class Session:
 
                 self.circuit_training = TrainingClient(store)
             else:
-                self.circuit_training = CircuitTraining(store, history)
+                root = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "borabrawl"
+                self.circuit_training = CircuitTraining(store, history, live_root=root)
             self._saved_validation = saved_circuit_progress(history, self.circuit_venue,
                                                             self.circuit_training.path)
             if circuit and not dashboard and self._saved_validation["done"] == self._saved_validation["total"]:
@@ -459,7 +643,8 @@ class Session:
             if state in {"offline", "unauthorized", "missing"}:
                 self._battery = None
             if self.run and not (state == "connecting" and self.run.waiting_for_relaunch_video):
-                if (self.circuit_venue and (not self.dashboard or self._profile == "circuit")
+                if ((self.circuit_venue and (not self.dashboard or self._profile == "circuit")
+                     or self._profile == "collab" and self._collab_tag)
                         and self.run.phase in {"starting", "running"}
                         and not self.run.should_stop() and not self.run.stopping_at_lobby
                         and state in {"offline", "unauthorized", "missing", "locked", "connecting", "error"}
@@ -508,6 +693,10 @@ class Session:
                 self.controller.remember_display()
                 self.controller.wake()
                 self._game_opened = self.controller.open_game()
+            elif (self._profile == "collab" and self._circuit_start and not self._charge_wait
+                  and not self.controller.game_process_exists()):
+                # Android can kill the game while USB capture stays connected.
+                self._game_opened = self.controller.open_game()
             if not self._game_opened or self.controller.is_locked():
                 self._unavailable("locked", "Desbloqueie o Samsung para continuar.")
                 if self.controller.capturing:
@@ -539,6 +728,10 @@ class Session:
                       and (not self.run or self.run.phase == "stopped")):
                     self._start_run()
                     self._circuit_start = False
+                elif (self.run and getattr(self.run, "resume_after_reward", False) and not self._charge_wait
+                      and self._shutdown is None and self._circuit_can_queue()
+                      and self.run.has_returned_to_reward_lobby()):
+                    self._start_run()
         except Exception as exc:
             message = str(exc) or "Falha ao preparar o Samsung."
             if message != self._detail:
@@ -769,14 +962,16 @@ class Session:
         config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "borabrawl"
         backup = read_json(state / "backup-status.json", {})
         alerts = read_json(state / "alert-status.json", {})
+        codex = read_json(self.circuit_training.path / "lobby-codex.json", {})
         recovery = getattr(self.run, "lobby_recovery", None)
         learning = getattr(self.run, "lobby_learning", None)
         health = recovery.status() if recovery else {"recent": read_json(self.circuit_training.path / "lobby_incidents.json", [])[-8:]}
         return {**health, "last_action": learning.last_confirmed if learning else None,
                 "telegram": alerts.get("state", "ready") if (config / "telegram.json").is_file() else "unpaired",
+                "codex": {key: codex.get(key) for key in ("phase", "summary", "at")},
                 "backup": {key: backup.get(key) for key in ("state", "commit", "confirmed_at")}}
 
-    def status(self):
+    def status(self, *, compact=False):
         self._refresh_live_state(time.monotonic())
         with self._lock:
             phase = self.run.phase if self.run else "stopped"
@@ -784,19 +979,28 @@ class Session:
             battery = self._battery if (self._battery_read_at is not None
                                         and time.monotonic() - self._battery_read_at < 2 * BATTERY_INTERVAL) else None
             gameplay = dict(self.run.gameplay) if self.run else {}
-            if self._saved_validation:
+            if compact:
+                gameplay = {key: gameplay[key] for key in (
+                    "brawler", "mode", "map", "notice", "last_result", "prestige", "goal",
+                ) if key in gameplay}
+            elif self._saved_validation:
                 gameplay.setdefault("validation", self._saved_validation)
+            if self.run and getattr(self.run, "collab_control", None):
+                gameplay["collab"] = self.run.collab_control.status()
             circuit = None
-            if self.circuit_training is not None:
+            if not compact and self.circuit_training is not None:
                 circuit = {"venue_ready": bool(self.circuit_venue), "training": self.circuit_training.status()}
             display = getattr(self.controller, "display_state", "pending")
             live = current_stream_health()
             if self.dashboard:
                 live = {"state": self._encoder_status, **live}
+            health = self._operations_status()
             return {
                 "phone": self._phone,
                 "detail": self._detail,
                 "phase": phase,
+                "control_revision": self.control_revision(),
+                "selection_pending": self._selection_pending,
                 "control": (self.available.is_set() and phase in {"stopped", "paused"}
                             and self._shutdown_state != "stopping" and not self._charge_wait),
                 "silenced": self._silenced,
@@ -808,11 +1012,14 @@ class Session:
                 "match_intent": (metrics.get("session") or {}).get("match_intent", ""),
                 "ball_strategy": (metrics.get("session") or {}).get("ball_strategy", ""),
                 "gameplay": gameplay,
-                "lobby_health": self._operations_status(),
+                "lobby_health": health,
+                "account_trophies": self.trophy_panel.total(),
                 "circuit": circuit,
                 "live": live,
                 "profile": self._profile,
+                "collab_configured": self._collab_tag is not None,
                 "battery": asdict(battery) if battery else None,
+                "ubuntu_battery": read_ubuntu_battery(),
                 "battery_shutdown": self._shutdown_state,
                 "battery_wait": {"target": RESUME_BATTERY_PERCENT, "ready": self._charge_ready,
                                  "resume": self._charge_resume} if self._charge_wait else None,
@@ -825,7 +1032,7 @@ class Session:
         queue = read_queue_data()
         if self.dashboard:
             plan = self._dashboard_plan(mode)
-            plan = with_progress(plan, read_records(resolve_project_path("logs/gameplay_matches.jsonl")))
+            plan = with_progress(plan, self.trophy_panel.records())
             roster = read_json(self.circuit_training.path / "official_api.json", {})
             verified = self._known_roster(roster)
             catalog = load_catalog()
@@ -920,6 +1127,7 @@ class Session:
             if self.dashboard:
                 plan = validate_plan(payload, self._dashboard_plan(), self._brawlers)
                 save_json(self._plan_path, plan)
+                self._control_revision = uuid4().hex
                 return self.setup()
             if self.circuit:
                 raise Conflict("O circuito usa a matriz fixa de três brawlers por evento.")
@@ -966,14 +1174,23 @@ class Session:
             return self.setup()
 
     def _start_run(self, *, resume_charge=False):
+        self._control_revision = uuid4().hex
         setup = self.setup()
         queue = setup["queue"]
-        if not queue and not self.validation and self._profile != "circuit":
+        if not queue and not self.validation and self._profile == "queue":
             raise ValueError("Adicione pelo menos um brawler à fila.")
         if self.dashboard:
             is_circuit = self._profile == "circuit"
-            plan = None if is_circuit else active_plan(self._dashboard_plan())
-            rows = read_queue_data() if is_circuit else list({row["brawler"]: row for row in plan["queue"]}.values())
+            is_collab = self._profile == "collab"
+            prestige = PrestigeCampaign(self._prestige_path) if self._profile == "prestige" else None
+            plan = None if is_circuit or is_collab or prestige is not None else active_plan(self._dashboard_plan())
+            rows = list({row["brawler"]: row for row in plan["queue"]}.values()) if plan else read_queue_data()
+            if is_collab:
+                if not self._collab_tag:
+                    raise Conflict("Vincule o BOT 1 no Telegram com /collab configurar #TAG.")
+                last = self.run.gameplay.get("brawler") if self.run else None
+                name = last if last in self._brawlers else rows[0]["brawler"] if rows else "shelly"
+                rows = [{"brawler": name, "type": "trophies", "push_until": 1000, "automatically_pick": True}]
             self.circuit = self.validation = is_circuit
             self.run = GameRun(
                 self.controller, normalize_queue(rows), self.available, setup["mode"], validation=is_circuit,
@@ -981,7 +1198,8 @@ class Session:
                 circuit_venue=self.circuit_venue if is_circuit else None,
                 circuit_training=self.circuit_training if is_circuit else None, battery_allows_launch=self._circuit_can_queue,
                 gameplay_plan=plan, training_state=self.circuit_training.path,
-                training_round=self.circuit_training.round["id"], field_trials_allowed=self._field_trials_allowed)
+                training_round=self.circuit_training.round["id"], field_trials_allowed=self._field_trials_allowed,
+                prestige=prestige, collab_tag=self._collab_tag if is_collab else None)
             self.run.start()
             return
         if self.validation and self.run:
@@ -997,14 +1215,134 @@ class Session:
         state = self._live_service.inspect()
         return state is not None and state[0] == "inactive" and not self._charge_wait and not self.closing.is_set()
 
+    def control_revision(self):
+        phase = self.run.phase if self.run else "stopped"
+        return f"{self._control_revision}:{phase}:{self._charge_wait}"
+
+    def configure_collab(self, payload):
+        tag = player_tag(payload.get("tag"))
+        with self._lock:
+            if not self.dashboard or self.closing.is_set() or self._selection_pending:
+                raise Conflict("Aguarde a operação atual do painel.")
+            if payload.get("revision") != self.control_revision():
+                raise Conflict("A sessão mudou. Envie o comando novamente.")
+            if (self._profile == "collab" and (self._circuit_start or self._charge_resume
+                    or self.run and self.run.phase != "stopped")):
+                raise Conflict("Encerre o Collab antes de trocar a conta vinculada.")
+            write_state_json(self._collab_path, {"tag": tag})
+            self._collab_tag = tag
+            self._control_revision = uuid4().hex
+            return {"configured": True}
+
+    def pending_collab(self):
+        with self._lock:
+            run = self.run
+            if (self._profile != "collab" or not run or not run.collab_control or run.phase != "running"
+                    or run.stopping_at_lobby or run.finishing_for_battery or not self.available.is_set()):
+                return {}
+            current = run.collab_control.status(private=True)
+            return {key: current[key] for key in ("pending", "notification") if key in current} | {
+                "revision": self.control_revision()}
+
+    def authorize_collab_room(self, payload):
+        code = team_code(payload.get("code"))
+        with self._lock:
+            run = self.run
+            if (self._profile != "collab" or not run or not run.collab_control or run.phase not in {"running", "paused"}
+                    or run.stopping_at_lobby or run.finishing_for_battery or not self.available.is_set()):
+                raise Conflict("Inicie o Collab para autorizar uma equipe.")
+            if payload.get("revision") != self.control_revision():
+                raise Conflict("A sessão mudou. Confira o código e envie novamente.")
+            run.collab_control.expect_room(code)
+            return {"received": True}
+
+    def confirm_collab(self, payload):
+        with self._lock:
+            pending = self.pending_collab()
+            if (not pending.get("pending") or payload.get("revision") != pending["revision"] or
+                    not self.run.collab_control.decide(payload.get("id"), payload.get("decision"))):
+                raise Conflict("Este pedido expirou, já foi respondido ou saiu da tela.")
+            return {"received": True}
+
+    def select_gameplay(self, payload):
+        profile, choice = payload.get("profile"), payload.get("selection")
+        actions = {"queue": "start", "prestige": "start-prestige", "circuit": "start-circuit", "collab": "start-collab"}
+        if profile not in actions or (profile == "queue" and choice not in {*EVENTS, "rotation", "saved"}):
+            raise ValueError("Escolha um perfil e um evento válidos.")
+        with self._lock:
+            if not self.dashboard or self.closing.is_set() or self._selection_pending:
+                raise Conflict("Aguarde a operação atual do painel.")
+            if payload.get("revision") != self.control_revision():
+                raise Conflict("A sessão mudou. Abra o menu e confirme novamente.")
+            if profile == "collab" and not self._collab_tag:
+                raise Conflict("Vincule o BOT 1 no Telegram com /collab configurar #TAG.")
+            previous = self._dashboard_plan() if profile == "queue" else None
+            selected = previous
+            if profile == "queue" and choice != "saved":
+                selected = {**previous, "strategy": "rotation" if choice == "rotation" else "single",
+                            "mode": previous["mode"] if choice == "rotation" else choice}
+            if selected:
+                rows = with_progress(active_plan(selected), self.trophy_panel.records())["queue"]
+                if not rows:
+                    raise Conflict("Adicione uma meta para esse evento no painel.")
+                if not any(row["progress"] < row["push_until"] or row["unchecked"] for row in rows):
+                    raise Conflict("A fila escolhida já concluiu todas as metas.")
+            if profile == "circuit" and not self.circuit_venue:
+                raise Conflict("O circuito está em modo de treino offline.")
+            run = self.run
+            if not run or run.phase == "stopped":
+                return self._start_selection(actions[profile], previous, selected)
+            if run.stopping_at_lobby:
+                raise Conflict("Já existe uma parada solicitada para o lobby.")
+            run.request_stop_at_lobby()
+            self._selection_pending = True
+            revision = self._control_revision
+
+        deadline = time.monotonic() + 300
+        try:
+            while not self.closing.wait(.5) and time.monotonic() < deadline:
+                with self._lock:
+                    if self.run is not run or self._control_revision != revision:
+                        raise Conflict("Outro comando alterou a sessão. Confirme a troca novamente.")
+                    if run.phase == "stopped":
+                        if not run.lobby_stop_confirmed:
+                            raise Conflict(run.error or "A sessão parou antes de confirmar o lobby.")
+                        return self._start_selection(actions[profile], previous, selected)
+            raise Conflict("O lobby não foi confirmado em cinco minutos. A troca expirou.")
+        finally:
+            with self._lock:
+                run.cancel_stop_at_lobby()
+                self._selection_pending = False
+
+    def _start_selection(self, action, previous, selected):
+        changed = previous != selected
+        if changed:
+            save_json(self._plan_path, selected)
+        previous_profile = self._profile
+        try:
+            return self.command(action)
+        except (ValueError, RuntimeError):
+            self._profile = previous_profile
+            if changed:
+                save_json(self._plan_path, previous)
+            raise
+
     def command(self, action):
         with self._lock:
+            if action == "stop-at-lobby" and self._selection_pending:
+                raise Conflict("Já existe uma troca solicitada para o lobby.")
+            self._control_revision = uuid4().hex
             if self.closing.is_set():
                 raise Conflict("O serviço está encerrando.")
-            if action in {"start", "start-circuit"}:
+            if action in {"start", "start-circuit", "start-prestige", "start-collab"}:
                 self._require_stopped()
+                if action == "start-prestige" and not self.dashboard:
+                    raise Conflict("Abra o painel BoraBrawl para iniciar o Prestígio.")
+                if action == "start-collab" and (not self.dashboard or not self._collab_tag):
+                    raise Conflict("Vincule o BOT 1 no Telegram com /collab configurar #TAG.")
                 if self.dashboard:
-                    profile = "circuit" if action == "start-circuit" else "queue"
+                    profile = {"start": "queue", "start-circuit": "circuit", "start-prestige": "prestige",
+                               "start-collab": "collab"}[action]
                     if profile == "queue" and not active_plan(self._dashboard_plan())["queue"]:
                         raise ValueError("Adicione pelo menos um brawler à fila.")
                     self._profile = profile
@@ -1022,7 +1360,7 @@ class Session:
                         self._hold_for_charge(resume=True)
                         return self.status()
                 if not self.available.is_set():
-                    if self.dashboard and action == "start-circuit":
+                    if self.dashboard and action in {"start-circuit", "start-prestige", "start-collab"}:
                         self._circuit_start = True
                         return self.status()
                     raise Conflict("Aguarde o Samsung ficar pronto antes de iniciar.")
@@ -1031,11 +1369,13 @@ class Session:
                 self._circuit_start = False
                 self._hold_for_charge(resume=False)
                 if self.run:
+                    self.run.resume_after_reward = False
                     self.run.request_stop()
             elif not self.run:
                 raise Conflict("Inicie a automação pelo painel.")
             elif action == "stop":
                 self._circuit_start = False
+                self.run.resume_after_reward = False
                 self.run.request_stop()
             elif action == "stop-at-lobby":
                 self.run.request_stop_at_lobby()

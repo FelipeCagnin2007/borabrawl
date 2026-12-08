@@ -13,6 +13,7 @@ from brawl_ball import BrawlBallStrategy, ball_waypoint, locate_pitch_walls
 from brawl_ball_catalog import load_catalog
 from brawl_ball_combat import Decision
 from brawl_ball_control import BallControl
+from combat_geometry import LatestWallScan
 from gameplay_review import BALL, TRIO
 try:
     from early_access.early_access import add_advanced_visuals
@@ -1749,6 +1750,23 @@ class Play:
         entities = self.get_main_data(frame)
         return entities, self.get_tile_data(frame, entities.get("player"))
 
+    def _infer_shared_map(self, frame):
+        return self.build_map_object_vision(self.get_tile_data(frame), frame)
+
+    def _shared_map_data(self, frame, phone_frame, adaptive):
+        if getattr(self, "shared_map", None) is None:
+            self.shared_map = LatestWallScan()
+        offset, epoch = adaptive.vision.prepare_field(phone_frame)
+        objects, stamp = self.shared_map.update(phone_frame, offset, epoch, executor=_USB_WALL_INFERENCE,
+                                                detect=self._infer_shared_map, interval=self.walls_treshold)
+        self.wall_capture = stamp
+        data = self.get_main_data(frame)
+        data.update(wall=self.map_object_boxes_for_classes(objects, self.blocking_map_object_classes()),
+                    line_of_sight_wall=self.map_object_boxes_for_classes(objects, self.line_of_sight_map_object_classes()),
+                    bushes=self.map_object_boxes_for_classes(objects, {"bush", "close_bush"}), map_objects=objects,
+                    shared_geometry=adaptive.wall_route is not None, camera_aligned_walls=True, geometry_epoch=epoch)
+        return data
+
     def is_path_blocked(self, player_box, move_direction, walls, distance=None):
         if distance is None:
             distance = self.TILE_SIZE*self.window_controller.scale_factor
@@ -2571,7 +2589,8 @@ class Play:
             coordinate_shape=self.frame.shape[:2],
             enemy_motion=motion,
             projectile_clear=lambda start, end: not BallControl._projectile_blocked(self, start, end, walls),
-            movement_clear=lambda start, end: not self.walls_block_swept_circle(start, end, 12, data["ball_walls"]),
+            movement_clear=lambda start, end: not self.walls_block_swept_circle(
+                start, end, data.get("wall_radius", 12), data["ball_walls"]),
             wide_shot_clear=(lambda start, end: not self.walls_block_swept_circle(start, end, 18, walls)) if extra_lanes else None,
             can_super_kick=bool(previous and previous.can_plan_super_kick(self, phone_frame)),
             recent_shot=recent_shot,
@@ -2612,12 +2631,14 @@ class Play:
 
     def adaptive_ball_movement(self, origin, target, data):
         walls = data.get("ball_walls", data.get("wall", ()))
-        radius = 13
-        target = ball_waypoint(
-            origin, target, walls,
-            lambda start, end, blocks: self.walls_block_swept_circle(start, end, radius, blocks),
-            self.frame.shape, 23,
-        )
+        shared = data.get("shared_geometry", False)
+        radius = data.get("wall_radius", 13)
+        if not shared:
+            target = ball_waypoint(
+                origin, target, walls,
+                lambda start, end, blocks: self.walls_block_swept_circle(start, end, radius, blocks),
+                self.frame.shape, 23,
+            )
         distance = math.dist(origin, target)
         if distance < 12:
             self.window_controller.stop_joystick()
@@ -2633,7 +2654,8 @@ class Play:
                 # Leaving the gas can take several movement steps.
                 distance_to_clear = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
                 current_depth = distance_to_clear[py, px]
-        for offset in (0, 10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 70, -70, 80, -80):
+        alternatives = (0,) if shared else (0, 10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 70, -70, 80, -80)
+        for offset in alternatives:
             chosen = angle + offset
             dx, dy = self.vector_from_angle(chosen, distance)
             endpoint = (origin[0] + dx, origin[1] + dy)
@@ -2662,9 +2684,11 @@ class Play:
         angle = self.angle_from_direction(enemy[0] - position[0], enemy[1] - position[1])
         return self.find_best_angle(box, self.get_strafe_angle(angle, current_time), walls)
 
-    def configure_usb_match(self, mode, policy, pyla_code, *, brawler, tuning=None):
-        self.adaptive_ball.configure_match(mode, policy, brawler, tuning=tuning)
+    def configure_usb_match(self, mode, policy, pyla_code, *, brawler, tuning=None, combat_features=()):
+        self.adaptive_ball.cancel_aim(self)
+        self.adaptive_ball.configure_match(mode, policy, brawler, tuning=tuning, combat_features=combat_features)
         self.adaptive_ball.finish_match(self)
+        self.time_since_walls_checked = 0
         self.is_showdown = mode == TRIO
         self.brawl_ball = BrawlBallStrategy() if mode == BALL else None
         self.pyla_code = pyla_code
@@ -2676,12 +2700,16 @@ class Play:
             # Off-screen ball and enemy indicators share the top edge with the score HUD.
             minimum_y = self.window_controller.height * (0.087 if adaptive.game_mode == BALL else 0.055)
             data["enemy"] = [enemy for enemy in data["enemy"] if self.get_player_pos(enemy)[1] >= minimum_y]
+        if data.get("shared_geometry"):
+            _, _, observed_radius = self.get_player_foot_circle(data["player"][0])
+            data["wall_radius"] = max(11, min(17, .55 * observed_radius))
         ball_plan = self._ball_plan(data, current_time)
         if adaptive is not None and adaptive.mode != "legacy":
             phone_frame = self.adaptive_phone_frame
             decision = adaptive.evaluate(self, data, ball_plan, phone_frame)
             if adaptive.mode == "active":
                 if decision is None or time.time() - phone_frame.timestamp > 0.65:
+                    adaptive.cancel_aim(self)
                     self.window_controller.stop_joystick()
                     return None
                 self.match_intent_summary = decision.reason
@@ -3733,6 +3761,10 @@ class Play:
         current_time = time.time()
         state = main.get_latest_state()
         rotation = getattr(main, "rotation", None)
+        if getattr(rotation, "collab", False) is True:
+            if rotation.lobby_visible or not rotation.match_visible or state != "match":
+                self.window_controller.release_movement()
+                return
         if state == "match" and rotation is not None and rotation.in_flight is None:
             self.window_controller.release_movement()
             return
@@ -3743,7 +3775,10 @@ class Play:
             if on_pitch and adaptive.game_mode == BALL and rotation is not None:
                 rotation.observe_play()
             self.adaptive_phone_frame = phone_frame if on_pitch else None
+            if on_pitch and getattr(adaptive, "timing", None) is not None:
+                adaptive.timing.frame(phone_frame)
             if (adaptive.mode == "active" or adaptive.policy) and state == "match" and not on_pitch:
+                adaptive.cancel_aim(self)
                 if adaptive.charge_at is not None:
                     self.window_controller.release_combat_aim(cancel=True)
                     adaptive.charge_at = None
@@ -3752,8 +3787,12 @@ class Play:
                 if adaptive.mode != "active":
                     return
             if state is not None and state != "match" and rotation is not None:
+                adaptive.cancel_aim(self)
                 return
-        if current_time - self.time_since_walls_checked > self.walls_treshold:
+        if adaptive is not None and self.adaptive_phone_frame is not None and (
+                adaptive.wall_route is not None or (adaptive.game_mode == TRIO and adaptive.mode == "active")):
+            data = self._shared_map_data(frame, phone_frame, adaptive)
+        elif current_time - self.time_since_walls_checked > self.walls_treshold:
             if profiler:
                 profiler.mark_counter("wall_pass")
             data, tile_data = self._detect_entities_and_walls(frame)
@@ -3771,6 +3810,7 @@ class Play:
                 {"bush", "close_bush"},
             )
             self.time_since_walls_checked = current_time
+            self.wall_capture = (phone_frame.number, phone_frame.timestamp) if phone_frame is not None else None
             self.last_walls_data = walls
             self.last_map_object_data = map_objects
             self.last_bushes_data = bushes
@@ -3788,6 +3828,7 @@ class Play:
                 self.line_of_sight_map_object_classes(),
             )
         data["projectile_walls"] = data["line_of_sight_wall"]
+        data["wall_capture"] = getattr(self, "wall_capture", None)
 
         if profiler:
             with profiler.time_stage("validate_data"):
@@ -3804,7 +3845,7 @@ class Play:
 
         if not data:
             if adaptive is not None and on_pitch:
-                adaptive.no_player(self, phone_frame)
+                adaptive.no_player(self, phone_frame, bridge_detection_gap=getattr(rotation, "collab", False) is True)
                 if adaptive.mode == "active":
                     self.publish_debug_view(frame, None, state)
                     return

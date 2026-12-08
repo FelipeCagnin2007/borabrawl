@@ -10,6 +10,7 @@ from concurrent.futures import Future, TimeoutError as OCRWaitTimeout
 import cv2
 import numpy as np
 
+from event_gift import EVENT_GIFT_ATTEMPTS, open_event_gift
 from phone_skins import BOOTSTRAP, identify_card, skin_cache
 from state_finder import (
     PHONE_CONNECTION_STATES,
@@ -46,9 +47,14 @@ IDLE_ACTION_COOLDOWN_SECONDS = 2.0
 PHONE_SELECTION_TIMEOUT = 30
 PHONE_CARD_CONFIRM_SECONDS = 6
 PHONE_LOBBY_TAP_SECONDS = 0.055
+PHONE_LOCALIZED_SEARCH_NAMES = {"surge": ("Wattson",)}
 
 
 class RosterReadError(RuntimeError):
+    pass
+
+
+class InventoryLobbyUnavailable(RuntimeError):
     pass
 
 
@@ -67,11 +73,28 @@ def unlocked_count(texts):
 
 def has_owned_trophy_chip(frame, entry):
     """Recognize trophies or the purple prestige badge beside the nameplate."""
+    return _owned_trophy_chip_at(frame, *_card_trophy_chip_center(frame, entry["box"]))
+
+
+def _card_trophy_chip_center(frame, box):
     height, width = frame.shape[:2]
-    box = entry["box"]
     x = box.get("top_right", box["center"])[0] - width * 0.146
     y = box["center"][1] + height * 0.022
-    return _owned_trophy_chip_at(frame, x, y)
+    return x, y
+
+
+def has_grid_prestige_badge(frame, x, y):
+    height, width = frame.shape[:2]
+    if not width * .015 < x < width * .985 or not height * .029 < y < height * .97:
+        return False
+    chip = frame[round(y - height * .020):round(y + height * .030),
+                 round(x - width * .013):round(x + width * .011)]
+    if not chip.size:
+        return False
+    hsv = cv2.cvtColor(chip, cv2.COLOR_RGB2HSV)
+    purple = cv2.inRange(hsv, (124, 140, 62), (156, 255, 185))
+    level = cv2.inRange(hsv, (0, 0, 175), (179, 95, 255))
+    return cv2.countNonZero(purple) >= purple.size * .43 and cv2.countNonZero(level) >= level.size * .04
 
 
 def _owned_trophy_chip_at(frame, x, y):
@@ -136,8 +159,11 @@ class LobbyAutomation:
                             if self.phone_grid_vertical_scale else None)
         self.last_verified_skin = None
         self.last_verified_power = None
+        self.last_verified_prestige = None
         self.inventory_player = ""
+        self.inventory_prestige = set()
         self.selecting_brawler = False
+        self.collab_lobby = None
         self.selection_progress = None
         self._selection_deadline = None
         self._selection_job = None
@@ -151,7 +177,8 @@ class LobbyAutomation:
         if deadline is not None and time.monotonic() >= deadline:
             return True
         return runtime is not None and (runtime.should_stop() or runtime.should_pause()
-                                        or getattr(runtime, "finishing_for_battery", False) is True)
+                                        or getattr(runtime, "finishing_for_battery", False) is True
+                                        or getattr(self, "collab_lobby", None) is not None and runtime.stopping_at_lobby)
 
     def _selection_step(self, detail):
         progress = getattr(self, "selection_progress", None)
@@ -200,7 +227,11 @@ class LobbyAutomation:
             screenshot = self.window_controller.screenshot()
             if screenshot is None:
                 return None
-            return get_state(screenshot)
+            state = get_state(screenshot)
+            if state in {None, "match", "shop"} and getattr(self, "collab_lobby", None) is not None:
+                if self.collab_lobby(screenshot) is not None:
+                    return "lobby"
+            return state
         except Exception as e:
             if debug:
                 print(f"Could not read state while opening brawler menu: {e}")
@@ -289,6 +320,8 @@ class LobbyAutomation:
                 return False
             state = self._read_state()
             screenshot = self.window_controller.screenshot()
+            if state == "phone_dialog" and getattr(self, "collab_lobby", None) is not None:
+                return False
             if self._dismiss_phone_dialog(screenshot):
                 continue
             if state in (None, "lobby"):
@@ -324,6 +357,19 @@ class LobbyAutomation:
             attempts = len(brawler_button_points)
         menu_retry_delay = self._timing("menu_retry_delay", 0.35)
         calibrated = getattr(type(self.window_controller), "lobby_brawler_button", None)
+
+        if calibrated is not None and self._prestige_picker():
+            image = self.window_controller.screenshot()
+            if self._prestige_grid_visible(image):
+                return True
+            if image is not None and is_in_lobby(cv2.cvtColor(image, cv2.COLOR_RGB2BGR)):
+                x, y = brawler_button_points[0]
+                if self.window_controller.click(int(x * wr), int(y * hr), delay=PHONE_LOBBY_TAP_SECONDS):
+                    deadline = time.monotonic() + .85
+                    while time.monotonic() < deadline and not self._interrupted():
+                        if self._prestige_grid_visible(self.window_controller.screenshot()):
+                            return True
+                        time.sleep(.04)
 
         self._dismiss_starr_nova_hub_if_present()
 
@@ -798,9 +844,9 @@ class LobbyAutomation:
     def _select_verified_phone_card(self, screenshot, target_key):
         from phone_trophies import read_brawler_card_power_level
 
-        power = self._read_selection(read_brawler_card_power_level, screenshot)
         if self._interrupted() or self._press_select_button() is False:
             return False
+        power = self._read_selection(read_brawler_card_power_level, screenshot)
         self._selection_step("Confirmando a volta ao lobby")
         if not self._confirm_phone_lobby(target_key):
             return False
@@ -871,6 +917,9 @@ class LobbyAutomation:
                     if verified is not None:
                         if not self._select_verified_phone_card(verified, target_key):
                             return False
+                        if getattr(getattr(self, "runtime_control", None), "prestige", None) is not None and (
+                                has_grid_prestige_badge(refreshed, *_card_trophy_chip_center(refreshed, text_box))):
+                            self.last_verified_prestige = self.last_verified_prestige or 1
                         print(f"Selected brawler {brawler}")
                         return True
                 else:
@@ -900,7 +949,12 @@ class LobbyAutomation:
             button = screenshot[int(full_h * 0.86):int(full_h * 0.965), int(full_w * 0.068):int(full_w * 0.263)]
             hsv = cv2.cvtColor(button, cv2.COLOR_RGB2HSV)
             yellow = cv2.inRange(hsv, (18, 85, 125), (39, 255, 255))
-            return cv2.countNonZero(yellow) > yellow.size * 0.42
+            if cv2.countNonZero(yellow) <= yellow.size * 0.42:
+                return False
+            if getattr(self, "collab_lobby", None) is None:
+                return True
+            words = self._read_selection(extract_text_strings, cv2.resize(button, None, fx=2, fy=2))
+            return any(self.normalize_ocr_name(word) in self._select_button_words() for word in words)
         bottom = screenshot[int(full_h * 0.82):, :]
         try:
             texts = extract_text_strings(bottom)
@@ -966,7 +1020,7 @@ class LobbyAutomation:
                 time.sleep(0.05)
                 continue
             last_id = frame.number
-            if is_in_lobby(cv2.cvtColor(frame.game, cv2.COLOR_RGB2BGR)):
+            if self._selection_lobby_visible(frame.game):
                 stable_frames += 1
                 if stable_frames >= 2:
                     return True
@@ -977,11 +1031,15 @@ class LobbyAutomation:
                     if self._verify_brawler_detail_card(frame.game, target_key) and not self._interrupted():
                         # The same coordinates open Brawl Pass once the lobby appears.
                         current = self.window_controller.capture_frame().game
-                        if (self._select_button_visible(current) and
-                                not is_in_lobby(cv2.cvtColor(current, cv2.COLOR_RGB2BGR))):
+                        if self._select_button_visible(current) and not self._selection_lobby_visible(current):
                             self._press_select_button()
             time.sleep(0.07)
         return False
+
+    def _selection_lobby_visible(self, image):
+        if getattr(self, "collab_lobby", None) is not None:
+            return self.collab_lobby(image) is not None
+        return is_in_lobby(cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
 
     def _dismiss_open_detail_card(self):
         screenshot = self.window_controller.screenshot()
@@ -1214,6 +1272,19 @@ class LobbyAutomation:
         keyboard = cv2.countNonZero(neutral) >= neutral.size * .58
         return keyboard, filtered
 
+    def _prestige_picker(self):
+        runtime = getattr(self, "runtime_control", None)
+        return getattr(runtime, "prestige", None) is not None and bool(getattr(self, "phone_grid_vertical_scale", None))
+
+    def _prestige_grid_visible(self, image):
+        if self._phone_brawler_search_state(image) != (False, False):
+            return False
+        height, width = image.shape[:2]
+        return sum(_owned_trophy_chip_at(image, x * width, y * height) for x, y in (
+            (.206, .377), (.416, .377), (.206, .652), (.416, .652),
+            (.47, .377), (.676, .377), (.47, .652), (.676, .652),
+        )) >= 2
+
     def _wait_for_phone_search(self, keyboard, filtered, timeout):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._interrupted():
@@ -1246,25 +1317,50 @@ class LobbyAutomation:
         controller = self.window_controller
         if not hasattr(type(controller), "submit_lobby_search") or self._interrupted():
             return False
-        if not self._clear_phone_brawler_search():
-            return False
         from brawl_ball_catalog import load_catalog
 
         target_key = self._brawler_target_key(brawler)
         profile = load_catalog().get(target_key)
         query = profile.name if profile else str(brawler).strip()
+        # A paired name can use a localized conjunction, such as Larry e Lawrie.
+        query = query.split(" & ", 1)[0]
+        queries = (query, *PHONE_LOCALIZED_SEARCH_NAMES.get(target_key, ()))
+        return any(self._search_phone_brawler_query(brawler, target_key, term) for term in queries)
+
+    def _search_phone_brawler_query(self, brawler, target_key, query):
+        if self._interrupted() or not self._clear_phone_brawler_search():
+            return False
+        controller = self.window_controller
         self._selection_step("Buscando pelo nome no jogo")
         height, width = controller.screenshot().shape[:2]
         controller.click(round(.79 * width), round(.048 * height), delay=PHONE_LOBBY_TAP_SECONDS)
         selected = False
         try:
-            if self._wait_for_phone_search(True, False, 1.1) is None or not controller.submit_lobby_search(query):
+            if self._wait_for_phone_search(True, False, 1.1) is None:
                 return False
-            frame = self._wait_for_phone_search(False, True, 1.35)
+            native = getattr(type(controller), "submit_lobby_search_native", None) if self._prestige_picker() else None
+            sent = native(controller, query) if native is not None else False
+            frame = self._wait_for_phone_search(False, True, .65) if sent else None
+            if frame is None:
+                if sent and self._phone_brawler_search_state(controller.screenshot()) != (True, False):
+                    return False
+                submitted = (controller.submit_lobby_search(query, replace=True) if sent else
+                             controller.submit_lobby_search(query))
+                if submitted:
+                    frame = self._wait_for_phone_search(False, True, 1.35)
             if frame is None:
                 return False
             # The first filtered owned tile has a trophy chip at its lower left.
             # Verify the larger name on the detail card before selecting it.
+            grid_deadline = time.monotonic() + .75
+            while (not _owned_trophy_chip_at(frame, .206 * width, .377 * height)
+                   and time.monotonic() < grid_deadline and not self._interrupted()):
+                time.sleep(.07)
+                updated = controller.screenshot()
+                if self._phone_brawler_search_state(updated) == (False, True):
+                    frame = updated
+            if self._interrupted():
+                return False
             if _owned_trophy_chip_at(frame, .206 * width, .377 * height):
                 controller.click(round(.276 * width), round(.267 * height), delay=PHONE_LOBBY_TAP_SECONDS)
                 card = self._wait_for_phone_detail(previous=frame)
@@ -1272,6 +1368,9 @@ class LobbyAutomation:
                     verified = self._verified_phone_detail(card, target_key)
                     if verified is not None:
                         selected = self._select_verified_phone_card(verified, target_key)
+                        if selected and getattr(getattr(self, "runtime_control", None), "prestige", None) is not None and (
+                                has_grid_prestige_badge(frame, .206 * width, .377 * height)):
+                            self.last_verified_prestige = self.last_verified_prestige or 1
                         return selected
                     self.press_back()
                     frame = self._wait_for_phone_search(False, True, .85)
@@ -1294,6 +1393,7 @@ class LobbyAutomation:
         if phone:
             self.last_verified_skin = None
             self.last_verified_power = None
+            self.last_verified_prestige = None
             self._selection_deadline = time.monotonic() + PHONE_SELECTION_TIMEOUT
         try:
             self.window_controller.screenshot()
@@ -1335,6 +1435,9 @@ class LobbyAutomation:
             name = self._normalize_grid_label(entry["text"])
             if name in self.known_brawler_names:
                 found.add(name)
+                if getattr(getattr(self, "runtime_control", None), "prestige", None) is not None and (
+                        has_grid_prestige_badge(image, *_card_trophy_chip_center(image, entry["box"]))):
+                    self.inventory_prestige.add(name)
             elif len(name) >= 5:
                 matches = {self.resolve_ocr_typos(candidate) for candidate in self.known_brawler_names
                            if SequenceMatcher(None, name, candidate).ratio() >= 0.90}
@@ -1346,6 +1449,11 @@ class LobbyAutomation:
         if not getattr(self, "phone_grid_vertical_scale", None) or self._interrupted():
             return False
         from phone_dialog import dismiss_phone_dialog
+        if getattr(self, "collab_lobby", None) is not None:
+            from state_finder import get_phone_team_decline_button
+
+            if image is None or get_phone_team_decline_button(cv2.cvtColor(image, cv2.COLOR_RGB2BGR)) is not None:
+                return False
 
         return dismiss_phone_dialog(self.window_controller, image, self._interrupted)
 
@@ -1358,14 +1466,18 @@ class LobbyAutomation:
     def _wait_for_inventory_lobby(self, timeout, *, close_grid=False):
         deadline = time.monotonic() + timeout
         next_return = 0.0
-        reconnect = getattr(getattr(self, "runtime_control", None), "recover_game_connection", None)
+        managed = getattr(self, "runtime_control", None)
+        reconnect = getattr(managed, "recover_game_connection", None)
+        recovery = getattr(managed, "lobby_recovery", None)
         reconnecting = False
+        claw_seen = False
+        event_gift_attempt = 0
         drops = {"daily_star_drop", "star_drop", "nova_star_drop"}
         while not self._interrupted() and time.monotonic() < deadline:
             try:
                 state = self._read_state()
             except ConnectionError:
-                if not reconnecting:
+                if not reconnecting and not (claw_seen and recovery and recovery.cover):
                     raise
                 # A relaunch may briefly hide the landscape capture.
                 time.sleep(0.25)
@@ -1373,18 +1485,28 @@ class LobbyAutomation:
             if state == "lobby":
                 if reconnect is not None:
                     reconnect(state)
+                if recovery and recovery.cover and managed.lobby_action(state) == "hold":
+                    time.sleep(0.25)
+                    continue
                 return True
             if state in PHONE_CONNECTION_STATES and reconnect is not None:
-                managed = self.runtime_control
-                if getattr(managed, "lobby_recovery", None) is not None:
-                    decision = managed.lobby_action(state)
-                    reconnect(state, local_retry=decision == "handle")
+                if recovery is not None and managed.lobby_action(state) == "handle":
+                    reconnect(state, local_retry=True)
                 else:
                     reconnect(state)
                 if not reconnecting:
                     reconnecting = True
                     # Loading can outlast the regular timeout. Extend once.
                     deadline = time.monotonic() + max(timeout, 112)
+            elif state == "claw_reward" and managed is not None:
+                if not claw_seen:
+                    claw_seen = True
+                    deadline = max(deadline, time.monotonic() + 75)
+                managed.lobby_action(state)
+            elif claw_seen and recovery and recovery.cover and state in {None, "match"}:
+                # Loading can change orientation between the state read and a screenshot.
+                time.sleep(0.25)
+                continue
             elif state == "phone_dialog":
                 self._dismiss_phone_dialog(self.window_controller.screenshot())
             elif (close_grid and (not reconnecting or state in drops | {
@@ -1400,11 +1522,17 @@ class LobbyAutomation:
                 if state in drops:
                     drop_type = get_star_drop_type(self._screenshot_bgr(image))
                     if drop_type:
-                        if drop_type == "chaos":
-                            button = round(width * .525), round(height * .557)
+                        if drop_type == "event_gift":
+                            if not self._interrupted():
+                                open_event_gift(self.window_controller, width, height, event_gift_attempt)
+                                event_gift_attempt = (event_gift_attempt + 1) % EVENT_GIFT_ATTEMPTS
+                                next_return = time.monotonic() + .35
                         else:
-                            button = round(width * .503), round(height * .486)
-                        hold = {"starr_nova_hold": 5, "daily_hold": 1.15, "angelic": 1.15, "demonic": 1.15}.get(drop_type, 0)
+                            event_gift_attempt = 0
+                            button = (round(width * .525), round(height * .557)) if drop_type == "chaos" else (
+                                round(width * .503), round(height * .486))
+                            hold = {"starr_nova_hold": 5, "daily_hold": 1.15, "angelic": 1.15,
+                                    "demonic": 1.15}.get(drop_type, 0)
                 elif state == "brawler_selection" or self.is_probably_brawler_selection_screen(image):
                     button = round(width * 0.088), round(height * 0.042)
                 elif state == "trophy_milestone":
@@ -1424,15 +1552,17 @@ class LobbyAutomation:
 
     def scan_owned_brawlers(self, *, previous=(), required=()):
         """Verify the requested unlocked cards, or the whole roster when unspecified."""
+        self.inventory_prestige = set()
+        stored = ()
         if not self.phone_grid_vertical_scale:
             raise RuntimeError("A conferência do elenco precisa do Samsung conectado.")
         self._selection_step("Aguardando o lobby para conferir o elenco")
         if not self._wait_for_inventory_lobby(30, close_grid=True):
-            raise RuntimeError("Deixe o Brawl Stars no lobby para conferir os brawlers desbloqueados.")
+            raise InventoryLobbyUnavailable("Deixe o Brawl Stars no lobby para conferir os brawlers desbloqueados.")
         if getattr(type(self.window_controller), "brawl_ball_vision", False):
             from phone_trophies import read_lobby_player
 
-            player, stored = "", ()
+            player = ""
             for attempt in range(3):
                 observed = read_lobby_player(self.window_controller.screenshot())
                 if observed:
@@ -1475,7 +1605,8 @@ class LobbyAutomation:
             required = set(required)
             if previous and (len(previous) == expected or required and required.issubset(previous)):
                 return previous
-            found = set(previous) if required else set()
+            # A larger inventory keeps the cards already verified for this account/build.
+            found = set(previous if required else stored if len(stored) < expected else ())
             signatures = {}
             for _ in range(26):
                 if self._interrupted():
@@ -1535,7 +1666,7 @@ class LobbyAutomation:
         if self._interrupted():
             return False
         screenshot = self.window_controller.screenshot()
-        state = get_state(screenshot)
+        state = self._read_state() if getattr(self, "collab_lobby", None) is not None else get_state(screenshot)
         if state == "lobby":
             return True
         if self._select_button_visible(screenshot):

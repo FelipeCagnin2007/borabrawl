@@ -13,7 +13,7 @@ import numpy as np
 from adbutils import AdbClient, AdbError
 
 import scrcpy
-from phone_secondary_attack import PrimaryCast, secondary_attack_timing
+from phone_secondary_attack import PrimaryCast, aimed_secondary_target, secondary_attack_timing
 from utils import load_toml_as_dict
 from window_controller import WindowController, resolve_brawl_stars_package
 
@@ -34,6 +34,8 @@ class Frame:
     timestamp: float
     number: int
     geometry: int
+    ready_ns: int = 0
+    video_timing: object | None = None
 
 
 class UsbController(WindowController):
@@ -73,7 +75,8 @@ class UsbController(WindowController):
         self.scrcpy_client = None
         self.width, self.height = BOT_WIDTH, BOT_HEIGHT
         self.width_ratio = self.height_ratio = self.scale_factor = 0.5
-        self.joystick_x, self.joystick_y = 110, 435
+        # Start each movement on the resting thumb in the USB game view.
+        self.joystick_x, self.joystick_y = 151, 408
         self.PID_JOYSTICK, self.PID_ATTACK = 1, 2
         self.re_apply_movement = True
         self.are_we_moving = False
@@ -88,6 +91,8 @@ class UsbController(WindowController):
         self._geometry = 0
         self._input_mode = "blocked"
         self._pointers = {}
+        self.attack_down_ns = self.attack_up_ns = 0
+        self._aim_ticket = None
         self._secondary_attack = None
         self._primary_cast = None
         self.display_state = "pending"
@@ -316,7 +321,8 @@ class UsbController(WindowController):
             if rotated:
                 self._geometry += 1
             self._frame_number += 1
-            self._frame = Frame(raw, game, time.time(), self._frame_number, self._geometry)
+            self._frame = Frame(raw, game, time.time(), self._frame_number, self._geometry,
+                                time.monotonic_ns(), getattr(client, "last_video_timing", None))
             self._frame_ready.set()
         if rotated:
             with self._input_lock:
@@ -431,7 +437,8 @@ class UsbController(WindowController):
         self._secondary_attack = secondary_attack_timing(mode, brawler) if policy == "candidate" else None
         self._primary_cast = None
 
-    def try_secondary_attack(self, view, frame_time, *, clear, holding_ball=False, camera=(0, 0)):
+    def try_secondary_attack(self, view, frame_time, *, clear, walk=None, holding_ball=False, camera=(0, 0)):
+        self.secondary_origin = None
         timing, primary = self._secondary_attack, self._primary_cast
         if timing is None or primary is None:
             return None
@@ -439,36 +446,34 @@ class UsbController(WindowController):
         if holding_ball or elapsed > timing.latest:
             self._primary_cast = None
             return None
-        if view is None or elapsed < timing.earliest or time.time() - frame_time > 0.42:
+        if view is None or elapsed < timing.earliest or not 0 <= time.time() - frame_time <= 0.42:
             return None
         tile = self.width * 32.0 / BOT_WIDTH
-        origin = view.own.position
-        if primary.origin is not None:
-            launch = tuple(point + shift - previous for point, shift, previous in zip(primary.origin, camera, primary.camera))
-            gesture_time = 0.085
-            angle = math.radians(primary.angle)
-            distance = (elapsed + gesture_time) * timing.jar_speed * tile
-            origin = (launch[0] + math.cos(angle) * distance, launch[1] + math.sin(angle) * distance)
-            if elapsed + gesture_time > timing.latest or not clear(launch, origin):
-                return None
-        nearest = min(view.enemies, key=lambda enemy: math.dist(origin, enemy.position), default=None)
-        if (nearest is None or nearest.shield or math.dist(origin, nearest.position) > timing.target_reach * tile
-                or not clear(origin, nearest.position)):
-            return None
-        self._primary_cast = None
         if primary.origin is None:
+            origin = view.own.position
+            nearest = min(view.enemies, key=lambda enemy: math.dist(origin, enemy.position), default=None)
+            if (nearest is None or nearest.shield or math.dist(origin, nearest.position) > timing.target_reach * tile
+                    or not clear(origin, nearest.position)):
+                return None
+            self._primary_cast = None
+            self.secondary_origin = origin
             return nearest.position if self.press("attack") else None
-        target = nearest.position
-        vx, vy = nearest.velocity
-        speed = math.hypot(vx, vy)
-        if speed >= tile * 0.65:
-            travel = math.dist(origin, target) / (timing.snake_speed * tile)
-            delay = min(0.32, travel + gesture_time, tile * 1.10 / speed)
-            lead = (target[0] + vx * delay, target[1] + vy * delay)
-            if math.dist(origin, lead) <= timing.target_reach * tile and clear(origin, lead):
-                target = lead
+        launch = tuple(point + shift - previous for point, shift, previous in zip(primary.origin, camera, primary.camera))
+        gesture_time = .085
+        if elapsed + gesture_time > timing.latest:
+            return None
+        angle = math.radians(primary.angle)
+        distance = (elapsed + gesture_time) * timing.jar_speed * tile
+        origin = (launch[0] + math.cos(angle) * distance, launch[1] + math.sin(angle) * distance)
+        if not clear(launch, origin):
+            return None
+        target = aimed_secondary_target(origin, view.enemies, timing, tile, clear, gesture_time=gesture_time, walk=walk)
+        if target is None:
+            return None
         dx, dy = target[0] - origin[0], target[1] - origin[1]
         aimed = self.cast_combat(math.degrees(math.atan2(dy, dx)), follow_up=False)
+        if aimed:
+            self.secondary_origin = origin
         return target if aimed else None
 
     def cast_combat(self, angle, *, super_button=False, strength=1.0, tap=False, hold=False, settle_aim=False,
@@ -490,7 +495,93 @@ class UsbController(WindowController):
                               release=not hold, pointer_id=self.PID_ATTACK)
         if sent and secondary:
             self._primary_cast = PrimaryCast(time.monotonic(), angle, follow_up_origin, camera)
+        elif sent and super_button:
+            self._primary_cast = None
         return sent
+
+    def reserve_aim(self, geometry):
+        with self._input_lock:
+            frame = self.latest()
+            if (self._input_mode != "bot" or frame is None or frame.geometry != geometry
+                    or self._aim_ticket is not None or self.PID_ATTACK in self._pointers):
+                return None
+            primary = self._primary_cast
+            if self._secondary_attack and primary is not None:
+                if time.monotonic() - primary.started <= self._secondary_attack.latest:
+                    return None
+                self._primary_cast = None
+            self._aim_ticket = (object(), geometry)
+            return self._aim_ticket
+
+    def _aim_edge(self, ticket, point, action):
+        with self._input_lock:
+            if ticket is not self._aim_ticket or self._input_mode != "bot":
+                return False
+            frame = self.latest()
+            if frame is None or frame.geometry != ticket[1] or frame.game is None:
+                return False
+            height, width = frame.raw.shape[:2]
+            return self._touch(point[0] * width / BOT_WIDTH, point[1] * height / BOT_HEIGHT, action, self.PID_ATTACK)
+
+    def cancel_aim(self, ticket=None):
+        with self._input_lock:
+            current = getattr(self, "_aim_ticket", None)
+            if current is None or ticket is not None and ticket is not current:
+                return
+            self._aim_ticket = None
+            client = self.scrcpy_client
+            if self.PID_ATTACK not in self._pointers or client is None or not client.resolution:
+                return
+            center, _ = self._combat_points(0, 1)
+            width, height = client.resolution
+            x, y = center[0] * width / BOT_WIDTH, center[1] * height / BOT_HEIGHT
+            if self._touch(x, y, scrcpy.ACTION_MOVE, self.PID_ATTACK):
+                self._touch(x, y, scrcpy.ACTION_UP, self.PID_ATTACK)
+            self._pointers.pop(self.PID_ATTACK, None)
+
+    def revalidated_attack(self, ticket, angle, strength, settle, resolve):
+        try:
+            if resolve() is None:
+                return None
+            start, point = self._combat_points(angle, strength)
+            if not self._aim_edge(ticket, start, scrcpy.ACTION_DOWN):
+                return None
+            down = self.attack_down_ns
+            steps = max(1, int(math.dist(start, point) / 20))
+            duration = .065 if settle else .035
+            for i in range(1, steps + 1):
+                time.sleep(duration / steps)
+                step = tuple(a + (b - a) * i / steps for a, b in zip(start, point))
+                if not self._aim_edge(ticket, step, scrcpy.ACTION_MOVE):
+                    return None
+            time.sleep(.09 if settle else .015)
+            solved = resolve()
+            if solved is None:
+                return None
+            _, aimed = self._combat_points(solved.angle, solved.strength)
+            if math.dist(point, aimed) > 3:
+                if not self._aim_edge(ticket, aimed, scrcpy.ACTION_MOVE):
+                    return None
+                time.sleep(.045 if settle else .015)
+                solved = resolve()
+                if solved is None:
+                    return None
+                _, recent = self._combat_points(solved.angle, solved.strength)
+                if math.dist(aimed, recent) > (9 if settle else 12):
+                    return None
+                if not self._aim_edge(ticket, recent, scrcpy.ACTION_MOVE):
+                    return None
+                aimed = recent
+            with self._input_lock:
+                if not self._aim_edge(ticket, aimed, scrcpy.ACTION_UP):
+                    return None
+                up = self.attack_up_ns
+                self._aim_ticket = None
+                if self._secondary_attack is not None:
+                    self._primary_cast = PrimaryCast(up / 1_000_000_000, solved.angle, solved.origin, solved.snapshot.camera)
+                return solved, down, up
+        finally:
+            self.cancel_aim(ticket)
 
     def adjust_combat_aim(self, angle):
         _, finish = self._combat_points(angle, 1)
@@ -514,6 +605,11 @@ class UsbController(WindowController):
             client.control.touch(*point, action, pointer)
         except OSError:
             return False
+        if pointer == self.PID_ATTACK:
+            if action == scrcpy.ACTION_DOWN:
+                self.attack_down_ns = time.monotonic_ns()
+            elif action == scrcpy.ACTION_UP:
+                self.attack_up_ns = time.monotonic_ns()
         if action == scrcpy.ACTION_UP:
             self._pointers.pop(pointer, None)
         else:
@@ -542,16 +638,33 @@ class UsbController(WindowController):
                 return False
             return True
 
-    def submit_lobby_search(self, text):
+    def submit_lobby_search(self, text, *, replace=False):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'&-]{0,31}", text):
             return False
         with self._input_lock:
             if self._input_mode != "bot" or not self.capturing:
                 return False
             try:
+                if replace:
+                    self._shell("input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * 16), timeout=2.5)
                 self._shell("input", "text", text.replace(" ", "%s"), timeout=1.8)
                 self._shell("input", "keyevent", "KEYCODE_ENTER", timeout=1.5)
             except (OSError, AdbError):
+                return False
+        return True
+
+    def submit_lobby_search_native(self, text):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'&-]{0,31}", text):
+            return False
+        with self._input_lock:
+            if self._input_mode != "bot" or not self.capturing:
+                return False
+            try:
+                control = self.scrcpy_client.control
+                control.text(text)
+                control.keycode(scrcpy.KEYCODE_ENTER, scrcpy.ACTION_DOWN)
+                control.keycode(scrcpy.KEYCODE_ENTER, scrcpy.ACTION_UP)
+            except OSError:
                 return False
         return True
 
@@ -571,6 +684,7 @@ class UsbController(WindowController):
                 self._pointers.pop(MANUAL_POINTER, None)
 
     def _release_pointers(self):
+        self.cancel_aim()
         for pointer, point in list(self._pointers.items()):
             self._touch(*point, scrcpy.ACTION_UP, pointer)
         self._pointers.clear()

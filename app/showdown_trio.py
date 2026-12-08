@@ -215,12 +215,18 @@ def _supported_finish(view, combat, tile, clear, path_clear, input_delay):
 
 
 def decide_trio(view, tile, clear, path_clear, *, cubes=(), escape=None, time_holding=0, can_probe=True, input_delay=0.10,
-                retreat_percent=None):
+                retreat_percent=None, objective_play=False):
     own, allies, enemies = view.own, view.allies, view.enemies
     tactics = fighter_tactics(own, "showdown-trio")
     if escape is not None:
         ability = _own_abilities(own)[1]
         movement = _at_distance(own.position, escape, tile * 5)
+        if objective_play and not path_clear(own.position, movement):
+            dx, dy = movement[0] - own.position[0], movement[1] - own.position[1]
+            openings = ((own.position[0] + dx * .60 - side * dy * .35,
+                         own.position[1] + dy * .60 + side * dx * .35) for side in (-1, 1))
+            movement = min((point for point in openings if path_clear(own.position, point)),
+                           key=lambda point: math.dist(point, escape), default=movement)
         ability_escape = escape_super(view, ability, tile, clear, path_clear, movement)
         return ability_escape or Decision("Girando para fora do gás", movement, retreat=True)
 
@@ -246,6 +252,11 @@ def decide_trio(view, tile, clear, path_clear, *, cubes=(), escape=None, time_ho
             danger, charged = _danger(cube, own, enemies, tile, clear)
             if (not charged and danger < _effective_hp(own) * 0.22
                     and all(math.dist(cube, enemy.position) > distance + tile * 1.25 for enemy in enemies)):
+                if objective_play and own.taking_damage and distance > tile * 2.5:
+                    midpoint = _at_distance(own.position, cube, distance * .5)
+                    crossing, super_threat = _danger(midpoint, own, enemies, tile, clear)
+                    if super_threat or crossing >= _effective_hp(own) * .27:
+                        continue
                 if combat.action == "hold" or (distance <= tile * 1.3 and not combat.reason.startswith("Finalizando")):
                     return replace(combat, reason="Recolhendo cubo com segurança", move=cube)
         if combat.action == "hold" and boxes and (box_action := _safe_box_action(view, boxes, tile, clear, path_clear, tactics)):

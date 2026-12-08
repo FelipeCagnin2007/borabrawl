@@ -17,11 +17,81 @@ from circuit_hazards import Area, AreaExit, AreaExposure, AreaVision
 from circuit_policy import DEFAULT, read_json, save_json
 from circuit_rules import CIRCUIT, GEMS
 from gameplay_review import MatchSlot
+from lobby_automation import LobbyAutomation
 from lobby_learning import LobbyLearning
 from lobby_recovery import LobbyRecovery
 
 
 class LobbyTests(unittest.TestCase):
+    def test_animated_event_gift_escalates_after_local_attempts(self):
+        with TemporaryDirectory() as folder:
+            recovery = LobbyRecovery(Path(folder))
+            frame = np.zeros((64, 64, 3), dtype=np.uint8)
+            actions = [recovery.tick("phone_event_gift", frame_id=at, image=frame + intensity, fresh=True,
+                                     safe=True, now=at)
+                       for at, intensity in ((1, 0), (13, 80), (24, 80), (33, 130), (61, 130))]
+            self.assertEqual(actions, ["handle", "handle", "hold", "handle", "hold"])
+            self.assertTrue(recovery.blocked)
+            self.assertEqual(recovery.incident["screen"], "phone_event_gift")
+
+    def test_prestige_receipts_advance_individually_and_animation_does_not_extend_timeout(self):
+        with TemporaryDirectory() as folder:
+            recovery = LobbyRecovery(Path(folder))
+            image = np.zeros((64, 64, 3), dtype=np.uint8)
+
+            def step(screen, at, brightness=0):
+                return recovery.tick(screen, frame_id=at, image=image + brightness, fresh=True, safe=True, now=at)
+
+            self.assertEqual(step("prestige_reward", 1), "handle")
+            individual = "phone_prestige_brawler_reward"
+            self.assertEqual(step(individual, 2), "handle")
+            self.assertEqual(step(individual, 14, 40), "handle")
+            self.assertEqual(step(individual, 27, 40), "hold")
+            self.assertEqual(step(individual, 34, 90), "handle")
+            self.assertEqual(step(individual, 62, 90), "restart")
+
+    def test_exact_reward_requires_two_fresh_frames_for_each_button(self):
+        with TemporaryDirectory() as folder:
+            recovery = LobbyRecovery(Path(folder))
+            image = np.zeros((64, 64, 3), dtype=np.uint8)
+
+            def step(screen, frame):
+                return recovery.tick(screen, frame_id=frame, image=image, fresh=True, safe=True, now=frame)
+
+            self.assertEqual(step("phone_skin_reward", 1), "hold")
+            self.assertEqual(step("phone_skin_reward", 1), "hold")
+            self.assertEqual(step("phone_skin_reward", 2), "handle")
+            self.assertEqual(step("phone_reward_confirm", 3), "hold")
+            self.assertEqual(step("phone_reward_confirm", 4), "handle")
+            self.assertEqual(step("phone_reward_confirm", 5), "hold")
+
+    def test_claw_retries_the_release_button_before_reopening(self):
+        with TemporaryDirectory() as folder:
+            recovery = LobbyRecovery(Path(folder))
+            frame = np.zeros((90, 160, 3), dtype=np.uint8)
+            actions = [recovery.tick("claw_reward", frame_id=at, image=frame, fresh=True, safe=True, now=at)
+                       for at in (1, 12, 13, 33, 60, 61, 62, 63, 64)]
+            self.assertEqual(actions, ["handle", "hold", "handle", "handle", "hold", "restart",
+                                       "hold", "handle", "hold"])
+
+    def test_claw_relaunch_waits_for_landscape_before_inventory_clicks(self):
+        lobby = object.__new__(LobbyAutomation)
+        lobby.window_controller = Mock()
+        lobby.window_controller.screenshot.side_effect = ConnectionError("Sem paisagem")
+        lobby._interrupted = Mock(return_value=False)
+        lobby._read_state = Mock(side_effect=["claw_reward", None, ConnectionError("Sem paisagem"), "lobby"])
+        recovery = SimpleNamespace(cover=False)
+        lobby.runtime_control = Mock(lobby_recovery=recovery)
+
+        def handle(state):
+            recovery.cover = state == "claw_reward"
+            return "hold" if recovery.cover else "pass"
+
+        lobby.runtime_control.lobby_action.side_effect = handle
+        with patch("lobby_automation.time.sleep"):
+            self.assertTrue(lobby._wait_for_inventory_lobby(30, close_grid=True))
+        lobby.window_controller.screenshot.assert_not_called()
+
     def test_only_reopens_after_progress_stops_and_lobby_returns_on_fresh_frames(self):
         with TemporaryDirectory() as folder:
             recovery = LobbyRecovery(Path(folder))
@@ -73,6 +143,25 @@ class LobbyTests(unittest.TestCase):
             self.assertTrue(recovery.prepare_open_after_exit(5))
             recovery.tick(None, frame_id=None, fresh=False, safe=False, now=50, image=None)
             self.assertTrue(recovery.blocked)
+
+    def test_recovered_connection_can_reveal_a_reward_before_the_lobby(self):
+        with TemporaryDirectory() as folder:
+            recovery = LobbyRecovery(Path(folder))
+            recovery.unresolved_connection("phone_connecting", 190, 60)
+            reward = np.zeros((90, 160, 3), dtype=np.uint8)
+
+            def tick(frame, state="daily_star_drop", *, safe=True):
+                return recovery.tick(state, frame_id=frame, fresh=True, safe=safe, image=reward, now=191 + frame)
+
+            self.assertEqual(tick(1, safe=False), "hold")
+            self.assertEqual(tick(2), "hold")
+            self.assertEqual(tick(2), "hold")
+            self.assertEqual(tick(3, state="match"), "hold")
+            self.assertEqual(tick(4), "hold")
+            self.assertEqual(tick(5), "handle")
+            self.assertFalse(recovery.blocked)
+            self.assertEqual(tick(6), "hold")
+            self.assertEqual([row["phase"] for row in recovery.history], ["blocked", "recovered"])
 
     def test_waits_learn_only_from_confirmed_same_build_samples(self):
         with TemporaryDirectory() as folder:

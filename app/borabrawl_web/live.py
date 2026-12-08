@@ -53,6 +53,7 @@ class LiveError(RuntimeError):
 class GameFeed:
     def __init__(self):
         self.latest: tuple[float, bytes, float | None] | None = None
+        self.clip_state = None
 
     def receive(self, payload):
         captured = None
@@ -81,20 +82,27 @@ def load_key(path):
     return key
 
 
-async def capture_game(feed, port):
+async def capture_game(feed, port, *, shorts=False):
     base = f"http://127.0.0.1:{port}"
+    query = "/ws?source=game&timestamps=1" + ("&shorts=1" if shorts else "")
     async with ClientSession(base, headers={"Origin": base}, timeout=ClientTimeout(sock_connect=3)) as client:
         while True:
             try:
-                async with client.ws_connect("/ws?source=game&timestamps=1", receive_timeout=3) as ws:
+                async with client.ws_connect(query, receive_timeout=3) as ws:
                     async for message in ws:
                         if message.type == WSMsgType.BINARY:
                             feed.receive(message.data)
                         elif message.type == WSMsgType.TEXT and message.data == "waiting":
                             feed.latest = None
+                            feed.clip_state = None
+                        elif shorts and message.type == WSMsgType.TEXT:
+                            with contextlib.suppress(ValueError, TypeError, KeyError):
+                                clip_state = json.loads(message.data)["shorts"]
+                                feed.clip_state = time.monotonic(), clip_state
             except (ClientError, TimeoutError):
                 pass
             feed.latest = None
+            feed.clip_state = None
             await asyncio.sleep(0.4)
 
 
@@ -115,7 +123,7 @@ def video_frame(jpeg, width=WIDTH, height=HEIGHT):
     return av.VideoFrame.from_ndarray(canvas, format="bgr24").reformat(format="yuv420p")
 
 
-def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p", health_path=None):
+def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p", health_path=None, tap=None):
     width, height, bitrate = PROFILES[profile]
     video = output.add_stream("libx264", rate=FPS)
     video.width, video.height, video.pix_fmt = width, height, "yuv420p"
@@ -151,6 +159,9 @@ def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p"
             source_age = max(0.0, time.time() - sample[2])
             if source_age > 0.8:
                 live_jpeg = None
+        captured = sample[2] if live_jpeg is not None and sample[2] is not None else 0.
+        if tap is not None:
+            tap.scene(now, feed.clip_state, captured, video, audio)
         wall_pts = int((now - started) * FPS)
         if wall_pts - video_pts >= 3:
             skipped += wall_pts - video_pts
@@ -167,6 +178,8 @@ def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p"
         mux_started = time.monotonic()
         for packet in packets:
             payload_bytes += packet.size
+            if tap is not None:
+                tap.packet(packet, video=True, captured=captured)
             output.mux(packet)
         mux_peak = max(mux_peak, time.monotonic() - mux_started)
         waiting += jpeg is None
@@ -184,6 +197,8 @@ def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p"
             sample_frame.pts = audio_pts
             for packet in audio.encode(sample_frame):
                 payload_bytes += packet.size
+                if tap is not None:
+                    tap.packet(packet, video=False, captured=captured)
                 output.mux(packet)
             audio_pts += SAMPLES
         if not ready and video_pts >= 6:
@@ -193,6 +208,7 @@ def stream_to(output, feed, stop, on_ready, audio_source=None, *, profile="720p"
             elapsed = now - report_at
             write_health(health_path, {
                 "updated_at": time.time(), "profile": profile, "seconds": round(now - started),
+                "epoch": tap.epoch.hex() if tap is not None else None,
                 "fps": round(frames / elapsed, 2), "new_fps": round(fresh / elapsed, 2),
                 "duplicate_frames": frames - fresh - waiting, "waiting_frames": waiting, "skipped_pts": skipped,
                 "encoded_mbps": round(payload_bytes * 8 / elapsed / 1_000_000, 3),
@@ -220,7 +236,7 @@ def write_health(path, stats):
         LOG.warning("Falha ao registrar a saúde do encoder: %s", exc)
 
 
-def publish(feed, stop, key, audio_source=None, *, profile="720p", health_path=None):
+def publish(feed, stop, key, audio_source=None, *, profile="720p", health_path=None, tap=None):
     def on_ready():
         mark_encoder_ready()
         LOG.info("Encoder conectado ao YouTube por RTMPS.")
@@ -228,7 +244,7 @@ def publish(feed, stop, key, audio_source=None, *, profile="720p", health_path=N
     # The FIFO muxer forwards TLS options to the network transport. Its
     # small queue also lets readiness wait for media to reach that transport.
     with av.open(f"{YOUTUBE}/{key}", mode="w", format="fifo", options=RTMPS_OPTIONS) as output:
-        stream_to(output, feed, stop, on_ready, audio_source, profile=profile, health_path=health_path)
+        stream_to(output, feed, stop, on_ready, audio_source, profile=profile, health_path=health_path, tap=tap)
 
 
 class AudioRelay:
@@ -264,7 +280,7 @@ def follow_usb_audio(phone, stop, relay, startup):
         stop.wait(1.5)
 
 
-def publish_with_usb_audio(feed, stop, key, phone, profile, health_path):
+def publish_with_usb_audio(feed, stop, key, phone, profile, health_path, tap=None):
     startup, relay = queue.Queue(maxsize=1), AudioRelay()
     audio_thread = threading.Thread(target=follow_usb_audio, args=(phone, stop, relay, startup), daemon=True)
     audio_thread.start()
@@ -275,23 +291,33 @@ def publish_with_usb_audio(feed, stop, key, phone, profile, health_path):
             raise LiveAudioError("O áudio USB não confirmou a inicialização.") from None
         if error:
             raise error
-        publish(feed, stop, key, relay, profile=profile, health_path=health_path)
+        publish(feed, stop, key, relay, profile=profile, health_path=health_path, tap=tap)
     finally:
         stop.set()
         audio_thread.join(timeout=9)
 
 
 async def run(key, port, phone, profile, health_path):
+    from .shorts_config import ShortsPaths
+    from .shorts_media import EncoderTap
+
     stop = threading.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
     feed = GameFeed()
-    capture = asyncio.create_task(capture_game(feed, port))
+    tap = None
     try:
-        await asyncio.to_thread(publish_with_usb_audio, feed, stop, key, phone, profile, health_path)
+        tap = EncoderTap(ShortsPaths(state=health_path.parent.parent))
+    except OSError:
+        LOG.warning("A captura para Shorts está indisponível. A live seguirá normalmente.")
+    capture = asyncio.create_task(capture_game(feed, port, shorts=tap is not None))
+    try:
+        await asyncio.to_thread(publish_with_usb_audio, feed, stop, key, phone, profile, health_path, tap)
     finally:
         stop.set()
+        if tap is not None:
+            tap.close()
         capture.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await capture
@@ -306,7 +332,7 @@ def mark_encoder_ready():
         ready.write(b"1")
 
 
-def supervise_encoder(command):
+def supervise_encoder(command, reservation=()):
     # Native muxing can block the worker's Python signal handler when the
     # receiver disappears. Keep the systemd process responsive to stop.
     stopping = threading.Event()
@@ -318,7 +344,7 @@ def supervise_encoder(command):
         env = dict(os.environ, **{WORKER_READY_FD: str(write_fd)})
         env.pop("NOTIFY_SOCKET", None)
         try:
-            child = subprocess.Popen(command, env=env, pass_fds=(write_fd,))
+            child = subprocess.Popen(command, env=env, pass_fds=(write_fd, *reservation))
         finally:
             os.close(write_fd)
         awaiting_ready = True
@@ -370,12 +396,18 @@ def main():
                 parser.error("Use o perfil 720p ou 480p.")
             if WORKER_READY_FD not in os.environ:
                 import fcntl
+                from .live_training import encoder_reservation
                 from .operations import LIVE_LOCK
 
                 args.state_dir.mkdir(parents=True, exist_ok=True)
                 with (args.state_dir / LIVE_LOCK).open("a", encoding="utf-8") as lock:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
-                    return supervise_encoder([sys.executable, "-B", "-u", "-m", "borabrawl_web.live", *sys.argv[1:]])
+                    try:
+                        with encoder_reservation(args.state_dir) as reservation:
+                            command = [sys.executable, "-B", "-u", "-m", "borabrawl_web.live", *sys.argv[1:]]
+                            return supervise_encoder(command, reservation)
+                    except RuntimeError as error:
+                        raise LiveError(str(error)) from None
             asyncio.run(run(load_key(args.key_file), args.port, phone, args.profile, args.state_dir / "logs/live_health.json"))
     except (LiveError, LiveAudioError) as error:
         LOG.error("%s", error)

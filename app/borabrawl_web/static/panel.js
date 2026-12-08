@@ -5,6 +5,7 @@ const phases = {
 };
 const trainingPhases = {
   stopped: 'Parado', training: 'Simulando', waiting: 'Entre lotes', paused: 'Pausado',
+  'paused-live': 'Pausado pela live',
   throttled: 'Pausa para proteger o Samsung', storage: 'Aguardando espaço', error: 'Falha no treinador',
 };
 const liveStates = {
@@ -26,10 +27,13 @@ const resultNames = {
 const lobbyNames = {
   brawler: 'Escolher brawler', event: 'Escolher evento', event_transition: 'Abrir ou trocar tela de eventos',
   phone_dialog: 'Resolver diálogo', result_to_lobby: 'Voltar ao lobby', result_to_play: 'Do resultado ao próximo Jogar',
-  resource_reward: 'Recompensa',
-  reward_unlock: 'Desbloqueio', trophy_reward: 'Recompensa de troféus', daily_star_drop: 'Starr Drop diário',
+  resource_reward: 'Recompensa', claw_reward: 'Máquina de garra',
+  reward_unlock: 'Desbloqueio', phone_skin_reward: 'Recompensa de visual', phone_reward_confirm: 'Confirmar recompensa alternativa',
+  trophy_reward: 'Recompensa de troféus', daily_star_drop: 'Starr Drop diário',
   brawler_route: 'Escolha por busca ou grade', grid_settled: 'Abertura e rolagem da grade',
   star_drop: 'Starr Drop', nova_star_drop: 'Starr Nova', phone_login_error: 'Falha de login',
+  phone_inactive: 'Desconexão por inatividade',
+  phone_session_conflict: 'Outro dispositivo conectado',
   phone_connecting: 'Reconectando ao jogo', brawler_selection: 'Seleção de brawler', event_selection: 'Seleção de evento',
 };
 let status = {};
@@ -48,6 +52,9 @@ let pointer;
 let drawing = false;
 let retryVideo;
 let nextSetup = 0;
+let nextPerformance = 0;
+let setupPayload = "";
+let lastHealth = "";
 let setupRevision = 0;
 let performanceRequest = 0;
 let stopRequested = false;
@@ -156,13 +163,23 @@ function displayMetrics(container, rows) {
 }
 
 function indicator(element, text, state = '') {
-  element.textContent = text;
-  element.className = state;
+  if (element.textContent !== text) element.textContent = text;
+  if (element.className !== state) element.className = state;
 }
+
+let shorts;
+let trophies;
+const loadShorts = () => shorts ||= import('./shorts.js?v=3')
+  .then(module => module.shortsPanel(ui, api, node, displayMetrics, indicator))
+  .catch(error => { shorts = undefined; throw error; });
+const loadTrophies = () => trophies ||= import('./trophies.js?v=studio-1')
+  .then(module => module.trophyPanel(ui, api, node, gameIcon, value, signed))
+  .catch(error => { trophies = undefined; throw error; });
+const moduleError = error => feedback(error.message, true);
 
 async function api(path, method = 'GET', body) {
   const response = await fetch(path, {
-    method, cache: 'no-store',
+    method,
     ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}),
   });
   const data = await response.json();
@@ -183,11 +200,17 @@ function setTab(name, focus = false) {
     tab.setAttribute('aria-selected', String(active));
     tab.tabIndex = active ? 0 : -1;
     ui[id].hidden = !active;
-    if (active && focus) tab.focus();
+    if (active && focus) tab.focus({preventScroll: true});
+    if (active && tab.parentElement.scrollWidth > tab.parentElement.clientWidth) {
+      const rail = tab.parentElement;
+      rail.scrollLeft = tab.offsetLeft - rail.offsetLeft - 8;
+    }
   }
   syncVideo();
   if (activeTab === 'performance') refreshPerformance();
   if (activeTab === 'training') renderTraining();
+  if (activeTab === 'shorts') loadShorts().then(panel => panel.refresh(true)).catch(moduleError);
+  if (activeTab === 'trophies') loadTrophies().then(panel => { panel.draw(); panel.refresh(); }).catch(moduleError);
 }
 
 for (const [index, tab] of tabs.entries()) {
@@ -268,7 +291,7 @@ function renderInputs() {
   const stopped = canEdit();
   const inSession = online && !!status.phase && status.phase !== 'stopped';
   if (!inSession) stopRequested = false;
-  const profile = status.profile === 'circuit' ? 'Circuito Top 3' : 'Fila personalizada';
+  const profile = ({circuit: 'Circuito Top 3', prestige: 'Prestígio 1', collab: 'Collab'})[status.profile] || 'Fila personalizada';
   ui['session-label'].textContent = !online ? 'Aguardando o painel…' : inSession
     ? profile + (stopRequested ? ' · parando no lobby' : ' · ' + (phases[status.phase] || status.phase).toLowerCase())
     : status.battery_wait ? 'Aguardando recarga do Samsung' : 'Nenhuma fila em execução';
@@ -285,6 +308,29 @@ function renderInputs() {
   const pending = activeQueue().some(row => row.unchecked || (row.progress ?? 0) < row.push_until);
   ui['start-queue'].disabled = !stopped || !editing || !pending || status.phone !== 'ready' || !!status.battery_wait;
   ui['start-circuit'].disabled = !stopped || !!status.battery_wait;
+  ui['start-prestige'].disabled = !stopped || status.phone !== 'ready' || !!status.battery_wait;
+  const prestige = status.gameplay?.prestige;
+  const progress = [`${prestige?.done} de ${prestige?.total} brawlers`];
+  if (prestige?.brawler) {
+    progress.push(brawlerName(prestige.brawler));
+    if (prestige.trophies != null) {
+      progress.push(prestige.trophies >= prestige.target ? 'Aguardando vitória de promoção' : `${prestige.trophies} / 1.000 troféus`);
+    }
+  }
+  if (prestige?.mode_decision) {
+    const decision = prestige.mode_decision;
+    const reason = {test: 'Teste curto', keep: 'Evento mantido', fallback: 'Melhor alternativa disponível',
+      return: 'Melhor retorno estimado'}[decision.reason];
+    progress.push(`${modeName(decision.mode)}: ${reason}`);
+    if (decision.rate != null) progress.push(`${value(decision.rate)} troféus/h projetados`);
+    if (decision.observed_balance != null) progress.push(`${signed(decision.observed_balance)} confirmados`);
+    progress.push(`${decision.verified}/${decision.matches} saldos lidos`);
+    const api = {ready: 'API ativa', partial: 'API parcial', pending: 'API a verificar',
+      unavailable: 'API indisponível', unconfigured: 'dados do Samsung'}[decision.api];
+    if (api) progress.push(api);
+  }
+  ui['prestige-progress'].textContent = prestige?.total ? progress.join(' · ')
+    : 'Avança pelo elenco pelo melhor saldo estimado de troféus por hora.';
   ui['pause-bot'].disabled = !online || busy || stopRequested || !['running', 'paused'].includes(status.phase);
   ui['pause-bot'].textContent = status.phase === 'paused' ? 'Retomar' : 'Pausar';
   ui['stop-bot'].disabled = !online || busy || stopRequested || !['running', 'paused', 'starting'].includes(status.phase);
@@ -487,9 +533,11 @@ async function bot(action) {
 ui['save-queue'].addEventListener('click', () => act(saveQueue));
 ui['start-queue'].addEventListener('click', () => bot('start'));
 ui['start-circuit'].addEventListener('click', () => bot('start-circuit'));
+ui['start-prestige'].addEventListener('click', () => bot('start-prestige'));
 ui['pause-bot'].addEventListener('click', () => bot(status.phase === 'paused' ? 'resume' : 'pause'));
 ui['stop-bot'].addEventListener('click', () => bot(status.phase === 'paused' ? 'stop' : 'stop-at-lobby'));
 ui['open-game'].addEventListener('click', () => act(() => api('/api/game/open', 'POST')));
+ui['open-shorts'].addEventListener('click', () => setTab('shorts', true));
 for (const action of ['start', 'stop']) {
   ui[action + '-live'].addEventListener('click', () => act(async () => {
     status.live = await api('/api/live/' + action, 'POST');
@@ -497,7 +545,8 @@ for (const action of ['start', 'stop']) {
 }
 for (const action of ['start', 'pause', 'stop']) {
   ui[action + '-training'].addEventListener('click', () => act(async () => {
-    const requested = action === 'pause' && status.circuit?.training?.phase === 'paused' ? 'resume' : action;
+    const trainingState = status.circuit?.training;
+    const requested = action === 'pause' && (trainingState?.phase === 'paused' || trainingState?.manually_paused) ? 'resume' : action;
     const training = await api('/api/training/' + requested, 'POST');
     status.circuit = {...status.circuit, training};
   }));
@@ -627,13 +676,13 @@ function renderTrainingPlan(training, running) {
 function renderTraining() {
   const training = status.circuit?.training || {};
   const validation = status.gameplay?.validation || {};
-  const running = ['training', 'waiting', 'throttled', 'storage', 'paused'].includes(training.phase);
+  const running = ['training', 'waiting', 'throttled', 'storage', 'paused', 'paused-live'].includes(training.phase);
   const custom = training.plan?.kind === 'custom';
   const arena = custom ? training.custom || {} : training;
   renderTrainingPlan(training, running);
   ui['start-training'].disabled = !online || busy || running || trainingDirty;
   ui['pause-training'].disabled = !online || busy || !running;
-  ui['pause-training'].textContent = training.phase === 'paused' ? 'Retomar treino' : 'Pausar treino';
+  ui['pause-training'].textContent = training.phase === 'paused' || training.manually_paused ? 'Retomar treino' : 'Pausar treino';
   ui['stop-training'].disabled = !online || busy || !running;
   displayMetrics(ui['training-metrics'], [
     ['Estado', trainingPhases[training.phase] || 'Aguardando'], ['Ciclo', value(arena.cycle)],
@@ -647,6 +696,8 @@ function renderTraining() {
     + (arena.replay_observations?.episodes ? ' · ' + value(arena.replay_observations.episodes)
       + ' episódios reais analisados' : '') : 'Aguardando o primeiro lote.';
   if (training.phase === 'throttled') ui['training-note'].textContent = 'Simulação em pausa por pressão de captura, latência ou USB.';
+  if (training.phase === 'paused-live') ui['training-note'].textContent = training.manually_paused ?
+    'A pausa manual continua após a live.' : 'O treino retoma quando o encoder encerrar.';
   if (training.phase === 'storage') ui['training-note'].textContent = 'Simulação em pausa pelo limite de armazenamento.';
   ui['training-extra'].hidden = custom || !training.extras?.focus;
   if (!ui['training-extra'].hidden) ui['training-extra'].textContent =
@@ -670,6 +721,7 @@ function renderTraining() {
   const offer = training.offer_detail;
   const field = status.gameplay?.field_check || training.last_field_check;
   const trial = validation.controlled_trial;
+  const combatStudy = validation.combat_study;
   const messages = [];
   if (offer) {
     messages.push('Candidata ' + short(offer.version) + ' · ' + modeName(offer.focus?.mode));
@@ -677,6 +729,22 @@ function renderTraining() {
       + ' vitórias na arena · ' + value(offer.samples) + ' por versão');
   }
   if (trial) messages.push('Ensaio no Samsung · ' + trial.attempts + ' / ' + trial.target + ' na etapa atual');
+  if (combatStudy) {
+    const label = {survival: 'Validação de sobrevivência', control: 'Piloto de mira e paredes'}[combatStudy.focus]
+      || 'Validação de combate';
+    messages.push(label + ' · ' + combatStudy.covered + ' / ' + combatStudy.total + ' combinações comparadas'
+      + ' · ' + combatStudy.confirmed_matches + ' partidas válidas');
+    if (Number.isInteger(combatStudy.paired_movement) && combatStudy.paired) {
+      messages.push('Movimentação verificada em ' + combatStudy.paired_movement + ' de ' + combatStudy.paired + ' comparações');
+    }
+    if (combatStudy.passed_events?.length) messages.push('Eventos aprovados · ' + combatStudy.passed_events.map(modeName).join(', '));
+    if (combatStudy.focus === 'control') {
+      messages.push(combatStudy.paired + ' pares · ' + (combatStudy.passed_slots?.length || 0) + ' perfis aprovados');
+      if (combatStudy.pilot_closed && combatStudy.passed_slots?.length) {
+        messages.push('Verificação no Samsung · ' + Object.keys(combatStudy.smoke || {}).length + ' / ' + combatStudy.smoke_total);
+      }
+    }
+  }
   if (field) messages.push(field.passed ? 'Versão aprovada no Samsung.' : 'Último ensaio aguardou evidência ou apontou regressão.');
   ui['field-details'].replaceChildren(...(messages.length ? messages : ['Aguardando uma candidata elegível.']).map(text => node('p', text)));
   const impact = training.device_impact || {};
@@ -695,7 +763,10 @@ function renderBotHealth(health) {
   const incident = health.incident;
   const action = health.last_action;
   const backup = health.backup || {};
+  const codex = health.codex || {};
   const stages = {blocked: 'Aguardando recuperação', reopening: 'Reabrindo o jogo', recovered: 'Recuperado'};
+  const codexLabels = {monitoring: 'Monitorando', watching: 'Verificando possível trava',
+    called: 'Investigando', completed: 'Chamado concluído', error: 'Falha no chamado', idle: 'Em espera'};
   const backupLabels = {waiting_live: 'Aguardando fim da live', storage: 'Aguardando espaço',
     retry: 'Nova tentativa pendente', published: 'Publicado', up_to_date: 'Atualizado'};
   const telegramLabels = {ready: 'Pareado', retry: 'Envio pendente', unpaired: 'Aguardando pareamento'};
@@ -705,9 +776,11 @@ function renderBotHealth(health) {
     ['Sem avanço', health.screen ? value(health.seconds, ' s') : '—'],
     ['Tentativas locais', value(health.retries)],
     ['Telegram', telegramLabels[health.telegram] || '—'],
+    ['Codex', codexLabels[codex.phase] || 'Em espera'],
     ['Backup diário', backupLabels[backup.state] || 'Aguardando'],
   ]);
   ui['bot-health-note'].textContent = [incident?.detail,
+    codex.summary,
     action ? 'Última ação confirmada · ' + (lobbyNames[action.action] || action.action) + ' · ' + value(action.seconds, ' s') : '',
     backup.confirmed_at ? 'GitHub · ' + datetime.format(new Date(backup.confirmed_at * 1000)) : ''].filter(Boolean).join(' · ');
   const history = (health.recent || []).slice().reverse();
@@ -718,7 +791,19 @@ function renderBotHealth(health) {
 }
 
 function renderStatus() {
-  renderBotHealth(status.lobby_health);
+  const health = JSON.stringify([online, status.lobby_health]);
+  if (health !== lastHealth) {
+    renderBotHealth(status.lobby_health);
+    lastHealth = health;
+  }
+  const total = status.account_trophies;
+  const totalValue = value(total?.value);
+  if (ui['account-trophies'].textContent !== totalValue) ui['account-trophies'].textContent = totalValue;
+  const reading = total ? 'Leitura do lobby em ' + datetime.format(new Date(total.observed_at * 1000))
+    : 'Aguardando a primeira leitura do lobby.';
+  ui['open-trophies'].title = reading;
+  ui['open-trophies'].setAttribute('aria-label', 'Troféus da conta, ' + totalValue + '. ' + reading);
+  if (ui['trophy-freshness'].textContent !== reading) ui['trophy-freshness'].textContent = reading;
   const ready = online && status.phone === 'ready';
   const game = status.gameplay || {};
   const live = status.live || {};
@@ -726,10 +811,18 @@ function renderStatus() {
   const battery = status.battery?.percent;
   indicator(ui['usb-status'], ready ? 'USB conectado' : online ? 'Aguardando' : 'Sem conexão', ready ? 'good' : 'warn');
   indicator(ui['battery-status'], value(battery, '%'), battery < 10 ? 'bad' : status.battery_wait ? 'warn' : '');
+  const ubuntuBattery = status.ubuntu_battery;
+  const ubuntuState = {charging: 'Carregando', discharging: 'Descarregando',
+    full: 'Carga completa', 'not-charging': 'Sem recarga'}[ubuntuBattery?.state] || 'Estado indisponível';
+  indicator(ui['ubuntu-battery-status'], ubuntuBattery ? `${ubuntuBattery.percent}% · ${ubuntuState}` : 'Indisponível');
   indicator(ui['bot-status'], online ? phases[status.phase] || 'Parado' : '—',
     online && status.phase === 'running' ? 'good' : online && status.phase === 'paused' ? 'warn' : '');
   indicator(ui['live-status'], online ? liveStates[liveState] || liveState : '—',
     liveState === 'active' ? 'good' : liveState === 'failed' ? 'bad' : '');
+  indicator(ui['samsung-glance'], value(battery, '%'), battery < 10 ? 'bad' : '');
+  indicator(ui['ubuntu-glance'], value(ubuntuBattery?.percent, '%'), ubuntuBattery?.state === 'charging' ? 'good' : '');
+  ui['usb-glance'].classList.toggle('good', ready);
+  ui['live-glance'].classList.toggle('bad', liveState === 'active');
   ui['device-note'].textContent = ready ? [
     status.silenced ? 'Aparelho mudo' : '', status.display === 'off' ? 'Tela física apagada' : '',
     status.capture_fps ? value(Math.round(status.capture_fps), ' FPS') : '',
@@ -762,22 +855,65 @@ function renderStatus() {
 
 async function watch() {
   try {
-    status = await api('/api/status');
+    if (document.hidden) return;
+    const full = activeTab === 'training';
+    status = await api(full ? '/api/status' : '/api/status?view=compact');
     online = true;
     const now = Date.now();
-    if (now >= nextSetup && !busy) {
-      nextSetup = now + 6000;
+    if ((activeTab === 'gameplay' || activeTab === 'training') && now >= nextSetup && !busy) {
+      nextSetup = now + 9000;
       const revision = setupRevision;
       const data = await api('/api/setup');
-      if (!busy && revision === setupRevision) applySetup(data);
-      if (activeTab === 'performance') await refreshPerformance();
+      const payload = JSON.stringify(data);
+      if (!busy && revision === setupRevision && payload !== setupPayload) {
+        applySetup(data);
+        setupPayload = payload;
+      }
+    }
+    if (activeTab === 'performance' && now >= nextPerformance) {
+      nextPerformance = now + 15000;
+      refreshPerformance();
     }
   } catch {
     online = false;
   } finally {
-    renderStatus();
-    setTimeout(watch, 1700);
+    if (!document.hidden) {
+      renderStatus();
+      if (activeTab === 'shorts' && shorts) shorts.then(panel => panel.refresh()).catch(moduleError);
+      if (activeTab === 'trophies' && trophies) trophies.then(panel => panel.refresh()).catch(moduleError);
+      if (activeTab === 'gameplay' && shorts) shorts.then(panel => panel.telegramPoll()).catch(moduleError);
+    }
+    setTimeout(watch, document.hidden ? 2400 : 1700);
   }
+}
+
+let modeVisualKey = '';
+
+function renderModeVisual(modes) {
+  const data = modes.filter(item => Number.isFinite(item.trophies_per_hour));
+  const key = JSON.stringify(data.map(item => [item.mode, modeName(item.mode), item.trophies_per_hour,
+    item.trophies_per_match, item.wins, item.losses]));
+  if (key === modeVisualKey) return;
+  modeVisualKey = key;
+  ui['mode-visual'].hidden = !data.length;
+  const values = data.map(item => item.trophies_per_hour);
+  const min = Math.min(0, ...values);
+  const range = Math.max(0, ...values) - min || 1;
+  const zero = -min / range * 100;
+  const rows = data.sort((a, b) => b.trophies_per_hour - a.trophies_per_hour).map(item => {
+    const rate = item.trophies_per_hour;
+    const row = node('li', '', 'mode-row');
+    row.title = modeName(item.mode) + ' · ' + signed(rate) + ' troféus/h em jogo · '
+      + value(item.wins) + ' vitórias · ' + value(item.losses) + ' derrotas';
+    const bar = node('span', '', rate < 0 ? 'mode-track negative' : 'mode-track');
+    bar.setAttribute('aria-hidden', 'true');
+    bar.style.setProperty('--zero', zero + '%');
+    bar.style.setProperty('--from', (Math.min(0, rate) - min) / range * 100 + '%');
+    bar.style.setProperty('--length', Math.abs(rate) / range * 100 + '%');
+    row.append(eventLabel(item.mode), bar, node('span', signed(rate), 'mode-value'));
+    return row;
+  });
+  ui['mode-visual-rows'].replaceChildren(...rows);
 }
 
 async function refreshPerformance() {
@@ -787,17 +923,22 @@ async function refreshPerformance() {
   try {
     const data = await api('/api/performance?' + query);
     if (request !== performanceRequest || activeTab !== 'performance') return;
-    options(form.elements.round, data.rounds.map(name => [name, name === 'current' ? 'Atual' : name.replace('circuit-top3-', '')]));
+    const roundLabels = {all: 'Todo o histórico', current: 'Atual', validation: 'Validação', 'validation-quality': 'Validação de qualidade'};
+    options(form.elements.round, data.rounds.map(name => [name, roundLabels[name] || name.replace('circuit-top3-', '')]));
     for (const [key, filter] of Object.entries(data.filters)) {
       const label = key === 'mode' ? modeName : key === 'brawler' ? brawlerName : key === 'version' ? short : value => value;
       options(form.elements[key], [['', 'Todos'], ...filter.map(item => [item, label(item)])]);
     }
     const summary = data.summary;
     displayMetrics(ui['performance-metrics'], [
-      ['Partidas confirmadas', summary.confirmed + ' / ' + summary.matches],
+      ['Partidas confirmadas', value(summary.confirmed) + ' / ' + value(summary.matches)],
       ['Taxa de vitória', summary.confirmed ? value(Math.round(100 * summary.wins / summary.confirmed), '%') : '—'],
-      ['Vitórias válidas', value(summary.qualified)], ['Melhor sequência', value(summary.best_streak)],
       ['Saldo de troféus', summary.trophy_matches ? signed(summary.trophy_delta) : '—'],
+      ['Troféus por hora em jogo', value(summary.trophies_per_hour)],
+    ]);
+    displayMetrics(ui['performance-details-metrics'], [
+      ['Vitórias válidas', value(summary.qualified)], ['Melhor sequência', value(summary.best_streak)],
+      ['Troféus por partida', value(summary.trophies_per_match)],
       ['Gols / gemas', value(summary.goals) + ' / ' + value(summary.gems)],
       ['Abates / mortes', summary.stat_matches ? value(summary.kills) + ' / ' + value(summary.deaths) : '—'],
       ['Super / acessório / hiper', [summary.supers, summary.gadgets, summary.hypercharges].map(count => value(count)).join(' / ')],
@@ -805,6 +946,33 @@ async function refreshPerformance() {
       ['Exposição a áreas', summary.area_samples ? value(summary.area_exposure_ms / 1000, ' s') : '—'],
       ['Saída de áreas p95', value(summary.area_escape_p95, ' ms')],
     ]);
+    ui['performance-export'].href = '/api/performance/audit.csv?' + query;
+    ui['performance-coverage'].hidden = !data.unclassified;
+    ui['performance-coverage'].textContent = value(data.unclassified, ' partidas históricas com modo desconhecido.');
+    const deathRate = side => {
+      const deaths = side.signals.morte;
+      return deaths ? deaths.count + ' / ' + deaths.samples : '—';
+    };
+    const objective = item => {
+      if (item.mode === 'brawl-ball' && item.goal_matches) return value(item.goals, ' gols');
+      if (item.mode === 'showdown-trio' && item.second) return value(item.second, ' em 2º');
+      if (item.mode === 'gem-grab' && item.gem_matches) return value(item.gems, ' gemas');
+      if (item.mode === 'hot-zone' && item.zone_ms != null) return value(item.zone_ms / 1000, ' s na zona');
+      return item.stat_matches ? value(item.kills, ' abates') : '—';
+    };
+    const modes = data.modes || [];
+    renderModeVisual(modes);
+    ui['mode-performance'].hidden = !modes.length;
+    ui['mode-performance-rows'].replaceChildren(...modes.map(item =>
+      tableRow(modeName(item.mode), value(item.wins), value(item.losses),
+        item.trophy_matches ? signed(item.trophy_delta) : '—',
+        value(item.trophies_per_match), value(item.trophies_per_hour), objective(item),
+        [deathRate(item.contrast.win), deathRate(item.contrast.loss)].join(' · '))));
+    const versions = data.versions || [];
+    ui['version-performance'].hidden = !versions.length;
+    ui['version-performance-rows'].replaceChildren(...versions.map(item =>
+      tableRow(modeName(item.mode) + ' · ' + short(item.version), value(item.confirmed), value(item.wins),
+        value(item.trophies_per_match))));
     const areaPairs = (data.pairs || []).filter(item => item.area_samples);
     ui['area-report'].hidden = !areaPairs.length;
     ui['area-rows'].replaceChildren(...areaPairs.map(item =>
@@ -993,8 +1161,13 @@ ui['close-video'].addEventListener('click', () => {
 
 if (!['closed', 'preview', 'open'].includes(videoMode)) videoMode = 'open';
 showModeChoices(defaultModes);
-loadGameIcons();
+ui['open-trophies'].addEventListener('click', () => setTab('trophies', true));
+const telegramDetails = ui['telegram-pair'].closest('details');
+telegramDetails?.addEventListener('toggle', () => {
+  if (telegramDetails.open) loadShorts().catch(moduleError);
+});
+setTimeout(loadGameIcons, 350);
 updateBrawlerPreview();
 renderQueue();
-setTab('gameplay');
+setTab(window.location.hash.slice(1) || 'gameplay');
 watch();

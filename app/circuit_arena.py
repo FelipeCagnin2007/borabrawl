@@ -3,21 +3,24 @@
 from dataclasses import dataclass, replace
 import math
 from random import Random
+from types import SimpleNamespace
 
 from brawl_ball import BallPlan, _point_distance_to_path, choose_goal_shot, goal_kick_targets, goal_shot_value
 from brawl_ball_catalog import at_power, load_catalog
 from brawl_ball_combat import Decision, decide
 from brawl_ball_vision import CombatFrame, Fighter
-from circuit_episodes import ACTION_SIZE, KINDS, OBSERVATION_SIZE, observation
+from circuit_episodes import ACTION_SIZE, KINDS, OBSERVATION_SIZE, observation, trajectory_motion
 from circuit_hazards import Area, AreaExit, GROUND_EFFECTS
 from circuit_objectives import Objective, team_decision
 from circuit_rules import BALL, BOUNTY, GEMS, HEIST, KNOCKOUT, TRIO, ZONE, qualifying_failure
 from circuit_simulator import Outcome, TILE, _clear, _geometry, _walk
+from combat_adaptation import CombatAdaptation, RELEASE_AIM, SHOT_ACTIONS, target_for
+from combat_aim import AimSnapshot, resolve_aim
 from phone_powers import gadget_use
 from showdown_trio import decide_trio
 
 
-ARENA_VERSION = "reactive-5"
+ARENA_VERSION = "reactive-8"
 STEP_SECONDS = .46
 CENTER = (480, 230)
 RED_GOAL, BLUE_GOAL = (480, 70), (480, 390)
@@ -27,7 +30,7 @@ RIVALS = ("colt", "shelly", "ash", "carl", "8bit", "barley", "frank", "poco", "e
 SPAWNS = ((480, 345), (480, 106), (250, 222), (710, 231))
 ACTION_NAMES = tuple(KINDS)
 SEARCH_CASES = {"posse_sem_gol", "chute_sem_gol", "linha_bloqueada", "rota_repetida", "morte", "super_sem_uso",
-                "gadget_sem_uso", "coleta_ausente", "latencia_alta", "dano_em_area"}
+                "gadget_sem_uso", "coleta_ausente", "latencia_alta", "dano_em_area", "morte_com_gemas"}
 
 
 @dataclass
@@ -50,6 +53,9 @@ class Actor:
     gadget_at: int = 0
     hyper_meter: float = 0
     hyper_until: int = 0
+    stars: int = 2
+    track_id: int | None = None
+    last_turn: int | None = None
 
     @property
     def maximum(self):
@@ -62,15 +68,20 @@ class Actor:
         self.position, self.velocity = self.start, (0, 0)
         self.hyper_until, self.last_hit = 0, -10
         self.respawn = None
+        self.stars = 2
+        self.last_turn = None
 
     def fighter(self, tick):
         return Fighter(self.position, (self.profile,), (self.level,), (self.hp, self.hp), self.hp / self.maximum,
                        (int(self.ammo), int(self.ammo)), "ready" if self.charge >= 1 else "unready",
-                       self.velocity, cubes=self.cubes, taking_damage=tick - self.last_hit <= 2)
+                       self.velocity, cubes=self.cubes, taking_damage=tick - self.last_hit <= 2,
+                       track_id=self.track_id,
+                       turn_age=(tick - self.last_turn) * STEP_SECONDS if self.last_turn is not None else None)
 
 
 class Arena:
-    def __init__(self, mode, brawler, tuning, seed, *, frame_delay_ms=125, heldout=False, rival_tuning=None, case=None):
+    def __init__(self, mode, brawler, tuning, seed, *, frame_delay_ms=125, heldout=False, rival_tuning=None, case=None,
+                 combat_features=(), measure_combat=False):
         self.mode, self.tuning, self.rival_tuning = mode, tuning, rival_tuning
         self.rng = rng = Random(seed)
         self.delay = frame_delay_ms
@@ -98,7 +109,7 @@ class Arena:
                 spawn = (x + shift, y) if side < 2 else (x, y + shift)
                 profile = avatar if is_hero else catalog.get(names.pop())
                 actor = Actor(profile, side, spawn, spawn, rng.choice((8, 9, 9, 10, 11)),
-                              rng.choice(("press", "cover", "flank")))
+                              rng.choice(("press", "cover", "flank")), track_id=len(self.actors) + 1)
                 actor.reset()
                 actor.charge = rng.uniform(.15, .8)
                 if profile.gadgets and (seed + side + lane) % 4 != 0:
@@ -116,10 +127,18 @@ class Arena:
         self.kills = self.deaths = self.goals = self.gems = self.support = self.blocked = self.turns = 0
         self.reactions = []
         self.ground = []
+        self.deployments = []
+        self.zone_ticks = self.safe_damage = 0
+        self.trio_placement = None
+        self.gem_countdown = [0, 0]
         self.area_exits = {}
         self.area_exposure_ms = self.area_deaths = 0
         self.previous_heading = None
         self.route = None
+        self.adaptation = CombatAdaptation(combat_features) if combat_features or measure_combat else None
+        self.motion_samples = []
+        self.combat_shots = self.combat_hits = 0
+        self.hero_attack_hit = False
         self.done = False
         if case is not None and not heldout:
             self._set_case(case)
@@ -129,6 +148,9 @@ class Arena:
         return self.actors[0]
 
     def _set_case(self, case):
+        if isinstance(case, dict):
+            self._replay_opening(case)
+            return
         enemy = self.actors[3]
         if case == "posse_sem_gol" and self.mode == BALL:
             self.hero.position = (471, 217)
@@ -158,8 +180,63 @@ class Arena:
             enemy.position, enemy.hp = (self.hero.position[0], self.hero.position[1] - 72), enemy.maximum * .45
         elif case == "coleta_ausente" and self.mode in {GEMS, TRIO}:
             self.pickups.append((self.hero.position[0], self.hero.position[1] - 41))
+        elif case == "morte_com_gemas" and self.mode == GEMS:
+            self.hero.gems = 3
+            self.hero.hp *= .54
+            enemy.position = (self.hero.position[0] + 46, self.hero.position[1] - 62)
         elif case == "latencia_alta":
             self.delay = max(self.delay, 175)
+
+    def _replay_opening(self, case):
+        self.walls = tuple(case["walls"]) if case["walls"] else self.walls
+        sides = ((self.hero,), self.actors[1:3], self.actors[3:])
+        for actors, observations in zip(sides, (case["own"], case["allies"], case["enemies"])):
+            for actor, (position, fraction, ammo, super_ready) in zip(actors, observations):
+                if self.passable(position, position):
+                    actor.position = tuple(position)
+                if fraction is not None:
+                    actor.hp = max(1, actor.maximum * fraction)
+                if ammo is not None:
+                    actor.ammo = min(actor.profile.ammo, ammo)
+                if super_ready is not None:
+                    actor.charge = 1 if super_ready else min(actor.charge, .8)
+        if self.mode == BALL and case.get("holding"):
+            self.carrier, self.ball = self.hero, self.hero.position
+        if self.mode == GEMS and case.get("gems") is not None:
+            self.hero.gems = case["gems"]
+        if case.get("pickups") and self.mode in {GEMS, TRIO}:
+            self.pickups = [tuple(point) for point in case["pickups"] if self.passable(point, point)]
+        if case.get("zones") and self.mode == ZONE:
+            visible = tuple(tuple(point) for point in case["zones"] if self.passable(point, point))
+            if visible:
+                self.zones = visible
+        if "scenario" in case:
+            self._annotated_objective(case)
+
+    def _annotated_objective(self, case):
+        self.tick = case.get("elapsed", 0)
+        if self.mode == BALL:
+            if "carrier" in case:
+                self.carrier = self.actors[case["carrier"]]
+                self.ball = self.carrier.position
+            elif "ball" in case:
+                self.ball = tuple(case["ball"])
+        elif self.mode == TRIO:
+            for actor in self.actors:
+                if actor.side in case.get("absent_teams", ()):
+                    actor.hp = 0
+        elif self.mode == GEMS:
+            for ally, gems in zip(self.actors[1:3], case.get("ally_gems", ())):
+                ally.gems = gems
+            self.score[0] = sum(ally.gems for ally in self.actors[:3])
+            if self.score[0] >= 10:
+                self.gem_countdown[0] = 1
+        elif self.mode == ZONE and "area" in case:
+            self.ground.append((self.actors[3], Area(case["area"], TILE * 1.35), self.tick + 6, self.hero.maximum * .1))
+        elif self.mode == BOUNTY:
+            self.score[:] = case.get("score", self.score)
+        elif self.mode == HEIST:
+            self.safes[:] = [8400 * fraction for fraction in case["safes"]]
 
     def projectile(self, origin, target):
         return _clear(origin, target, self.walls)
@@ -241,30 +318,65 @@ class Arena:
         target = self.carrier.position if self.carrier else self.ball
         defensive = bool(self.carrier and self.carrier.side != actor.side and math.dist(target, own) < TILE * 4.5)
         objective = "defend" if defensive else "support" if self.carrier and self.carrier.side == actor.side else "collect"
-        return BallPlan("Disputando o objetivo", target, defensive=defensive, objective=objective)
+        return BallPlan("Disputando o objetivo", target, defensive=defensive, objective=objective,
+                        carrier=self.carrier.position if self.carrier else None)
 
     def decision(self, actor=None, tuning=None):
         actor, tuning = actor or self.hero, tuning or self.tuning
         view = self.view(actor)
         delay = max(.05, (self.delay + tuning.lead_ms) / 1000)
         timing = {"input_delay": delay, "can_probe": False}
+        plan, objective, cubes, escape = None, None, (), None
         if self.mode == BALL:
             plan = self._ball_plan(actor, view, extra_lanes=tuning.extra_goal_lanes)
             action = decide(view, plan, TILE, self.projectile, self.passable,
-                            retreat_percent=tuning.retreat_percent, **timing)
-            if plan.holding or plan.defensive:
-                return self._avoid_area(actor, action, tuning)
+                            retreat_percent=tuning.retreat_percent, objective_play=tuning.objective_play, **timing)
         elif self.mode == TRIO:
             escape = CENTER if math.dist(actor.position, CENTER) > self.gas_radius() - 30 else None
+            cubes = {"boxes": tuple(self.boxes), "drops": tuple(self.pickups)}
             action = decide_trio(view, TILE, self.projectile, self.passable,
-                                 cubes={"boxes": tuple(self.boxes), "drops": tuple(self.pickups)}, escape=escape,
-                                 retreat_percent=tuning.retreat_percent, **timing)
+                                 cubes=cubes, escape=escape,
+                                 retreat_percent=tuning.retreat_percent, objective_play=tuning.objective_play, **timing)
         else:
             own_safe, enemy_safe = ((BLUE_GOAL, RED_GOAL) if actor.side == 0 else (RED_GOAL, BLUE_GOAL))
             objective = Objective(tuple(self.pickups), self.zones, own_safe, enemy_safe, view.score, view.seconds, actor.gems)
             action = team_decision(self.mode, view, objective, TILE, self.projectile, self.passable, tuning=tuning, **timing)
+        if tuning.role_play:
+            from circuit_tactics import specialize
+
+            def walk(origin, target):
+                return ((self.mode != TRIO or math.dist(target, CENTER) <= self.gas_radius() - 8)
+                        and self.passable(origin, target))
+
+            action = specialize(self.mode, actor.profile.name, view, action, TILE, self.projectile, walk,
+                                ball=plan, objective=objective, cubes=cubes, escape=escape)
         action = self._avoid_area(actor, action, tuning)
-        if action.reason == "Saindo de dano em área":
+        protected = bool(plan and (plan.holding or plan.defensive))
+        leaving_area = action.reason == "Saindo de dano em área"
+        if self.adaptation is not None and actor is self.hero:
+            stamp = self.tick * STEP_SECONDS
+            self.adaptation.observe(view, stamp, (0, 0), TILE)
+
+            def walk(origin, target):
+                return self.passable(origin, target) and (self.mode != TRIO or math.dist(target, CENTER) <= self.gas_radius())
+
+            action = self.adaptation.choose(view, action, mode=self.mode, tile=TILE, clear=self.projectile,
+                                            walk=walk, now=stamp, delay=delay, emergency=leaving_area or escape is not None,
+                                            protect=protected or action.objective_priority, objective=objective,
+                                            ball=plan, hazards=self.hazards(actor))
+            if self.adaptation.wall_route is not None:
+                rectangles = tuple((x, y, x + w, y + h) for x, y, w, h in self.walls)
+
+                def blocked(origin, target, boxes):
+                    return not _clear(origin, target, ((x, y, right - x, bottom - y)
+                                                       for x, y, right, bottom in boxes), padding=7)
+
+                action = self.adaptation.final_route(
+                    view, action, mode=self.mode, tile=TILE, clear=self.projectile, walk=walk, blocked=blocked,
+                    now=stamp, walls=rectangles, shape=(456, 960), delay=delay,
+                    protect=protected or action.objective_priority, emergency=leaving_area or escape is not None,
+                    ball=plan, objective=objective, hazards=self.hazards(actor))
+        if protected or leaving_area:
             return action
         if action.action == "super" and actor.level >= 11 and actor.profile.hypercharge and actor.hyper_meter >= 1:
             return replace(action, action="hypercharge", target=actor.position)
@@ -335,19 +447,26 @@ class Arena:
             actor.velocity = (0, 0)
             return
         destination = decision.move
-        if actor is self.hero and self.route and self.tick < self.route[1] and not decision.retreat:
+        shared = actor is self.hero and self.adaptation is not None and self.adaptation.wall_route is not None
+        legacy_walk = not shared and (actor is not self.hero or self.adaptation is None or "movement" not in self.adaptation.features)
+        if legacy_walk and actor is self.hero and self.route and self.tick < self.route[1] and not decision.retreat:
             destination = self.route[0]
         speed = actor.profile.speed * TILE * STEP_SECONDS * .70
         if actor.hyper_until > self.tick:
             speed *= 1 + actor.profile.hypercharge.speed / 100
         point = _walk(before, destination, speed)
-        if not self.passable(before, point):
+        if shared and not self.passable(before, point):
+            point = before
+        elif not self.passable(before, point):
             dx, dy = point[0] - before[0], point[1] - before[1]
             options = ((before[0] + sign * dy, before[1] - sign * dx) for sign in (1, -1))
             point = next((item for item in options if self.passable(before, item)), before)
-            if actor is self.hero and point != before:
+            if legacy_walk and actor is self.hero and point != before:
                 self.route = point, self.tick + max(1, round(self.tuning.route_ms / (1000 * STEP_SECONDS)))
-        actor.velocity = tuple((end - start) / STEP_SECONDS for start, end in zip(before, point))
+        velocity = tuple((end - start) / STEP_SECONDS for start, end in zip(before, point))
+        if sum(a * b for a, b in zip(velocity, actor.velocity)) < -160:
+            actor.last_turn = self.tick
+        actor.velocity = velocity
         actor.position = point
         if actor is self.hero and actor.velocity != (0, 0):
             if self.previous_heading and sum(a * b for a, b in zip(actor.velocity, self.previous_heading)) < -100:
@@ -403,14 +522,18 @@ class Arena:
                     del self.boxes[box]
                     self.pickups.append(box)
             elif decision.target_is_box and self.mode == HEIST:
-                self.safes[1 - actor.side] = max(0, self.safes[1 - actor.side] -
-                                                 ability.per_hit(actor.level, distance, 8400, 8400) * ability.impacts * .52)
+                damage = ability.per_hit(actor.level, distance, 8400, 8400) * ability.impacts * .52
+                self._damage_safe(actor, damage * self._boost(actor))
             elif (ground := GROUND_EFFECTS.get((actor.profile.name.casefold(), is_super))) is not None:
                 radius, seconds = ground
                 damage = ability.per_hit(actor.level, distance, 7200, 7200) * .48 * (1 + actor.cubes / 10)
                 self.ground.append((actor, Area(target, radius * TILE), self.tick + math.ceil(seconds / STEP_SECONDS),
                                     damage))
             elif ability.heal or ability.utility or ability.aim == "self":
+                if (is_super and ability.utility and actor.profile.name.casefold() in {"jessie", "8-bit"}
+                        and self.passable(target, target)):
+                    self.deployments = [entry for entry in self.deployments if entry[0] is not actor]
+                    self.deployments.append((actor, target, self.tick + 11))
                 for other in self.actors:
                     if other.side == actor.side and other.hp > 0 and math.dist(other.position, target) < TILE * 1.8:
                         other.hp = min(other.maximum, other.hp + max(0, ability.heal) * .7)
@@ -432,9 +555,17 @@ class Arena:
                         injury = ability.per_hit(actor.level, distance, victim.hp, victim.maximum) * ability.impacts * share
                         if active_hyper:
                             injury *= 1 + active_hyper.damage / 100
-                        self._damage(victim, injury * (1 + actor.cubes / 10), actor)
+                        self._damage(victim, injury * (1 + actor.cubes / 10) * self._boost(actor), actor)
+                        if actor is self.hero:
+                            self.hero_attack_hit = True
                         actor.charge = min(1.35, actor.charge + .25)
                         actor.hyper_meter = min(1, actor.hyper_meter + .18)
+                    elif self.adaptation is not None and actor is self.hero and (
+                            victim.track_id == decision.track_id and math.hypot(*victim.velocity) >= TILE * .65):
+                        relative = tuple(pos - aim for pos, aim in zip(future, target))
+                        speed = sum(v * v for v in victim.velocity)
+                        self.adaptation.feedback(victim.track_id, ability.aim,
+                                                 sum(a * b for a, b in zip(relative, victim.velocity)) / speed)
                     if is_super and ability.aim == "jump" and self.passable(target, target):
                         actor.position = target
                     if tap:
@@ -470,6 +601,37 @@ class Arena:
     def _nearest_box(self, target):
         return next((point for point in self.boxes if math.dist(point, target) < 12), None)
 
+    def _boost(self, actor):
+        return 1.25 if any(owner.side == actor.side and owner.profile.name.casefold() == "8-bit"
+                           and math.dist(actor.position, point) <= TILE * 3.4
+                           for owner, point, until in self.deployments if until > self.tick) else 1
+
+    def _damage_safe(self, actor, amount):
+        index = 1 - actor.side
+        damage = min(self.safes[index], amount)
+        self.safes[index] -= damage
+        if actor is self.hero:
+            self.safe_damage += damage
+
+    def _tick_deployments(self):
+        self.deployments = [entry for entry in self.deployments if entry[2] > self.tick]
+        if self.tick % 2:
+            return
+        for actor, point, _ in self.deployments:
+            if actor.profile.name.casefold() != "jessie":
+                continue
+            enemies = [(math.dist(point, rival.position), index, rival) for index, rival in enumerate(self.actors)
+                       if rival.hp > 0 and rival.side != actor.side
+                       and math.dist(point, rival.position) <= TILE * 4.5 and self.projectile(point, rival.position)]
+            injury = max(200, at_power(actor.profile.super.damage, actor.level) * .37)
+            goal = RED_GOAL if actor.side == 0 else BLUE_GOAL
+            safe_distance = math.dist(point, goal)
+            if (self.mode == HEIST and safe_distance <= TILE * 4.5 and self.projectile(point, goal)
+                    and (not enemies or safe_distance < min(enemies)[0])):
+                self._damage_safe(actor, injury)
+            elif enemies:
+                self._damage(min(enemies)[2], injury, actor)
+
     def _damage(self, actor, amount, attacker=None):
         if actor.hyper_until > self.tick:
             amount *= 1 - actor.profile.hypercharge.shield / 100
@@ -478,6 +640,8 @@ class Arena:
         if actor.hp > 0:
             return
         self.deaths += actor is self.hero
+        if actor is self.hero and self.adaptation is not None:
+            self.adaptation.reset()
         self.kills += attacker is self.hero
         if actor is self.carrier:
             self.carrier, self.ball = None, actor.position
@@ -487,7 +651,8 @@ class Arena:
         if self.mode == TRIO and actor.cubes:
             self.pickups.append(actor.position)
         if self.mode == BOUNTY and attacker is not None:
-            self.score[attacker.side] += 2
+            self.score[attacker.side] += actor.stars
+            attacker.stars = min(7, attacker.stars + 1)
         if self.mode != KNOCKOUT:
             actor.respawn = self.tick + (8 if self.mode == TRIO else 5)
         actor.cubes = 0
@@ -511,6 +676,11 @@ class Arena:
                         actor.hp += 400
             if self.mode == GEMS:
                 self.score = [sum(actor.gems for actor in alive if actor.side == side) for side in range(2)]
+                for side in range(2):
+                    if self.score[side] >= 10 and self.score[side] > self.score[1 - side]:
+                        self.gem_countdown[side] += 1
+                    else:
+                        self.gem_countdown[side] = 0
                 if self.hero.gems and any(actor is not self.hero and actor.side == 0
                                           and math.dist(actor.position, self.hero.position) < TILE * 3.5 for actor in alive):
                     self.support += 1
@@ -519,11 +689,15 @@ class Arena:
                 owners = {actor.side for actor in alive if math.dist(actor.position, zone) < 41}
                 if len(owners) == 1:
                     self.score[owners.pop()] += 1
+                if self.hero.hp > 0 and math.dist(self.hero.position, zone) < 41:
+                    self.zone_ticks += 1
         if self.mode == TRIO:
             for actor in alive:
                 if math.dist(actor.position, CENTER) > self.gas_radius():
                     self._damage(actor, actor.maximum * .16)
         sides = {actor.side for actor in self.actors if actor.hp > 0}
+        if self.mode == TRIO and 0 not in sides:
+            self.trio_placement = max(2, min(4, len(sides) + 1))
         if self.mode == KNOCKOUT and (len(sides) <= 1 or (self.tick + 1) % 18 == 0):
             life = [sum(actor.hp / actor.maximum for actor in self.actors if actor.side == side) for side in range(2)]
             for side in range(2):
@@ -541,6 +715,7 @@ class Arena:
                         actor.reset()
         self.done = (self.tick + 1 >= self.limit or self.mode == BALL and max(self.score) >= 2
                      or self.mode == TRIO and (len(sides) <= 1 or 0 not in sides)
+                     or self.mode == GEMS and max(self.gem_countdown) >= math.ceil(15 / STEP_SECONDS)
                      or self.mode == HEIST and min(self.safes) <= 0
                      or self.mode == KNOCKOUT and max(self.rounds) >= 2)
 
@@ -559,21 +734,46 @@ class Arena:
             else:
                 actions.append(self._rival(actor))
         previous = self.hero.position
+        target = None
+        if (self.adaptation is not None and RELEASE_AIM in self.adaptation.features and action.action == "attack"
+                and not action.target_is_box and action.ability is not None and action.ability.aim in {"line", "lob"}):
+            original = self.view()
+            tracked = target_for(original, action, TILE)
+            target = tracked.track_id if tracked is not None else None
         sent, blocked = None, False
         order = list(zip(self.actors, actions, rolls))
         first = self.tick % len(order)
         for actor, decision, roll in order[first:] + order[:first]:
             if actor.hp <= 0:
                 continue
+            self.hero_attack_hit = False
+            if actor is self.hero and target is not None:
+                now = self.tick * STEP_SECONDS + self.delay / 1000
+                ready = round(now * 1_000_000_000)
+                frame = SimpleNamespace(number=self.tick, ready_ns=ready)
+                snapshot = AimSnapshot(frame, self.view(), (0,), (0, 0), now, self.projectile, None, TILE)
+                adjusted = resolve_aim(decision, target, snapshot, snapshot, now_ns=ready, now=now)
+                decision = adjusted.action if adjusted is not None else replace(decision, action="hold", target=None)
             executed, missed = self._cast(actor, decision, roll)
             if actor is self.hero:
                 sent, blocked = executed, missed
                 self.blocked += missed
+                if self.adaptation is not None:
+                    if decision.action in SHOT_ACTIONS and (sent or missed) and not decision.target_is_box:
+                        self.combat_shots += 1
+                        self.combat_hits += self.hero_attack_hit
+                    vector = (tuple(end - start for start, end in zip(actor.position, decision.move))
+                              if decision.move is not None else None)
+                    self.adaptation.motion.sent(vector, actor.position, self.tick * STEP_SECONDS, TILE)
+                    x, y = actor.position
+                    dx, dy = vector or (0, 0)
+                    self.motion_samples.append(((x / 960, y / 456), (round(self.tick * STEP_SECONDS * 1000), dx, dy, 0, 0)))
             self._move(actor, decision)
             actor.ammo = min(actor.profile.ammo, actor.ammo + STEP_SECONDS / max(.46, actor.profile.reload or 1.5))
             if self.tick - actor.last_hit >= 4:
                 actor.hp = min(actor.maximum, actor.hp + actor.maximum * .047)
         self._tick_ground()
+        self._tick_deployments()
         self._objectives()
         self.tick += 1
         latency = self.delay - 29 if sent == "quick_shot" else self.delay
@@ -608,36 +808,50 @@ class Arena:
     def outcome(self):
         if self.mode == TRIO:
             alive = {actor.side for actor in self.actors if actor.hp > 0}
-            won = alive == {0}
+            placement = self.trio_placement
+            if placement is None:
+                life = {side: sum(actor.hp / actor.maximum for actor in self.actors if actor.side == side) for side in alive}
+                placement = 1 + sum(life[other] >= life.get(0, 0) for other in alive - {0})
+            result = ("1st", "2nd", "3rd", "4th")[placement - 1]
+            won = result == "1st"
         elif self.mode == KNOCKOUT:
             won = self.rounds[0] >= 2
         elif self.mode == HEIST:
             won = self.safes[0] > self.safes[1]
         else:
             won = self.score[0] > self.score[1]
-        row = {"confirmed": True, "result": "1st" if self.mode == TRIO and won else "victory" if won else "defeat",
+        if self.mode != TRIO:
+            result = "victory" if won else "defeat"
+        row = {"confirmed": True, "result": result,
                "own_goals": self.goals, "own_gems_collected": self.gems, "gems_confirmed": True,
                "gem_support": self.support > 0, "statistics": {"eliminations": self.kills, "deaths": self.deaths},
                "statistics_confirmed": True}
         contribution = self.support + max(0, self.score[0] - self.score[1])
         latencies = sorted(self.reactions)
         p95 = latencies[math.ceil(len(latencies) * .95) - 1] if latencies else self.delay
+        objectives = {ZONE: self.zone_ticks, HEIST: round(self.safe_damage), KNOCKOUT: self.rounds[0]}
+        motion = trajectory_motion(self.motion_samples) if self.motion_samples else None
         return Outcome(won, not qualifying_failure(self.mode, row), self.kills, self.deaths, self.goals, self.gems,
-                       contribution, self.blocked, self.turns, p95, self.area_exposure_ms, self.area_deaths)
+                       contribution, self.blocked, self.turns, p95, self.area_exposure_ms, self.area_deaths,
+                       result=result, objective_value=objectives.get(self.mode, 0), combat_shots=self.combat_shots,
+                       combat_hits=self.combat_hits, combat_active_ms=motion["observed_ms"] if motion else 0,
+                       combat_stalled_ms=motion["stalled_ms"] if motion else 0,
+                       combat_command_ms=motion["command_ms"] if motion else 0)
 
 
 def simulate_match(mode, brawler, tuning, seed, *, frame_delay_ms=125, recorder=None, heldout=False, rival_tuning=None,
-                   case=None):
+                   case=None, combat_features=(), measure_combat=False):
     settings = {"frame_delay_ms": frame_delay_ms, "heldout": heldout, "case": case}
     teams = None
-    if rival_tuning is not None:
+    if rival_tuning is not None and not (combat_features or measure_combat):
         try:
             teams = make_parallel_env(mode, brawler, tuning, **settings)
             arena = teams.begin(seed)
         except ImportError:
             teams = None
     if teams is None:
-        arena = Arena(mode, brawler, tuning, seed, rival_tuning=rival_tuning, **settings)
+        arena = Arena(mode, brawler, tuning, seed, rival_tuning=rival_tuning,
+                      combat_features=combat_features, measure_combat=measure_combat, **settings)
     while not arena.done:
         action = arena.decision() if arena.hero.hp > 0 else Decision("Fora da rodada")
         view = arena.view() if recorder is not None else None

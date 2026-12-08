@@ -11,6 +11,7 @@ import numpy as np
 from brawl_ball_catalog import load_catalog
 from brawl_ball_combat import APPROACH_FOR_ATTACK
 from brawl_ball_vision import CombatFrame, Fighter
+from circuit_rules import BOUNTY, GEMS, HEIST, KNOCKOUT
 from gameplay_review import BALL, CANDIDATE, QUALITY_CAMPAIGN, TRIO, MatchReview, MatchSlot, Rotation, comparison, validation_results
 from phone_super import CHARGING, READY, UNKNOWN, SuperCharge, read_super_button, read_super_charges
 from showdown_trio import decide_trio, visible_cubes
@@ -247,6 +248,48 @@ class RotationAndReviewTests(unittest.TestCase):
         self.assertEqual(menu.unavailable, {"knockout", "bounty"})
         self.assertEqual(phone.swipe.call_count, 2)
         phone.android_back.assert_called_once()
+
+    def test_ranked_event_search_chooses_the_best_visible_fallback_without_reopening(self):
+        lobby, earlier, last = [np.full((456, 960, 3), color, np.uint8) for color in (0, 60, 120)]
+        phone = Mock()
+        phone.screenshot.side_effect = [lobby, earlier, earlier, last, last, last, last, earlier, lobby]
+        menu = EventMenu(phone, lambda: False)
+        menu._transition = Mock(return_value=True)
+
+        def cards(frame):
+            text = "CAÇA-ESTRELAS" if frame is earlier else "FUTE-BRAWL"
+            return [{"text": text, "confidence": .98, "box": {"center": (420, 220)}}]
+
+        with (patch("usb_events.is_in_lobby", side_effect=lambda frame: not frame.any()),
+              patch("usb_events._trophy_tab", return_value=None),
+              patch("usb_events._carousel_text", side_effect=cards),
+              patch("usb_events.lobby_event", return_value=Event(BOUNTY, "Caverna Seca"))):
+            event = menu.select_any((GEMS, BOUNTY, BALL, KNOCKOUT), Event(KNOCKOUT), ranked=True)
+        self.assertEqual(event, Event(BOUNTY, "Caverna Seca"))
+        self.assertEqual(menu.unavailable, {GEMS})
+        self.assertEqual(phone.click.call_count, 2)
+        self.assertEqual(phone.click.call_args.args, (420, 220))
+        self.assertLess(phone.swipe.call_args.args[0], phone.swipe.call_args.args[2])
+        phone.android_back.assert_not_called()
+
+    def test_ranked_event_search_skips_a_mode_with_a_countdown(self):
+        lobby = np.zeros((456, 960, 3), np.uint8)
+        carousel = np.full_like(lobby, 60)
+        phone = Mock()
+        phone.screenshot.side_effect = [lobby, carousel, carousel, lobby]
+        menu = EventMenu(phone, lambda: False)
+        menu._transition = Mock(return_value=True)
+        cards = [{"text": "ROUBO cm: I7h 59m", "confidence": .69, "box": {"center": (751, 257)}},
+                 {"text": "PIQUE-GEMA", "confidence": .98, "box": {"center": (460, 284)}}]
+        with (patch("usb_events.is_in_lobby", side_effect=lambda frame: not frame.any()),
+              patch("usb_events._trophy_tab", return_value=None),
+              patch("usb_events._ranked_carousel_text", return_value=cards),
+              patch("usb_events.lobby_event", return_value=Event(GEMS))):
+            event = menu.select_any((HEIST, GEMS, KNOCKOUT), Event(KNOCKOUT), ranked=True)
+        self.assertEqual(event, Event(GEMS))
+        self.assertEqual(menu.unavailable, {HEIST})
+        self.assertEqual(phone.click.call_count, 2)
+        phone.swipe.assert_not_called()
 
 
 class TrioDecisionsTests(unittest.TestCase):

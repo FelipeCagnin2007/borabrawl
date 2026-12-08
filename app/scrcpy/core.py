@@ -3,6 +3,9 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
+from fractions import Fraction
 from time import sleep
 from typing import Any, Callable, Optional, Tuple, Union
 
@@ -20,6 +23,14 @@ from .const import (
     LOCK_SCREEN_ORIENTATION_UNLOCKED,
 )
 from .control import ControlSender
+
+
+@dataclass(frozen=True)
+class VideoTiming:
+    pts_us: int
+    received_ns: int
+    decoded_ns: int
+    backlog_ms: float
 
 
 class Client:
@@ -99,6 +110,7 @@ class Client:
 
         # User accessible
         self.last_frame: Optional[np.ndarray] = None
+        self.last_video_timing: Optional[VideoTiming] = None
         self.resolution: Optional[Tuple[int, int]] = None
         self.device_name: Optional[str] = None
         self.control = ControlSender(self)
@@ -279,6 +291,9 @@ class Client:
         # scrcpy prefixes SPS/PPS and video packets with flags and a packet length.
         # Bound reads and feed full packets to PyAV, including on an idle screen.
         config = b""
+        arrived = {}
+        clock_offsets = deque(maxlen=240)
+        last_pts = None
         while self.alive:
             flags, size = struct.unpack(">QI", self.__read_video_bytes(12))
             if not 0 < size <= 16 * 1024 * 1024:
@@ -289,16 +304,31 @@ class Client:
                 continue
             packet = Packet(config + data)
             config = b""
+            pts = flags & ((1 << 62) - 1)
+            if last_pts is not None and pts <= last_pts:
+                clock_offsets.clear()
+                arrived.clear()
+            last_pts = pts
+            packet.pts, packet.time_base = pts, Fraction(1, 1_000_000)
+            received = time.monotonic_ns()
+            offset = received - pts * 1_000
+            clock_offsets.append(offset)
+            arrived[pts] = received, (offset - min(clock_offsets)) / 1_000_000
+            if len(arrived) > 32:
+                arrived.pop(next(iter(arrived)))
             try:
-                self.__decode_frames(codec, packet)
+                self.__decode_frames(codec, packet, arrived)
             except InvalidDataError:
                 continue
 
-    def __decode_frames(self, codec, packet) -> None:
+    def __decode_frames(self, codec, packet, arrived=None) -> None:
         for frame in codec.decode(packet):
+            pts = frame.pts
+            timing = arrived.pop(pts, None) if arrived is not None else None
             frame = frame.to_ndarray(format="rgb24")
             if self.flip:
                 frame = cv2.flip(frame, 1)
+            self.last_video_timing = VideoTiming(pts, timing[0], time.monotonic_ns(), timing[1]) if timing else None
             self.last_frame = frame
             self.resolution = (frame.shape[1], frame.shape[0])
             self.__send_to_listeners(EVENT_FRAME, frame)
