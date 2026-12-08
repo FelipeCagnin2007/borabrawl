@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f5f4f9">
   <title>BoraBrawl</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png">
-  <link rel="stylesheet" href="/static/panel.css?v=decisoes-1">
-  <script type="module" src="/static/panel.js?v=decisoes-2"></script>
+  <link rel="stylesheet" href="/static/panel.css?v=decisoes-2">
+  <script type="module" src="/static/panel.js?v=decisoes-3"></script>
 </head>
 <body>
   <div class="app-frame">
@@ -89,7 +89,12 @@
           <details class="surface decision-monitor" id="decision-monitor" open>
             <summary><strong>Decisões ao vivo</strong><span id="decision-state" class="muted">Aguardando partida</span></summary>
             <div class="decision-layout">
-              <canvas id="decision-chart" width="480" height="270" aria-label="Mapa tático com posição, alvo, rota e brawlers visíveis"></canvas>
+              <div>
+                <canvas id="decision-chart" width="480" height="270" aria-label="Mapa tático com posição, alvo, rota e brawlers visíveis"></canvas>
+                <ul class="decision-map-legend" aria-label="Legenda do mapa">
+                  <li>Seu brawler</li><li>Aliados</li><li>Adversários</li>
+                </ul>
+              </div>
               <div class="decision-context">
                 <p id="decision-action">A próxima decisão aparece durante a partida.</p>
                 <p id="decision-suggested" class="muted"></p>
@@ -254,7 +259,7 @@
         <dl id="all-mode-totals" class="metrics"></dl>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Evento</th><th>Testados no Samsung</th><th>Políticas aprovadas</th></tr></thead>
+            <thead><tr><th>Evento</th><th>Samsung</th><th>Políticas aprovadas</th></tr></thead>
             <tbody id="all-mode-coverage"></tbody>
           </table>
         </div>

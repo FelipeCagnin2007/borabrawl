@@ -1117,7 +1117,9 @@ function drawDecision(data) {
     Number.isFinite(data.latency_ms) ? data.latency_ms + ' ms de latência' : null,
     data.model ? 'Rede ' + short(data.model) : null,
   ].filter(Boolean).join(' · ') : '';
-  ui['decision-options'].replaceChildren(...(data?.options || []).map((option, index) => {
+  const options = data?.options?.length > 1 ? data.options : [];
+  ui['decision-options'].hidden = options.length === 0;
+  ui['decision-options'].replaceChildren(...options.map((option, index) => {
     const item = node('li');
     item.append(node('span', option.action));
     if (Number.isFinite(option.score)) {

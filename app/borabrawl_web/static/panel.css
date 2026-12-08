@@ -60,6 +60,26 @@
 .decision-layout canvas { width: 100%; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--mauve-soft); }
 .decision-context { min-width: 0; overflow-wrap: anywhere; }
 #decision-action { font-size: 1rem; font-weight: 650; }
+.decision-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem .85rem;
+  list-style: none;
+  margin: .4rem 0 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: .81rem;
+}
+.decision-map-legend li { display: flex; align-items: center; gap: .32rem; }
+.decision-map-legend li::before {
+  content: '';
+  width: .52rem;
+  height: .52rem;
+  border-radius: 50%;
+  background: #633baf;
+}
+.decision-map-legend li:nth-child(2)::before { background: #286a1b; }
+.decision-map-legend li:nth-child(3)::before { background: #a51232; }
 #decision-meta { font-variant-numeric: tabular-nums; }
 .decision-options { padding: 0; margin: .75rem 0; list-style: none; }
 .decision-options li {
